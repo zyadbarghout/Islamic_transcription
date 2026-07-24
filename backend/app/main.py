@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
+from .asr import huggingface_whisper
 from .exports import build_lecture_export, safe_filename
 from .schemas import Lecture, LectureCreate, LectureUpdate, ReferenceApply, ReferenceCreate, RetranslateRequest, Segment, SegmentCreate, SegmentUpdate, Status, TranslationUpdate
 from .services import asr_router, gemma_audio, hub, normalize_arabic, references, segment_best_text, store, translator, whisper
@@ -119,6 +120,7 @@ def health() -> dict:
         "status": "ok",
         "service": "iltp-api",
         "whisper": whisper.status(),
+        "huggingface_whisper": huggingface_whisper.status(),
         "translation": translator.status(),
         "references": references.status(),
         "gemma_audio": gemma_audio.status(),
@@ -145,6 +147,12 @@ def list_lectures() -> list[Lecture]:
 
 @app.post("/api/lectures", response_model=Lecture, status_code=201)
 async def create_lecture(body: LectureCreate) -> Lecture:
+    if body.privacy_mode and body.transcription_provider == "huggingface":
+        raise HTTPException(400, "Hugging Face transcription cannot be used while privacy mode is enabled")
+    if body.transcription_provider == "huggingface" and not huggingface_whisper.status()["available"]:
+        raise HTTPException(400, "Hugging Face Whisper requires HF_TOKEN with Inference Providers permission")
+    if body.transcription_provider == "huggingface" and not huggingface_whisper.supports_model(body.whisper_model):
+        raise HTTPException(400, "Hosted Whisper supports large-v3, large-v3-turbo, or an explicit Hugging Face model ID")
     if body.privacy_mode and body.translation_provider == "smartcat":
         raise HTTPException(400, "Smartcat cannot be used while privacy mode is enabled")
     if body.translation_provider == "google" and not translator.status()["google"]:
@@ -181,6 +189,14 @@ async def update_lecture(lecture_id: UUID, body: LectureUpdate) -> Lecture:
     lecture = get_lecture(lecture_id)
     effective_privacy = body.privacy_mode if body.privacy_mode is not None else lecture.privacy_mode
     effective_provider = body.translation_provider or lecture.translation_provider
+    effective_transcription = body.transcription_provider or lecture.transcription_provider
+    effective_whisper_model = body.whisper_model or lecture.whisper_model
+    if effective_privacy and effective_transcription == "huggingface":
+        raise HTTPException(400, "Hugging Face transcription cannot be used while privacy mode is enabled")
+    if body.transcription_provider == "huggingface" and not huggingface_whisper.status()["available"]:
+        raise HTTPException(400, "Hugging Face Whisper requires HF_TOKEN with Inference Providers permission")
+    if effective_transcription == "huggingface" and not huggingface_whisper.supports_model(effective_whisper_model):
+        raise HTTPException(400, "Hosted Whisper supports large-v3, large-v3-turbo, or an explicit Hugging Face model ID")
     if effective_privacy and effective_provider == "smartcat":
         raise HTTPException(400, "Smartcat cannot be used while privacy mode is enabled")
     if body.translation_provider == "google" and not translator.status()["google"]:
@@ -309,6 +325,14 @@ async def transcribe_audio(
                 recent_whisper_context,
                 recent_context,
             )
+        elif lecture.transcription_provider == "huggingface":
+            result = await run_in_threadpool(
+                huggingface_whisper.transcribe,
+                audio_path,
+                lecture.source_language,
+                selected_model,
+                recent_whisper_context,
+            )
         else:
             result = await run_in_threadpool(
                 whisper.transcribe,
@@ -317,28 +341,28 @@ async def transcribe_audio(
                 selected_model,
                 recent_whisper_context,
             )
-            if lecture.transcript_correction_provider == "gemma":
-                correction_history = [
-                    segment_best_text(segment)
-                    for segment in store.segments[lecture.id][-2:]
-                ]
-                for segment in result["segments"]:
-                    raw_text = segment["text"]
-                    segment_context = build_correction_context(
-                        result.get("language") or lecture.source_language,
-                        correction_history,
-                    )
-                    corrected = await run_in_threadpool(
-                        translator.refine_transcript,
-                        raw_text,
-                        result.get("language") or lecture.source_language,
-                        segment_context,
-                    )
-                    segment["raw_text"] = raw_text
-                    if corrected.strip():
-                        segment["corrected_text"] = corrected.strip()
-                        segment["correction_model"] = translator.status().get("gemma_model")
-                    correction_history.append(raw_text)
+        if lecture.transcription_provider != "gemma" and lecture.transcript_correction_provider == "gemma":
+            correction_history = [
+                segment_best_text(segment)
+                for segment in store.segments[lecture.id][-2:]
+            ]
+            for segment in result["segments"]:
+                raw_text = segment["text"]
+                segment_context = build_correction_context(
+                    result.get("language") or lecture.source_language,
+                    correction_history,
+                )
+                corrected = await run_in_threadpool(
+                    translator.refine_transcript,
+                    raw_text,
+                    result.get("language") or lecture.source_language,
+                    segment_context,
+                )
+                segment["raw_text"] = raw_text
+                if corrected.strip():
+                    segment["corrected_text"] = corrected.strip()
+                    segment["correction_model"] = translator.status().get("gemma_model")
+                correction_history.append(raw_text)
         for segment in result["segments"]:
             segment.setdefault("asr_model", selected_model)
         created = []

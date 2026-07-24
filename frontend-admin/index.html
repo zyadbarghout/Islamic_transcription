@@ -30,10 +30,10 @@
         <label>Translate from<select id="source-language"></select></label>
         <label>Translate to<select id="target-language"></select></label>
         <label>Whisper model<select id="whisper-model"><option value="large-v3">Large v3 · best quality</option><option value="large-v3-turbo">Large v3 Turbo · faster</option><option value="medium">Medium</option><option value="small">Small</option></select></label>
-        <label>Transcription provider<select id="transcription-provider"><option value="whisper">Whisper · recommended</option><option value="gemma">Whisper + local Gemma suggestion</option></select></label>
+        <label title="Hosted transcription sends audio fragments to Hugging Face. Local Whisper keeps audio processing on this machine.">Transcription provider<select id="transcription-provider"><option value="huggingface">Hugging Face Whisper API · faster hosted</option><option value="whisper">Local Whisper · private</option><option value="gemma">Local Whisper + Gemma suggestion</option></select></label>
         <label>Text correction<select id="correction-provider"><option value="none">Off</option><option value="gemma">Gemma suggestions</option></select></label>
         <label>Translation provider<select id="translation-provider"><option value="auto">Auto · best available</option><option value="hunyuan">Hunyuan-MT · recommended local</option><option value="deepl">DeepL API Free</option><option value="microsoft">Microsoft Translator</option><option value="google">Google Cloud Translate</option><option value="libretranslate">LibreTranslate · self-hosted</option><option value="smartcat">Smartcat · configured profile</option><option value="local">Argos · lightweight offline</option><option value="nllb">Meta NLLB-200 · prototype</option><option value="gemma">Local Gemma · offline</option></select></label>
-        <label class="toggle-label" title="With Auto selected, use local engines only. Smartcat is blocked. An explicitly selected cloud provider remains explicit.">Privacy mode <span class="info-mark" aria-hidden="true">i</span><span class="toggle-row"><input id="privacy-mode" type="checkbox"><span>Keep automatic routing local</span></span></label>
+        <label class="toggle-label" title="Blocks hosted audio transcription, keeps automatic translation routing local, and blocks Smartcat.">Privacy mode <span class="info-mark" aria-hidden="true">i</span><span class="toggle-row"><input id="privacy-mode" type="checkbox"><span>Keep audio and automatic routing local</span></span></label>
         <label class="toggle-label">Moderator mode<span class="toggle-row"><input id="moderator-enabled" type="checkbox" checked><span>Review before publishing</span></span></label>
         <label class="threshold-field">Automatic citation threshold<span class="range-row"><input id="reference-threshold" type="range" min="50" max="100" value="80"><output id="reference-threshold-output">80%</output></span></label>
         <button type="submit">Start live session</button>
@@ -80,12 +80,12 @@
         <label>Source language<select id="live-source-language"></select></label>
         <label>Target language<select id="live-target-language"></select></label>
         <label>Whisper model<select id="live-whisper-model"><option value="large-v3">Large v3 · best quality</option><option value="large-v3-turbo">Large v3 Turbo · faster</option><option value="medium">Medium</option><option value="small">Small</option></select></label>
-        <label>Transcription provider<select id="live-transcription-provider"><option value="whisper">Whisper · recommended</option><option value="gemma">Whisper + local Gemma suggestion</option></select></label>
+        <label title="Hosted transcription sends each captured audio fragment to Hugging Face.">Transcription provider<select id="live-transcription-provider"><option value="huggingface">Hugging Face Whisper API · faster hosted</option><option value="whisper">Local Whisper · private</option><option value="gemma">Local Whisper + Gemma suggestion</option></select><small id="asr-route-status" class="provider-route-status" aria-live="polite">Hosted audio processing</small></label>
         <label>Text correction<select id="live-correction-provider"><option value="none">Off</option><option value="gemma">Gemma suggestions</option></select></label>
         <label>Audio segmentation<select id="segmentation-mode"><option value="auto">Automatic · pause aware</option><option value="manual">Manual · press to cut</option></select></label>
         <label id="pause-duration-field" class="pause-duration-control">Pause duration<span class="range-row"><input id="pause-duration" type="range" min="0.3" max="3" step="0.1" value="0.8"><output id="pause-duration-output">0.8s</output></span></label>
         <label class="translation-provider-control">Translation provider<select id="live-translation-provider"><option value="auto">Auto · best available</option><option value="hunyuan">Hunyuan-MT · recommended local</option><option value="deepl">DeepL API Free</option><option value="microsoft">Microsoft Translator</option><option value="google">Google Cloud Translate</option><option value="libretranslate">LibreTranslate · self-hosted</option><option value="smartcat">Smartcat · configured profile</option><option value="local">Argos · lightweight offline</option><option value="nllb">Meta NLLB-200 · prototype</option><option value="gemma">Local Gemma · offline</option></select><small id="translation-route-status" class="provider-route-status" aria-live="polite">The chosen engine will appear with each result</small></label>
-        <label class="inline-toggle" title="With Auto selected, use local engines only. Smartcat is blocked. An explicitly selected cloud provider remains explicit."><input id="live-privacy-mode" type="checkbox"><span>Privacy mode <span class="info-mark" aria-hidden="true">i</span></span></label>
+        <label class="inline-toggle" title="Blocks hosted audio transcription, keeps automatic translation routing local, and blocks Smartcat."><input id="live-privacy-mode" type="checkbox"><span>Privacy mode <span class="info-mark" aria-hidden="true">i</span></span></label>
         <label>Test audio file<input id="audio-file" type="file" accept="audio/*,.webm,.wav,.mp3,.m4a"></label>
         <button id="refresh-inputs" class="ghost" type="button">Refresh inputs</button>
         <button id="listen" type="button">Start listening</button>
@@ -107,6 +107,6 @@
     </section>
   </main>
   <div id="toast"></div>
-  <script src="/admin-assets/app.js?v=20260723e"></script>
+  <script src="/admin-assets/app.js?v=20260724a"></script>
 </body>
 </html>

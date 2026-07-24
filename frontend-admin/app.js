@@ -502,6 +502,16 @@ function syncSessionControls() {
   $("live-correction-provider").value = lecture.transcript_correction_provider || "none";
   $("live-translation-provider").value = lecture.translation_provider;
   $("live-privacy-mode").checked = lecture.privacy_mode;
+  const hostedAsr = lecture.transcription_provider === "huggingface";
+  for (const option of $("live-whisper-model").options) {
+    option.disabled = hostedAsr && ["medium", "small"].includes(option.value);
+  }
+  $("asr-route-status").textContent = hostedAsr
+    ? "Hosted API · audio fragments leave this device"
+    : lecture.transcription_provider === "gemma"
+      ? "Local Whisper with a local correction suggestion"
+      : "Local processing · audio stays on this device";
+  $("asr-route-status").classList.toggle("resolved", hostedAsr);
   const threshold = Math.round((lecture.reference_auto_accept_threshold ?? 0.8) * 100);
   $("live-reference-threshold").value = threshold;
   $("live-reference-threshold-output").textContent = `${threshold}%`;
@@ -514,7 +524,12 @@ function syncSessionControls() {
   const translationNames = {auto:"Auto",local:"Argos",microsoft:"Microsoft Translator",google:"Google Translate",deepl:"DeepL",libretranslate:"LibreTranslate",smartcat:"Smartcat",nllb:"Meta NLLB-200",hunyuan:"Hunyuan-MT",gemma:"Gemma"};
   const correction = lecture.transcript_correction_provider === "gemma" ? " · Gemma text correction" : "";
   const privacy = lecture.privacy_mode ? " · privacy mode" : "";
-  $("lecture-meta").textContent = `${lecture.speaker} · ${LANGUAGES[lecture.source_language]?.[0]} → ${lecture.languages.map(code => LANGUAGES[code]?.[0] || code).join(", ")} · ${lecture.transcription_provider === "gemma" ? "Whisper with Gemma suggestion" : `Whisper ${lecture.whisper_model}`}${correction} · ${translationNames[lecture.translation_provider]}${privacy} · ${lecture.moderator_enabled ? "Moderator review" : "Automatic publishing"}`;
+  const transcriptionName = lecture.transcription_provider === "huggingface"
+    ? `Hugging Face Whisper ${lecture.whisper_model}`
+    : lecture.transcription_provider === "gemma"
+      ? "Local Whisper with Gemma suggestion"
+      : `Local Whisper ${lecture.whisper_model}`;
+  $("lecture-meta").textContent = `${lecture.speaker} · ${LANGUAGES[lecture.source_language]?.[0]} → ${lecture.languages.map(code => LANGUAGES[code]?.[0] || code).join(", ")} · ${transcriptionName}${correction} · ${translationNames[lecture.translation_provider]}${privacy} · ${lecture.moderator_enabled ? "Moderator review" : "Automatic publishing"}`;
   $("audience-link").href = `/audience?lecture=${lecture.id}`;
   $("download-export").href = `/api/lectures/${lecture.id}/export`;
   syncTranslationRouteStatus();
@@ -634,7 +649,15 @@ async function uploadAudio(blob, offsetSeconds = 0) {
   form.append("offset_seconds", String(offsetSeconds));
   $("audio-status").textContent = "Transcribing the latest audio…";
   const response = await fetch(`${api}/lectures/${lecture.id}/audio/transcribe`, {method: "POST", body: form});
-  if (!response.ok) throw new Error(await response.text());
+  if (!response.ok) {
+    const raw = await response.text();
+    try {
+      throw new Error(JSON.parse(raw).detail || raw);
+    } catch (error) {
+      if (error instanceof SyntaxError) throw new Error(raw || `Transcription failed (${response.status})`);
+      throw error;
+    }
+  }
   const created = await response.json();
   $("audio-status").textContent = created.length ? `Created ${created.length} timestamped segment${created.length === 1 ? "" : "s"}.` : "No speech detected. Still listening…";
   $("waveform-status").textContent = created.length
@@ -748,9 +771,11 @@ async function toggleListening() {
     syncSegmentationControls();
     startCapture();
     startVoiceActivityDetection();
-    const warmup = new FormData();
-    warmup.append("model", lecture.whisper_model);
-    fetch(`${api}/whisper/warmup`, {method: "POST", body: warmup}).catch(() => {});
+    if (lecture.transcription_provider !== "huggingface") {
+      const warmup = new FormData();
+      warmup.append("model", lecture.whisper_model);
+      fetch(`${api}/whisper/warmup`, {method: "POST", body: warmup}).catch(() => {});
+    }
   } catch (error) {
     $("audio-status").textContent = error.name === "NotAllowedError"
       ? "Microphone permission denied. Allow microphone access in the browser, then try again."
@@ -761,24 +786,39 @@ async function toggleListening() {
 
 $("lecture-form").onsubmit = async (event) => {
   event.preventDefault();
-  lecture=await request("/lectures",{method:"POST",body:JSON.stringify({
-    title:$("title").value,
-    speaker:$("speaker").value,
-    source_language:$("source-language").value,
-    languages:[$("target-language").value],
-    moderator_enabled:$("moderator-enabled").checked,
-    whisper_model:$("whisper-model").value,
-    transcription_provider:$("transcription-provider").value,
-    transcript_correction_provider:$("correction-provider").value,
-    translation_provider:$("translation-provider").value,
-    privacy_mode:$("privacy-mode").checked,
-    reference_auto_accept_threshold:Number($("reference-threshold").value) / 100,
-  })});
+  try {
+    lecture=await request("/lectures",{method:"POST",body:JSON.stringify({
+      title:$("title").value,
+      speaker:$("speaker").value,
+      source_language:$("source-language").value,
+      languages:[$("target-language").value],
+      moderator_enabled:$("moderator-enabled").checked,
+      whisper_model:$("whisper-model").value,
+      transcription_provider:$("transcription-provider").value,
+      transcript_correction_provider:$("correction-provider").value,
+      translation_provider:$("translation-provider").value,
+      privacy_mode:$("privacy-mode").checked,
+      reference_auto_accept_threshold:Number($("reference-threshold").value) / 100,
+    })});
+  } catch (error) {
+    toast(error.message);
+    return;
+  }
   $("setup").classList.add("hidden"); $("studio").classList.remove("hidden");
   $("lecture-title").textContent=lecture.title;
   history.replaceState({}, "", `/?lecture=${lecture.id}`);
   syncSessionControls(); connect(); await refreshAudioInputs(false);
 };
+
+function syncSetupAsrControls() {
+  const hosted = $("transcription-provider").value === "huggingface";
+  for (const option of $("whisper-model").options) {
+    option.disabled = hosted && ["medium", "small"].includes(option.value);
+  }
+  if (hosted && ["medium", "small"].includes($("whisper-model").value)) {
+    $("whisper-model").value = "large-v3";
+  }
+}
 
 $("segment-form").onsubmit = (event) => {
   event.preventDefault();
@@ -806,12 +846,37 @@ $("reference-threshold").oninput = event => {
 };
 $("live-source-language").onchange = event => updateSession({source_language: event.target.value});
 $("live-target-language").onchange = event => updateSession({languages: [event.target.value]});
-$("live-privacy-mode").onchange = event => updateSession({privacy_mode: event.target.checked});
+$("live-privacy-mode").onchange = async event => {
+  if (event.target.checked && lecture.transcription_provider === "huggingface") {
+    event.target.checked = false;
+    toast("Choose Local Whisper before enabling Privacy mode");
+    return;
+  }
+  await updateSession({privacy_mode: event.target.checked});
+};
 $("live-whisper-model").onchange = event => {
   updateSession({whisper_model: event.target.value});
   $("audio-status").textContent = `Whisper ${event.target.value} selected. The first chunk may take longer while it loads.`;
 };
 $("live-transcription-provider").onchange = async event => {
+  if (event.target.value === "huggingface") {
+    if (lecture.privacy_mode) {
+      event.target.value = lecture.transcription_provider;
+      toast("Turn off Privacy mode before using hosted transcription");
+      return;
+    }
+    const health = await fetch("/health").then(response => response.json());
+    if (!health.huggingface_whisper.available) {
+      event.target.value = lecture.transcription_provider;
+      toast("Configure an HF token with Inference Providers permission first");
+      return;
+    }
+    if (["medium", "small"].includes(lecture.whisper_model)) {
+      await updateSession({transcription_provider: "huggingface", whisper_model: "large-v3"});
+      $("audio-status").textContent = "Hugging Face Whisper Large v3 selected. Audio fragments will be processed remotely.";
+      return;
+    }
+  }
   if (event.target.value === "gemma") {
     const health = await fetch("/health").then(response => response.json());
     if (!health.gemma_audio.available) {
@@ -820,7 +885,10 @@ $("live-transcription-provider").onchange = async event => {
       return;
     }
   }
-  updateSession({transcription_provider: event.target.value});
+  await updateSession({transcription_provider: event.target.value});
+  $("audio-status").textContent = event.target.value === "huggingface"
+    ? "Hugging Face Whisper selected. Audio fragments will be processed remotely."
+    : "Local Whisper selected. The first chunk may take longer while the model loads.";
 };
 $("live-correction-provider").onchange = async event => {
   if (event.target.value === "gemma") {
@@ -900,6 +968,8 @@ async function resumeSession() {
 }
 
 initializeLanguageMenus();
+$("transcription-provider").onchange = syncSetupAsrControls;
+syncSetupAsrControls();
 syncSegmentationControls();
 resetWaveform();
 resumeSession();

@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.evaluation import asr_metrics, mean_metrics, reference_metrics, translation_metrics  # noqa: E402
+from app.asr import huggingface_whisper  # noqa: E402
 from app.services import references, translator, whisper  # noqa: E402
 
 
@@ -113,6 +114,7 @@ def summarize(rows: list[dict], providers: list[str]) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="large-v3")
+    parser.add_argument("--asr-provider", choices=["local", "huggingface"], default="local")
     parser.add_argument("--providers", default="local,nllb,gemma,auto")
     parser.add_argument("--correction", choices=["none", "gemma"], default="none")
     parser.add_argument(
@@ -140,6 +142,7 @@ def main() -> None:
     if args.limit:
         items = items[: args.limit]
     providers = [value.strip() for value in args.providers.split(",") if value.strip()]
+    asr_service = huggingface_whisper if args.asr_provider == "huggingface" else whisper
     reused_rows = {}
     if args.reuse_asr_report:
         reused_report = json.loads(args.reuse_asr_report.read_text(encoding="utf-8"))
@@ -169,7 +172,7 @@ def main() -> None:
             }
         else:
             started = time.perf_counter()
-            result = whisper.transcribe(audio_path, "ar", args.model, whisper_prompt)
+            result = asr_service.transcribe(audio_path, "ar", args.model, whisper_prompt)
             asr_latency = time.perf_counter() - started
             hypothesis = result["text"]
         corrected = None
@@ -275,6 +278,7 @@ def main() -> None:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "manifest_version": manifest["version"],
         "model": args.model,
+        "asr_provider": args.asr_provider,
         "correction": args.correction,
         "providers": providers,
         "summary": summarize(rows, providers),

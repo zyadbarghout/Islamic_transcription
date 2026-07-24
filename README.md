@@ -13,7 +13,8 @@ observability have not been implemented.
 
 ## Features
 
-- Local `faster-whisper` transcription with Arabic hotwords and recent context
+- Hosted Hugging Face Whisper transcription with timestamped segments and explicit provenance
+- Local `faster-whisper` fallback with Arabic hotwords and recent context
 - Optional Gemma transcript-correction suggestions using the previous two segments
 - Offline and hosted translation adapters: Argos, Hunyuan-MT, NLLB, Gemma,
   LibreTranslate, DeepL, Microsoft, Google, and Smartcat
@@ -32,8 +33,8 @@ observability have not been implemented.
 
 - Python 3.12
 - Git and `curl`
-- About 3 GB free for Python packages and a Whisper model; considerably more for
-  Hunyuan-MT or NLLB
+- About 3 GB free for Python packages and a local Whisper model; hosted Whisper
+  avoids the model download. Hunyuan-MT and NLLB need considerably more.
 - A modern Chromium, Firefox, or Safari browser with microphone permission for
   live capture
 - Apple Silicon is recommended for the optional MLX Hunyuan server
@@ -104,9 +105,33 @@ Open:
 - [OpenAPI documentation](http://127.0.0.1:8000/docs) for backend integration
 - [Health and provider status](http://127.0.0.1:8000/health) to see which engines are available
 
-The first Whisper request downloads the configured model and may take several
-minutes. `large-v3` gives the best quality; `large-v3-turbo`, `medium`, and
-`small` trade accuracy for speed and memory use.
+### 5. Enable faster hosted Whisper
+
+The studio selects the Hugging Face Whisper API for new sessions. To enable it:
+
+1. Open [Hugging Face token settings](https://huggingface.co/settings/tokens).
+2. Create a fine-grained token with **Inference Providers** permission. A token
+   that grants only repository read access may not be sufficient.
+3. Set the token only in the server-side `.env` file:
+
+```bash
+HF_TOKEN=hf_your_token_here
+HF_ASR_PROVIDER=hf-inference
+```
+
+The default hosted model is `openai/whisper-large-v3`; Large v3 Turbo is also
+available. Medium and Small remain local choices because the configured hosted
+provider does not currently serve them. Set `HF_WHISPER_MODEL` only to force
+another compatible Hub model.
+
+Hosted transcription sends recorded audio fragments to Hugging Face. The studio
+labels this route and refuses it while **Privacy mode** is enabled. Local Whisper
+remains available in the same menu and never needs a token. Its first request
+downloads the selected model and may take several minutes.
+
+Inference Providers includes limited monthly experimentation credits, not
+unlimited free production usage. Review current usage and billing before a live
+event.
 
 ### Full local model setup
 
@@ -130,9 +155,9 @@ runtime databases, audio, and benchmark media are excluded from Git.
 
 ## Reviewer Workflow
 
-1. Open the moderator studio and create a lecture. Choose source and target
-   languages, Whisper size, translation provider, and whether moderator review
-   is required.
+1. Open the moderator studio and create a lecture. Choose hosted Hugging Face
+   Whisper or local Whisper, source and target languages, translation provider,
+   and whether moderator review is required.
 2. Start microphone capture or upload a test audio file. The browser must grant
    microphone permission for live capture.
 3. Review the current segment at the top of the studio. Edit source or translation
@@ -170,8 +195,14 @@ before stopping a session that must be retained.
   context or localhost for microphone access.
 - **No Quran or Hadith suggestions appear:** run the reference import command and
   verify `REFERENCE_DB_PATH`, `QURAN_SQL_PATH`, and corpus paths in `.env`.
-- **The first transcription is slow:** the Whisper model may still be downloading
-  or loading. Select a smaller model for lower-memory machines.
+- **The first local transcription is slow:** the Whisper model may still be
+  downloading or loading. Select a smaller local model for lower-memory machines.
+- **Hosted Whisper cannot be selected:** create an `HF_TOKEN` with Inference
+  Providers permission, restart the API, and inspect `huggingface_whisper` in
+  `/health`.
+- **Hosted transcription stops during a session:** the API reports permission,
+  credit, rate-limit, payload-size, and timeout failures separately. Switch the
+  session to Local Whisper to continue without the remote service.
 - **Port 8000 is occupied:** start Uvicorn manually with another port, for example
   `PYTHONPATH=backend uvicorn app.main:app --reload --port 8010`.
 - **A session disappeared after restart:** current lecture state is in memory.
@@ -229,9 +260,10 @@ reviewer explicitly uses and saves it.
 ### NLLB
 
 Choose NLLB to download `facebook/nllb-200-distilled-600M` on first use. Public
-models normally need no token. For gated/private Hub resources, create a
-read-only token in [Hugging Face token settings](https://huggingface.co/settings/tokens)
-and set `HF_TOKEN` in `.env`.
+models normally need no token. For gated/private Hub resources, create a suitable
+token in [Hugging Face token settings](https://huggingface.co/settings/tokens)
+and set `HF_TOKEN` in `.env`. Hosted ASR additionally requires Inference
+Providers permission as described above.
 
 ## Optional API Credentials
 
@@ -240,6 +272,7 @@ JavaScript or commit `.env`.
 
 | Provider | Environment variables | Where to obtain access |
 | --- | --- | --- |
+| Hugging Face Whisper API | `HF_TOKEN`, optional `HF_WHISPER_MODEL`, `HF_ASR_PROVIDER` | [Create a token](https://huggingface.co/settings/tokens) with Inference Providers permission; see the [ASR API guide](https://huggingface.co/docs/inference-providers/tasks/automatic-speech-recognition) |
 | Quran Foundation search fallback | `QF_CLIENT_ID`, `QF_CLIENT_SECRET`, `QF_ENV`, `QF_AUTH_URL`, `QF_API_URL` | [Request API access](https://api-docs.quran.com/request-access/) and follow the [Content API quickstart](https://api-docs.quran.com/docs/quickstart/) |
 | DeepL API Free | `DEEPL_API_KEY`, optional `DEEPL_API_URL` | [DeepL API plans and signup](https://www.deepl.com/pro-api) |
 | Microsoft Translator | `MICROSOFT_TRANSLATOR_KEY`, `MICROSOFT_TRANSLATOR_REGION`, optional endpoint | [Create a Translator resource](https://learn.microsoft.com/azure/ai-services/translator/how-to/create-translator-resource) |
@@ -248,10 +281,11 @@ JavaScript or commit `.env`.
 | Hosted LibreTranslate | `LIBRETRANSLATE_URL`, optional `LIBRETRANSLATE_API_KEY` | [LibreTranslate documentation](https://docs.libretranslate.com/) |
 | External Hadith search | `HADITH_SEARCH_API_URL` | Supply a backend endpoint matching the adapter contract; no stable public provider is bundled |
 
-Cloud providers receive lecture text. Enable **Privacy mode** to keep automatic
-routing on local providers; Smartcat is rejected entirely while privacy mode is on.
-Privacy mode applies to automatic routing rather than acting as a network firewall:
-an explicitly selected cloud provider remains explicit and is labelled in the UI.
+Cloud translation providers receive lecture text, and hosted ASR receives audio.
+Enable **Privacy mode** to block hosted ASR, keep automatic translation routing
+on local providers, and reject Smartcat. Other explicitly selected cloud
+translation providers remain explicit and are labelled in the UI, so Privacy
+mode is not a general network firewall.
 Provider quotas, pricing, data processing terms, and credential restrictions are
 the deployer's responsibility.
 
@@ -327,6 +361,10 @@ PYTHONPATH=backend python scripts/run_benchmarks.py \
   --providers local,nllb,gemma,auto
 ```
 
+To benchmark the hosted ASR path using configured Hugging Face credits, add
+`--asr-provider huggingface`. Reports record the ASR provider and model so local
+and hosted latency can be compared without mixing runs.
+
 See [evaluation methodology](docs/evaluation.md),
 [translation model evaluation](docs/translation-model-evaluation.md), and
 [resource and readiness notes](docs/resources-and-readiness.md). The latest
@@ -343,6 +381,10 @@ important values are:
 | `WHISPER_MODEL` | `large-v3` | Default ASR model |
 | `WHISPER_DEVICE` | `cpu` | `cpu`, `cuda`, or another supported CTranslate2 device |
 | `WHISPER_COMPUTE_TYPE` | `int8` | CTranslate2 precision |
+| `HF_TOKEN` | empty | Server-side token with Inference Providers permission |
+| `HF_WHISPER_MODEL` | empty | Optional compatible hosted model override |
+| `HF_ASR_PROVIDER` | `hf-inference` | Hosted ASR provider routed through Hugging Face |
+| `HF_ASR_TIMEOUT_SECONDS` | `120` | Hosted transcription timeout |
 | `REFERENCE_DB_PATH` | `./data/references.sqlite` | Generated local corpus index |
 | `AUDIO_STORAGE_DIR` | `./data/audio` | Original lecture audio fragments |
 | `MAX_AUDIO_UPLOAD_BYTES` | `524288000` | Per-upload size limit (500 MB) |

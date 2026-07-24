@@ -6,12 +6,12 @@ from zipfile import ZipFile
 import pytest
 from fastapi.testclient import TestClient
 
+from app.asr import huggingface_whisper
+from app.evaluation import asr_metrics, reference_metrics, translation_metrics
 from app.main import app, build_correction_context
 from app.references import LocalReferenceStore
-from app.evaluation import asr_metrics, reference_metrics, translation_metrics
 from app.schemas import ReferenceMatch
-from app.services import normalize_arabic, store
-from app.services import asr_router, gemma_audio, references, translator, whisper
+from app.services import asr_router, gemma_audio, normalize_arabic, references, store, translator, whisper
 
 
 client = TestClient(app)
@@ -200,6 +200,87 @@ def test_audio_transcription_creates_segment(monkeypatch):
         assert "path" not in manifest["audio"][0]
         assert manifest["audio"][0]["archive_path"] == "audio/sample.webm"
         assert archive.read("audio/sample.webm") == b"fake-audio-content"
+
+
+def test_huggingface_audio_transcription_routes_to_hosted_service(monkeypatch):
+    monkeypatch.setattr(
+        huggingface_whisper,
+        "status",
+        lambda: {"available": True, "configured": True},
+    )
+    lecture = client.post(
+        "/api/lectures",
+        json={
+            "title": "Hosted Audio Session",
+            "speaker": "Imam Omar",
+            "languages": ["en"],
+            "moderator_enabled": False,
+            "transcription_provider": "huggingface",
+        },
+    ).json()
+    received = {}
+
+    def transcribe(path, language, model, prompt):
+        received.update(language=language, model=model, prompt=prompt)
+        return {
+            "text": "السلام عليكم",
+            "language": "ar",
+            "confidence": 0.85,
+            "segments": [
+                {
+                    "text": "السلام عليكم",
+                    "start": 0.0,
+                    "end": 1.5,
+                    "confidence": 0.85,
+                    "asr_model": "huggingface:openai/whisper-large-v3",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(huggingface_whisper, "transcribe", transcribe)
+    response = client.post(
+        f"/api/lectures/{lecture['id']}/audio/transcribe",
+        files={"audio": ("sample.wav", b"fake-audio-content", "audio/wav")},
+    )
+
+    assert response.status_code == 200
+    assert received["language"] == "ar"
+    assert response.json()[0]["asr_model"] == "huggingface:openai/whisper-large-v3"
+
+
+def test_privacy_mode_rejects_huggingface_audio_transcription(monkeypatch):
+    response = client.post(
+        "/api/lectures",
+        json={
+            "title": "Private Hosted Session",
+            "speaker": "Imam Omar",
+            "transcription_provider": "huggingface",
+            "privacy_mode": True,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "privacy mode" in response.json()["detail"].lower()
+
+
+def test_huggingface_transcription_rejects_unsupported_whisper_model(monkeypatch):
+    monkeypatch.setattr(
+        huggingface_whisper,
+        "status",
+        lambda: {"available": True, "configured": True},
+    )
+    response = client.post(
+        "/api/lectures",
+        json={
+            "title": "Unsupported Hosted Model",
+            "speaker": "Imam Omar",
+            "transcription_provider": "huggingface",
+            "whisper_model": "medium",
+        },
+    )
+
+    assert response.status_code == 400
+    assert "large-v3" in response.json()["detail"]
 
 
 def test_audio_transcription_uses_recent_lecture_context(monkeypatch):

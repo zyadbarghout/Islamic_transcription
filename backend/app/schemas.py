@@ -18,6 +18,7 @@ TranslationProviderName = Literal[
     "hunyuan",
     "gemma",
 ]
+TranscriptionProviderName = Literal["huggingface", "whisper", "gemma"]
 
 
 def utc_now() -> datetime:
@@ -41,7 +42,7 @@ class LectureCreate(BaseModel):
     reference_auto_accept_threshold: float = Field(default=0.80, ge=0.50, le=1.0)
     auto_segmentation_pause_seconds: float = Field(default=0.8, ge=0.3, le=3.0)
     whisper_model: str = "large-v3"
-    transcription_provider: Literal["whisper", "gemma"] = "whisper"
+    transcription_provider: TranscriptionProviderName = "whisper"
     transcript_correction_provider: Literal["none", "gemma"] = "none"
     translation_provider: TranslationProviderName = "local"
     privacy_mode: bool = False
@@ -55,7 +56,7 @@ class LectureUpdate(BaseModel):
     reference_auto_accept_threshold: float | None = Field(default=None, ge=0.50, le=1.0)
     auto_segmentation_pause_seconds: float | None = Field(default=None, ge=0.3, le=3.0)
     whisper_model: str | None = None
-    transcription_provider: Literal["whisper", "gemma"] | None = None
+    transcription_provider: TranscriptionProviderName | None = None
     transcript_correction_provider: Literal["none", "gemma"] | None = None
     translation_provider: TranslationProviderName | None = None
     privacy_mode: bool | None = None
@@ -72,7 +73,7 @@ class Lecture(BaseModel):
     reference_auto_accept_threshold: float = Field(default=0.80, ge=0.50, le=1.0)
     auto_segmentation_pause_seconds: float = Field(default=0.8, ge=0.3, le=3.0)
     whisper_model: str = "large-v3"
-    transcription_provider: Literal["whisper", "gemma"] = "whisper"
+    transcription_provider: TranscriptionProviderName = "whisper"
     transcript_correction_provider: Literal["none", "gemma"] = "none"
     translation_provider: TranslationProviderName = "local"
     privacy_mode: bool = False
