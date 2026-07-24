@@ -1,0 +1,493 @@
+{
+  "version": 3,
+  "description": "Small evaluation corpus for Arabic Islamic lecture ASR, translation, and Quran/Hadith reference detection.",
+  "items": [
+    {
+      "id": "lecture_good_character_01",
+      "group": "good_character_lecture",
+      "sequence": 1,
+      "category": "lecture_hadith",
+      "audio_path": "data/audio/lecture_good_character_01.wav",
+      "transcript_ar": "وهي أولا قول النبي صلى الله عليه وسلم لا يؤمن أحدكم حتى يحب لأخيه ما يحب لنفسه",
+      "translation_en": "The first is the saying of the Prophet, \"None of you truly believes until he loves for his brother what he loves for himself.\"",
+      "reference_kind": "hadith",
+      "accepted_references": ["Bukhari 13"],
+      "source": {
+        "url": "https://www.youtube.com/watch?v=Y5MUG1AeI5c",
+        "title": "Good Character Returns Back To Four Ahadith",
+        "publisher": "AbdurRahman.org",
+        "license": "Unknown; local research evaluation only",
+        "redistribution": false
+      },
+      "fetch": {"kind": "youtube_clip", "video_id": "Y5MUG1AeI5c", "start": 92.73, "end": 105.31}
+    },
+    {
+      "id": "lecture_good_character_02",
+      "group": "good_character_lecture",
+      "sequence": 2,
+      "category": "lecture_hadith",
+      "audio_path": "data/audio/lecture_good_character_02.wav",
+      "transcript_ar": "والثاني قول النبي صلى الله عليه وسلم من كان يؤمن بالله واليوم الآخر فليقل خيرا أو ليصمت",
+      "translation_en": "The second is the saying of the Prophet, \"Whoever believes in Allah and in the Last Day, let him speak good or stay silent.\"",
+      "reference_kind": "hadith",
+      "accepted_references": ["Bukhari 6018", "Bukhari 6131", "Bukhari 6132", "Bukhari 6134", "Tirmizi 2590", "Muslim 172"],
+      "source": {
+        "url": "https://www.youtube.com/watch?v=Y5MUG1AeI5c",
+        "title": "Good Character Returns Back To Four Ahadith",
+        "publisher": "AbdurRahman.org",
+        "license": "Unknown; local research evaluation only",
+        "redistribution": false
+      },
+      "fetch": {"kind": "youtube_clip", "video_id": "Y5MUG1AeI5c", "start": 106.59, "end": 117.27}
+    },
+    {
+      "id": "lecture_good_character_03",
+      "group": "good_character_lecture",
+      "sequence": 3,
+      "category": "lecture_hadith",
+      "audio_path": "data/audio/lecture_good_character_03.wav",
+      "transcript_ar": "والثالث قول النبي عليه الصلاة والسلام لمن طلب منه أن يوصيه بوصية جامعة قال لا تغضب",
+      "translation_en": "The third is the saying of the Prophet, for the one who sought comprehensive advice from him, he said, \"Do not be angry.\"",
+      "reference_kind": "hadith",
+      "accepted_references": ["Bukhari 6112"],
+      "source": {
+        "url": "https://www.youtube.com/watch?v=Y5MUG1AeI5c",
+        "title": "Good Character Returns Back To Four Ahadith",
+        "publisher": "AbdurRahman.org",
+        "license": "Unknown; local research evaluation only",
+        "redistribution": false
+      },
+      "fetch": {"kind": "youtube_clip", "video_id": "Y5MUG1AeI5c", "start": 119.77, "end": 128.76}
+    },
+    {
+      "id": "lecture_good_character_04",
+      "group": "good_character_lecture",
+      "sequence": 4,
+      "category": "lecture_hadith",
+      "audio_path": "data/audio/lecture_good_character_04.wav",
+      "transcript_ar": "والحديث الرابع قول النبي عليه الصلاة والسلام من حسن إسلام المرء تركه ما لا يعنيه",
+      "translation_en": "The fourth hadith is the saying of the Prophet, \"From the perfection of a person's Islam is leaving that which does not concern him.\"",
+      "reference_kind": "hadith",
+      "accepted_references": ["Ibn Maja 4031", "Tirmizi 2402", "Tirmizi 2403"],
+      "source": {
+        "url": "https://www.youtube.com/watch?v=Y5MUG1AeI5c",
+        "title": "Good Character Returns Back To Four Ahadith",
+        "publisher": "AbdurRahman.org",
+        "license": "Unknown; local research evaluation only",
+        "redistribution": false
+      },
+      "fetch": {"kind": "youtube_clip", "video_id": "Y5MUG1AeI5c", "start": 130.36, "end": 141.25}
+    },
+    {
+      "id": "quran_001_001",
+      "group": "quran_recitation",
+      "sequence": 1,
+      "category": "quran",
+      "audio_path": "data/audio/quran_001_001.wav",
+      "transcript_ar": "بسم الله الرحمن الرحيم",
+      "translation_en": "In the name of God, the Lord of Mercy, the Giver of Mercy.",
+      "reference_kind": "quran",
+      "accepted_references": ["1:1"],
+      "source": {
+        "url": "https://huggingface.co/datasets/Salama1429/tarteel-ai-everyayah-Quran",
+        "title": "EveryAyah Quran ASR",
+        "publisher": "Tarteel AI / EveryAyah",
+        "license": "MIT (dataset card)",
+        "redistribution": true
+      },
+      "fetch": {"kind": "huggingface_row", "dataset": "Salama1429/tarteel-ai-everyayah-Quran", "config": "default", "split": "train", "row": 0}
+    },
+    {
+      "id": "quran_001_002",
+      "group": "quran_recitation",
+      "sequence": 2,
+      "category": "quran",
+      "audio_path": "data/audio/quran_001_002.wav",
+      "transcript_ar": "الحمد لله رب العالمين",
+      "translation_en": "Praise belongs to God, Lord of the Worlds.",
+      "reference_kind": "quran",
+      "accepted_references": ["1:2"],
+      "source": {
+        "url": "https://huggingface.co/datasets/Salama1429/tarteel-ai-everyayah-Quran",
+        "title": "EveryAyah Quran ASR",
+        "publisher": "Tarteel AI / EveryAyah",
+        "license": "MIT (dataset card)",
+        "redistribution": true
+      },
+      "fetch": {"kind": "huggingface_row", "dataset": "Salama1429/tarteel-ai-everyayah-Quran", "config": "default", "split": "train", "row": 1}
+    },
+    {
+      "id": "quran_001_005",
+      "group": "quran_recitation",
+      "sequence": 3,
+      "category": "quran",
+      "audio_path": "data/audio/quran_001_005.wav",
+      "transcript_ar": "إياك نعبد وإياك نستعين",
+      "translation_en": "It is You we worship; it is You we ask for help.",
+      "reference_kind": "quran",
+      "accepted_references": ["1:5"],
+      "source": {
+        "url": "https://huggingface.co/datasets/Salama1429/tarteel-ai-everyayah-Quran",
+        "title": "EveryAyah Quran ASR",
+        "publisher": "Tarteel AI / EveryAyah",
+        "license": "MIT (dataset card)",
+        "redistribution": true
+      },
+      "fetch": {"kind": "huggingface_row", "dataset": "Salama1429/tarteel-ai-everyayah-Quran", "config": "default", "split": "train", "row": 3}
+    },
+    {
+      "id": "hadith_jibril_01",
+      "group": "hadith_jibril",
+      "sequence": 1,
+      "category": "hadith",
+      "audio_path": "data/audio/hadith_jibril_01.wav",
+      "transcript_ar": "قال أن تؤمن بالله وملائكته وكتابه ولقائه ورسله وتؤمن بالبعث الآخر",
+      "translation_en": "He said, \"That you believe in Allah, His angels, His Books, meeting Him, His messengers, and that you believe in the Last Resurrection.\"",
+      "reference_kind": "hadith",
+      "accepted_references": ["Bukhari 50", "Muslim 97", "Sahih Muslim 10"],
+      "source": {
+        "url": "https://huggingface.co/datasets/siddiqiya/ar-quran-hadith14books-MSA",
+        "title": "Arabic Quran and Hadith ASR validation",
+        "publisher": "siddiqiya",
+        "license": "Apache-2.0",
+        "redistribution": true
+      },
+      "fetch": {"kind": "huggingface_row", "dataset": "siddiqiya/ar-quran-hadith14books-MSA", "config": "default", "split": "hadith_validation", "row": 0}
+    },
+    {
+      "id": "hadith_jibril_02",
+      "group": "hadith_jibril",
+      "sequence": 2,
+      "category": "hadith",
+      "audio_path": "data/audio/hadith_jibril_02.wav",
+      "transcript_ar": "أن تعبد الله كأنك تراه فإنك إن لا تراه فإنه يراك",
+      "translation_en": "That you worship Allah as if you see Him, for if you do not see Him, He sees you.",
+      "reference_kind": "hadith",
+      "accepted_references": ["Bukhari 50", "Muslim 97", "Sahih Muslim 10", "Ibn Maja 64"],
+      "source": {
+        "url": "https://huggingface.co/datasets/siddiqiya/ar-quran-hadith14books-MSA",
+        "title": "Arabic Quran and Hadith ASR validation",
+        "publisher": "siddiqiya",
+        "license": "Apache-2.0",
+        "redistribution": true
+      },
+      "fetch": {"kind": "huggingface_row", "dataset": "siddiqiya/ar-quran-hadith14books-MSA", "config": "default", "split": "hadith_validation", "row": 2}
+    },
+    {
+      "id": "hadith_jibril_03",
+      "group": "hadith_jibril",
+      "sequence": 3,
+      "category": "hadith",
+      "audio_path": "data/audio/hadith_jibril_03.wav",
+      "transcript_ar": "هذا جبريل جاء ليعلم الناس دينهم",
+      "translation_en": "This was Gabriel. He came to teach the people their religion.",
+      "reference_kind": "hadith",
+      "accepted_references": ["Bukhari 50", "Bukhari 4772", "Muslim 97", "Sahih Muslim 10"],
+      "source": {
+        "url": "https://huggingface.co/datasets/siddiqiya/ar-quran-hadith14books-MSA",
+        "title": "Arabic Quran and Hadith ASR validation",
+        "publisher": "siddiqiya",
+        "license": "Apache-2.0",
+        "redistribution": true
+      },
+      "fetch": {"kind": "huggingface_row", "dataset": "siddiqiya/ar-quran-hadith14books-MSA", "config": "default", "split": "hadith_validation", "row": 5}
+    },
+    {
+      "id": "islamweb_715_quran_dua",
+      "group": "islamweb_715",
+      "sequence": 1,
+      "category": "lecture_quran",
+      "audio_path": "data/audio/islamweb_715_quran_dua.wav",
+      "transcript_ar": "ربنا فاغفر لنا ذنوبنا وكفر عنا سيئاتنا وتوفنا مع الأبرار ربنا آتنا في الدنيا حسنة وفي الآخرة حسنة وقنا عذاب النار رب اجعل هذا بلدا آمنا وارزق أهله من الثمرات من آمن منهم بالله واليوم الآخر",
+      "translation_en": "Our Lord, forgive us our sins, remit from us our evil deeds, and make us die among the righteous. Our Lord, give us good in this world and good in the Hereafter, and guard us from the punishment of the Fire. My Lord, make this a secure land and provide its people with fruits, those among them who believe in Allah and the Last Day.",
+      "translation_reference": {
+        "quality": "silver",
+        "origin": "model_authored_with_canonical_quran_check",
+        "review_status": "human_review_required"
+      },
+      "reference_kind": "quran",
+      "accepted_references": ["3:193", "2:201", "2:126"],
+      "reference_groups": [["3:193"], ["2:201"], ["2:126"]],
+      "reference_annotations": [
+        {"kind": "quran", "reference": "3:193", "coverage": "partial_verse", "start_char": 0, "end_char": 56, "quoted_arabic": "ربنا فاغفر لنا ذنوبنا وكفر عنا سيئاتنا وتوفنا مع الأبرار", "annotation_source": "publisher_html_ayat_markup"},
+        {"kind": "quran", "reference": "2:201", "coverage": "partial_verse", "start_char": 57, "end_char": 113, "quoted_arabic": "ربنا آتنا في الدنيا حسنة وفي الآخرة حسنة وقنا عذاب النار", "annotation_source": "publisher_html_ayat_markup"},
+        {"kind": "quran", "reference": "2:126", "coverage": "partial_verse", "start_char": 114, "end_char": 188, "quoted_arabic": "رب اجعل هذا بلدا آمنا وارزق أهله من الثمرات من آمن منهم بالله واليوم الآخر", "annotation_source": "publisher_html_ayat_markup"}
+      ],
+      "source": {
+        "url": "https://audio.islamweb.org/audio/index.php?audioid=715&full=1&page=FullContent",
+        "title": "ماذا ينقصنا؟",
+        "speaker": "محمد صالح المنجد",
+        "publisher": "Islamweb",
+        "license": "No redistribution license found; local research evaluation only",
+        "redistribution": false,
+        "transcript_provenance": "publisher_transcript"
+      },
+      "fetch": {"kind": "islamweb_clip", "audio_id": 715, "start": 29.8, "end": 52.6}
+    },
+    {
+      "id": "islamweb_715_commentary",
+      "group": "islamweb_715",
+      "sequence": 2,
+      "category": "lecture_no_reference",
+      "audio_path": "data/audio/islamweb_715_commentary.wav",
+      "transcript_ar": "أيها الإخوة سلام الله عليكم ورحمته وبركاته عنوان درسنا إن شاء الله ماذا ينقصنا ولقد تأملت في النواقص التي تنقصنا نحن المسلمين",
+      "translation_en": "Brothers, may Allah's peace, mercy, and blessings be upon you. The title of our lesson, Allah willing, is \"What Are We Missing?\" I have reflected on the shortcomings that we Muslims have.",
+      "translation_reference": {
+        "quality": "silver",
+        "origin": "model_authored",
+        "review_status": "human_review_required"
+      },
+      "reference_kind": "none",
+      "accepted_references": [],
+      "reference_groups": [],
+      "reference_annotations": [],
+      "source": {
+        "url": "https://audio.islamweb.org/audio/index.php?audioid=715&full=1&page=FullContent",
+        "title": "ماذا ينقصنا؟",
+        "speaker": "محمد صالح المنجد",
+        "publisher": "Islamweb",
+        "license": "No redistribution license found; local research evaluation only",
+        "redistribution": false,
+        "transcript_provenance": "publisher_transcript"
+      },
+      "fetch": {"kind": "islamweb_clip", "audio_id": 715, "start": 52.7, "end": 75.95}
+    },
+    {
+      "id": "islamweb_442573_hadith_revelation",
+      "group": "islamweb_442573",
+      "sequence": 1,
+      "category": "lecture_hadith",
+      "audio_path": "data/audio/islamweb_442573_hadith_revelation.wav",
+      "transcript_ar": "وقال له اقرأ فقال عليه الصلاة والسلام ما أنا بقارئ فأخذه فغطه حتى بلغ منه الجهد ثم أرسله فقال له اقرأ فقال ما أنا بقارئ فأخذه فغطه حتى بلغ منه الجهد ثم أرسله فقال اقرأ قال ما أنا بقارئ",
+      "translation_en": "He said to him, \"Read.\" The Prophet, peace and blessings be upon him, replied, \"I am not a reader.\" He seized him and pressed him until he reached the limit of his endurance, then released him and said, \"Read.\" He replied, \"I am not a reader.\" He seized and pressed him again until he reached the limit of his endurance, then released him and said, \"Read.\" He replied, \"I am not a reader.\"",
+      "translation_reference": {
+        "quality": "silver",
+        "origin": "model_authored_with_canonical_hadith_check",
+        "review_status": "human_review_required"
+      },
+      "reference_kind": "hadith",
+      "accepted_references": ["Bukhari 3", "Sahih al-Bukhari 3"],
+      "reference_groups": [["Bukhari 3", "Sahih al-Bukhari 3"]],
+      "reference_annotations": [
+        {"kind": "hadith", "reference": "Bukhari 3", "coverage": "excerpt", "start_char": 8, "end_char": 79, "quoted_arabic": "اقرأ فقال عليه الصلاة والسلام ما أنا بقارئ فأخذه فغطه حتى بلغ منه الجهد", "annotation_source": "publisher_html_hadeeth_markup"}
+      ],
+      "source": {
+        "url": "https://audio.islamweb.org/audio/index.php?audioid=442573&full=1&page=FullContent",
+        "title": "بداية نزول الوحي",
+        "speaker": "عبد الحي يوسف",
+        "publisher": "Islamweb",
+        "license": "No redistribution license found; local research evaluation only",
+        "redistribution": false,
+        "transcript_provenance": "publisher_transcript"
+      },
+      "fetch": {"kind": "islamweb_clip", "audio_id": 442573, "start": 62.9, "end": 92.85}
+    },
+    {
+      "id": "islamweb_442573_quran_first_revelation",
+      "group": "islamweb_442573",
+      "sequence": 2,
+      "category": "lecture_quran",
+      "audio_path": "data/audio/islamweb_442573_quran_first_revelation.wav",
+      "transcript_ar": "فتلا عليه قول ربنا جل جلاله اقرأ باسم ربك الذي خلق خلق الإنسان من علق اقرأ وربك الأكرم الذي علم بالقلم علم الإنسان ما لم يعلم وكانت هذه الآيات الخمس هي أول ما نزل من القرآن على قلب محمد صلى الله عليه وسلم",
+      "translation_en": "Then he recited to him the words of our Lord, majestic is His glory: \"Read in the name of your Lord who created; created man from a clot. Read, and your Lord is the Most Bountiful, who taught by the pen, taught man that which he knew not.\" These five verses were the first of the Qur'an to be revealed to the heart of Muhammad, peace and blessings be upon him.",
+      "translation_reference": {
+        "quality": "silver",
+        "origin": "model_authored_with_canonical_quran_check",
+        "review_status": "human_review_required"
+      },
+      "reference_kind": "quran",
+      "accepted_references": ["96:1", "96:2", "96:3", "96:4", "96:5"],
+      "reference_groups": [["96:1"], ["96:2"], ["96:3"], ["96:4"], ["96:5"]],
+      "reference_annotations": [
+        {"kind": "quran", "reference": "96:1-5", "coverage": "complete_verses", "start_char": 28, "end_char": 125, "quoted_arabic": "اقرأ باسم ربك الذي خلق خلق الإنسان من علق اقرأ وربك الأكرم الذي علم بالقلم علم الإنسان ما لم يعلم", "annotation_source": "publisher_html_ayat_markup"}
+      ],
+      "source": {
+        "url": "https://audio.islamweb.org/audio/index.php?audioid=442573&full=1&page=FullContent",
+        "title": "بداية نزول الوحي",
+        "speaker": "عبد الحي يوسف",
+        "publisher": "Islamweb",
+        "license": "No redistribution license found; local research evaluation only",
+        "redistribution": false,
+        "transcript_provenance": "publisher_transcript"
+      },
+      "fetch": {"kind": "islamweb_clip", "audio_id": 442573, "start": 92.7, "end": 120.0}
+    },
+    {
+      "id": "islamweb_143039_commentary",
+      "group": "islamweb_143039",
+      "sequence": 1,
+      "category": "lecture_no_reference",
+      "audio_path": "data/audio/islamweb_143039_commentary.wav",
+      "transcript_ar": "والله سبحانه وتعالى جعل هذا القرآن أعظم معجزات نبينا الكريم صلى الله عليه وسلم مع كثرة ما أجرى الله لنبينا صلى الله عليه وسلم من معجزات إلا أنني أود أن أؤكد للمسلمين والمسلمات بأن أعظم وأكرم وأخلد وأبقى معجزة لنبينا صلى الله عليه وسلم هي القرآن الكريم",
+      "translation_en": "Allah, exalted is He, made this Qur'an the greatest miracle of our noble Prophet, peace and blessings be upon him. Despite the many miracles Allah granted our Prophet, I want to emphasize to Muslim men and women that the greatest, most honored, most enduring, and lasting miracle of our Prophet is the Noble Qur'an.",
+      "translation_reference": {
+        "quality": "silver",
+        "origin": "model_authored",
+        "review_status": "human_review_required"
+      },
+      "reference_kind": "none",
+      "accepted_references": [],
+      "reference_groups": [],
+      "reference_annotations": [],
+      "source": {
+        "url": "https://audio.islamweb.org/audio/index.php?audioid=143039&page=FullContent",
+        "title": "فضل القرآن",
+        "speaker": "محمد حسان",
+        "publisher": "Islamweb",
+        "license": "No redistribution license found; local research evaluation only",
+        "redistribution": false,
+        "transcript_provenance": "publisher_transcript"
+      },
+      "fetch": {"kind": "islamweb_clip", "audio_id": 143039, "start": 94.7, "end": 119.8}
+    },
+    {
+      "id": "islamweb_461339_commentary",
+      "group": "islamweb_461339",
+      "sequence": 1,
+      "category": "lecture_no_reference",
+      "audio_path": "data/audio/islamweb_461339_commentary.wav",
+      "transcript_ar": "والمهمة الأولى من هذه المهمات هي تعلم ما أمر الله به وهي مهمة نبيلة شريفة جاء في أهميتها عدد كثير من النصوص الصحيحة",
+      "translation_en": "The first of these duties is to learn what Allah has commanded. It is a noble and honorable duty, and many authentic texts speak of its importance.",
+      "translation_reference": {
+        "quality": "silver",
+        "origin": "model_authored",
+        "review_status": "human_review_required"
+      },
+      "reference_kind": "none",
+      "accepted_references": [],
+      "reference_groups": [],
+      "reference_annotations": [],
+      "source": {
+        "url": "https://audio.islamweb.org/audio/index.php?audioid=461339&page=FullContent",
+        "title": "أهمية العلم والتعليم",
+        "speaker": "محمد الحسن الددو الشنقيطي",
+        "publisher": "Islamweb",
+        "license": "No redistribution license found; local research evaluation only",
+        "redistribution": false,
+        "transcript_provenance": "publisher_transcript"
+      },
+      "fetch": {"kind": "islamweb_clip", "audio_id": 461339, "start": 36.9, "end": 52.5}
+    },
+    {
+      "id": "islamweb_461339_quran_knowledge_1",
+      "group": "islamweb_461339",
+      "sequence": 2,
+      "category": "lecture_quran",
+      "audio_path": "data/audio/islamweb_461339_quran_knowledge_1.wav",
+      "transcript_ar": "وذلك أن الله سبحانه وتعالى عظم منزلة أهل العلم وأشهدهم على أعظم شهادة بعد أن شهد بها وأشهد بها ملائكته فقال تعالى شهد الله أنه لا إله إلا هو والملائكة وأولو العلم وأخبر أنهم وحدهم الذين يخشونه حق خشيته فقال إنما يخشى الله من عباده العلماء وأخبر أنهم وحدهم المؤهلون لفهم كلامه فقال وتلك الأمثال نضربها للناس وما يعقلها إلا العالمون",
+      "translation_en": "That is because Allah, exalted is He, raised the rank of people of knowledge and called them to bear the greatest testimony after bearing it Himself and calling His angels to it. He said: \"Allah bears witness that there is no deity except Him, as do the angels and those endowed with knowledge.\" He informed us that they alone truly fear Him: \"Only those of His servants who have knowledge fear Allah.\" He also said that they alone are qualified to understand His words: \"These are the parables We set forth for people, but none understands them except those of knowledge.\"",
+      "translation_reference": {
+        "quality": "silver",
+        "origin": "model_authored_with_canonical_quran_check",
+        "review_status": "human_review_required"
+      },
+      "reference_kind": "quran",
+      "accepted_references": ["3:18", "35:28", "29:43"],
+      "reference_groups": [["3:18"], ["35:28"], ["29:43"]],
+      "reference_annotations": [
+        {"kind": "quran", "reference": "3:18", "coverage": "partial_verse", "start_char": 114, "end_char": 162, "quoted_arabic": "شهد الله أنه لا إله إلا هو والملائكة وأولو العلم", "annotation_source": "publisher_html_ayat_markup"},
+        {"kind": "quran", "reference": "35:28", "coverage": "partial_verse", "start_char": 207, "end_char": 238, "quoted_arabic": "إنما يخشى الله من عباده العلماء", "annotation_source": "publisher_html_ayat_markup"},
+        {"kind": "quran", "reference": "29:43", "coverage": "complete_verse", "start_char": 281, "end_char": 330, "quoted_arabic": "وتلك الأمثال نضربها للناس وما يعقلها إلا العالمون", "annotation_source": "publisher_html_ayat_markup"}
+      ],
+      "source": {
+        "url": "https://audio.islamweb.org/audio/index.php?audioid=461339&page=FullContent",
+        "title": "أهمية العلم والتعليم",
+        "speaker": "محمد الحسن الددو الشنقيطي",
+        "publisher": "Islamweb",
+        "license": "No redistribution license found; local research evaluation only",
+        "redistribution": false,
+        "transcript_provenance": "publisher_transcript"
+      },
+      "fetch": {"kind": "islamweb_clip", "audio_id": 461339, "start": 52.3, "end": 84.95}
+    },
+    {
+      "id": "islamweb_461339_quran_knowledge_2",
+      "group": "islamweb_461339",
+      "sequence": 3,
+      "category": "lecture_quran",
+      "audio_path": "data/audio/islamweb_461339_quran_knowledge_2.wav",
+      "transcript_ar": "وحكم لصالحهم على من سواهم في قوله قل هل يستوي الذين يعلمون والذين لا يعلمون إنما يتذكر أولو الألباب وأخبر أنه يرفع درجاتهم فقال يرفع الله الذين آمنوا منكم والذين أوتوا العلم درجات والله بما تعملون خبير",
+      "translation_en": "He judged in their favor over others in His saying: \"Say: Are those who know equal to those who do not know? Only people of understanding take heed.\" He also informed us that He raises their ranks, saying: \"Allah will raise in rank those of you who believe and those who have been given knowledge. Allah is fully aware of what you do.\"",
+      "translation_reference": {
+        "quality": "silver",
+        "origin": "model_authored_with_canonical_quran_check",
+        "review_status": "human_review_required"
+      },
+      "reference_kind": "quran",
+      "accepted_references": ["39:9", "58:11"],
+      "reference_groups": [["39:9"], ["58:11"]],
+      "reference_annotations": [
+        {"kind": "quran", "reference": "39:9", "coverage": "partial_verse", "start_char": 34, "end_char": 99, "quoted_arabic": "قل هل يستوي الذين يعلمون والذين لا يعلمون إنما يتذكر أولو الألباب", "annotation_source": "publisher_html_ayat_markup"},
+        {"kind": "quran", "reference": "58:11", "coverage": "partial_verse", "start_char": 128, "end_char": 201, "quoted_arabic": "يرفع الله الذين آمنوا منكم والذين أوتوا العلم درجات والله بما تعملون خبير", "annotation_source": "publisher_html_ayat_markup"}
+      ],
+      "source": {
+        "url": "https://audio.islamweb.org/audio/index.php?audioid=461339&page=FullContent",
+        "title": "أهمية العلم والتعليم",
+        "speaker": "محمد الحسن الددو الشنقيطي",
+        "publisher": "Islamweb",
+        "license": "No redistribution license found; local research evaluation only",
+        "redistribution": false,
+        "transcript_provenance": "publisher_transcript"
+      },
+      "fetch": {"kind": "islamweb_clip", "audio_id": 461339, "start": 85.25, "end": 111.1}
+    },
+    {
+      "id": "sat_sermon_1_major_sins_hadith",
+      "group": "sat_sermon_1",
+      "sequence": 1,
+      "category": "lecture_hadith",
+      "audio_path": "data/audio/sat_sermon_1_major_sins_hadith.wav",
+      "transcript_ar": "أما يعلم العاق أنه بعقوقه هذا يعد مصرا على كبيرة من كبائر الذنوب التي قال النبي صلى الله عليه وسلم عنها ألا أنبئكم بأكبر الكبائر قالها ثلاثا قالوا بلى يا رسول الله قال الإشراك بالله وعقوق الوالدين وجلس وكان متكئا فقال ألا وقول الزور رواه البخاري ومسلم",
+      "translation_en": "Does the disobedient child not know that by persisting in this disobedience he is persisting in one of the major sins? The Prophet, peace and blessings be upon him, said about them, \"Shall I tell you of the greatest major sins?\" He said it three times. They replied, \"Yes, Messenger of Allah.\" He said, \"Associating partners with Allah and disobedience to parents.\" He had been reclining, then sat up and said, \"And indeed, false speech.\" It was narrated by al-Bukhari and Muslim.",
+      "translation_reference": {
+        "quality": "silver",
+        "origin": "model_authored_with_canonical_hadith_check",
+        "review_status": "human_review_required"
+      },
+      "reference_kind": "hadith",
+      "accepted_references": ["Bukhari 2654", "Sahih al-Bukhari 2460", "Muslim 257", "Sahih Muslim 126"],
+      "reference_groups": [["Bukhari 2654", "Sahih al-Bukhari 2460", "Muslim 257", "Sahih Muslim 126"]],
+      "reference_annotations": [
+        {"kind": "hadith", "reference": "Bukhari 2654", "coverage": "excerpt", "start_char": 104, "end_char": 232, "quoted_arabic": "ألا أنبئكم بأكبر الكبائر قالها ثلاثا قالوا بلى يا رسول الله قال الإشراك بالله وعقوق الوالدين وجلس وكان متكئا فقال ألا وقول الزور", "annotation_source": "manual_canonical_alignment"}
+      ],
+      "source": {
+        "url": "https://data.mendeley.com/datasets/fnz5bt24st/1",
+        "title": "بر الوالدين ... حسنات وبركات",
+        "speaker": "الشيخ سعود الشريم",
+        "publisher": "Sermon Audio and Text Dataset (SAT), Samah Abbas",
+        "license": "CC BY 4.0",
+        "redistribution": true,
+        "transcript_provenance": "dataset_transcript"
+      },
+      "fetch": {"kind": "mendeley_sat_sequence", "sermon": "sermon_1", "start_index": 352, "end_index": 365}
+    },
+    {
+      "id": "sat_sermon_1_parenting_commentary",
+      "group": "sat_sermon_1",
+      "sequence": 2,
+      "category": "lecture_no_reference",
+      "audio_path": "data/audio/sat_sermon_1_parenting_commentary.wav",
+      "transcript_ar": "الحمد لله على إحسانه والشكر له على توفيقه وامتنانه وأصلي وأسلم على رسوله الداعي إلى رضوانه وبعد فاتقوا الله عباد الله واعلموا أن للثمر بذرا وللبذر سقاية فكذلكم البر له بذر وله سقاية فحري بالوالدين أن يحسنا تربية الأبناء وينشئانهم نشأ صالحا وإنما يكون الجذاذ يوم الحصاد فعند الجذاذ يتبين حلو الثمار من مرها ومن أحسن غراسه حسن قطافه",
+      "translation_en": "Praise be to Allah for His beneficence, and thanks to Him for His guidance and favor. I invoke blessings and peace upon His Messenger who calls to His pleasure. Servants of Allah, be mindful of Allah. Know that fruit has seed and seed needs watering; likewise, dutifulness has seed and watering. Parents should therefore raise their children well and nurture them in righteousness. Harvest comes on the day of reaping, when the sweet fruit is distinguished from the bitter. Whoever plants well will reap well.",
+      "translation_reference": {
+        "quality": "silver",
+        "origin": "model_authored",
+        "review_status": "human_review_required"
+      },
+      "reference_kind": "none",
+      "accepted_references": [],
+      "reference_groups": [],
+      "reference_annotations": [],
+      "source": {
+        "url": "https://data.mendeley.com/datasets/fnz5bt24st/1",
+        "title": "بر الوالدين ... حسنات وبركات",
+        "speaker": "الشيخ سعود الشريم",
+        "publisher": "Sermon Audio and Text Dataset (SAT), Samah Abbas",
+        "license": "CC BY 4.0",
+        "redistribution": true,
+        "transcript_provenance": "dataset_transcript"
+      },
+      "fetch": {"kind": "mendeley_sat_sequence", "sermon": "sermon_1", "start_index": 500, "end_index": 515}
+    }
+  ]
+}

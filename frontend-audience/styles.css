@@ -1,0 +1,131 @@
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Noto+Naskh+Arabic:wght@500;600&display=swap');
+
+:root {
+  --bg: #f3f0e8;
+  --card: #fffdf8;
+  --gold: #a97d28;
+  --ink: #183129;
+  --line: color-mix(in srgb, var(--ink) 14%, transparent);
+  --muted: #68776f;
+}
+
+* { box-sizing: border-box; letter-spacing: 0; }
+html { scroll-behavior: smooth; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  font-family: "DM Sans", sans-serif;
+  margin: 0;
+  min-height: 100vh;
+}
+body.dark { --bg: #10251e; --card: #18352b; --ink: #f3efe3; --muted: #a5b5ae; }
+.hidden { display: none !important; }
+
+header {
+  align-items: center;
+  backdrop-filter: blur(14px);
+  background: color-mix(in srgb, var(--bg) 92%, transparent);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  height: 78px;
+  justify-content: space-between;
+  padding: 0 5vw;
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+.brand { align-items: center; display: flex; gap: 12px; min-width: 0; }
+.brand > span {
+  background: var(--ink);
+  border-radius: 50%;
+  color: var(--bg);
+  display: grid;
+  flex: 0 0 auto;
+  font: 28px "Noto Naskh Arabic", serif;
+  height: 38px;
+  place-items: center;
+  width: 38px;
+}
+.brand small { color: var(--muted); display: block; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.controls { align-items: center; display: flex; flex: 0 0 auto; gap: 8px; }
+.controls select,
+.controls button {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--ink);
+  min-height: 36px;
+  padding: 8px 10px;
+}
+.controls button { cursor: pointer; }
+.live { color: #177456; font-size: 10px; font-weight: 700; }
+.live i { background: #26a97c; border-radius: 50%; display: inline-block; height: 7px; margin-right: 5px; width: 7px; }
+
+main { margin: 0 auto; padding: 34px 0 64px; width: min(940px, 90vw); }
+#welcome { padding: 16vh 0; text-align: center; }
+#welcome p { color: var(--gold); font-size: 11px; font-weight: 700; }
+#welcome h1 { font-size: 72px; line-height: 1; margin: 20px 0; }
+#welcome span { color: var(--muted); }
+
+.stream-toolbar {
+  align-items: center;
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  min-height: 58px;
+  position: sticky;
+  top: 78px;
+  z-index: 8;
+}
+.stream-toolbar span { color: var(--gold); display: block; font-size: 10px; font-weight: 700; text-transform: uppercase; }
+.stream-toolbar strong { display: block; font-size: 14px; margin-top: 2px; }
+.latest-button {
+  background: var(--ink);
+  border: 0;
+  border-radius: 6px;
+  color: var(--bg);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  min-height: 36px;
+  padding: 8px 13px;
+}
+
+#feed { display: grid; }
+.entry { border-bottom: 1px solid var(--line); padding: 32px 0 38px; scroll-margin-top: 150px; }
+.entry:first-child { animation: up .35s ease; }
+.entry-meta { align-items: center; color: var(--muted); display: flex; font-size: 11px; justify-content: space-between; }
+.latest-marker { background: #dceee6; border-radius: 4px; color: #176b52; font-size: 9px; padding: 5px 7px; text-transform: uppercase; }
+.entry .arabic { color: var(--muted); font: 25px/1.8 "Noto Naskh Arabic", serif; margin: 18px 0 10px; text-align: right; }
+.entry .translation { font-size: 42px; line-height: 1.22; margin: 12px 0 0; overflow-wrap: anywhere; }
+.large .entry .translation { font-size: 56px; }
+
+footer { color: var(--muted); display: flex; font-size: 10px; justify-content: space-between; padding: 18px 5vw; }
+@keyframes up { from { opacity: 0; transform: translateY(12px); } }
+
+@media (max-width: 650px) {
+  header { height: 70px; padding: 10px 4vw; }
+  .brand > span { height: 34px; width: 34px; }
+  .brand strong { display: none; }
+  .brand small { max-width: 116px; }
+  .controls { gap: 4px; }
+  .controls select { max-width: 92px; }
+  .live { display: none; }
+  main { padding-top: 18px; width: 92vw; }
+  #welcome { padding: 12vh 0; }
+  #welcome h1 { font-size: 46px; }
+  .stream-toolbar { top: 70px; }
+  .entry { padding: 24px 0 30px; }
+  .entry .arabic { font-size: 22px; }
+  .entry .translation { font-size: 30px; }
+  .large .entry .translation { font-size: 38px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .entry:first-child { animation: none; }
+}

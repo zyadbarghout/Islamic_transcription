@@ -1,0 +1,25 @@
+services:
+  backend:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WHISPER_MODEL: ${WHISPER_MODEL:-large-v3}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+      REFERENCE_DB_PATH: /app/data/references.sqlite
+      AUDIO_STORAGE_DIR: /app/data/audio
+      HUNYUAN_TRANSLATION_URL: ${HUNYUAN_TRANSLATION_URL:-http://host.docker.internal:8081}
+      LIBRETRANSLATE_URL: ${LIBRETRANSLATE_URL:-http://host.docker.internal:5000}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+      - huggingface_cache:/root/.cache/huggingface
+
+volumes:
+  huggingface_cache:

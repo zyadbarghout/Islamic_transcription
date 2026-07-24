@@ -1,0 +1,16 @@
+.env
+.venv/
+.venv-*/
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store
+models/*
+!models/.gitkeep
+data/*
+!data/.gitkeep
+datasets/hadith/sanad-hadith/
+datasets/hadith/lk-hadith/
+benchmarks/data/
+benchmarks/results/*.json
+benchmarks/review.html

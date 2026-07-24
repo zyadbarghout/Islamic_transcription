@@ -1,0 +1,14 @@
+.env
+.git
+.github
+.pytest_cache
+.venv*
+**/__pycache__
+**/*.pyc
+benchmarks/data
+benchmarks/results
+benchmarks/review.html
+data
+models
+datasets/hadith/*/.git
+.DS_Store

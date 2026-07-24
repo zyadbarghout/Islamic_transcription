@@ -1,0 +1,6 @@
+-r requirements.txt
+pytest==8.3.5
+httpx==0.28.1
+jiwer==4.0.0
+sacrebleu==2.6.0
+yt-dlp==2026.7.4

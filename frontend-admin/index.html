@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ILTP Moderator</title>
+  <link rel="stylesheet" href="/admin-assets/styles.css">
+  <link rel="stylesheet" href="/admin-assets/live-controls.css?v=20260723e">
+</head>
+<body>
+  <aside>
+    <div class="brand"><span>إ</span><strong>ILTP</strong></div>
+    <nav>
+      <a class="nav active" href="/">Live studio</a>
+      <a class="nav" href="/audience" target="_blank">Audience display</a>
+      <a class="nav" href="/docs" target="_blank">API reference</a>
+    </nav>
+    <div class="operator"><span class="avatar">ZA</span><div><strong>Moderator</strong><small>Online</small></div></div>
+  </aside>
+  <main>
+    <header>
+      <div><p class="eyebrow">Moderator workspace</p><h1>Live translation studio</h1></div>
+      <div class="header-actions"><span class="live"><i></i> Live</span><a class="ghost" href="/audience" target="_blank">Audience view ↗</a></div>
+    </header>
+    <section class="setup" id="setup">
+      <div><p class="eyebrow">Start a session</p><h2>Prepare a live lecture</h2><p>Create the room, then stream or paste Arabic transcript segments for review.</p></div>
+      <form id="lecture-form">
+        <label>Lecture title<input id="title" value="Friday Khutbah"></label>
+        <label>Speaker<input id="speaker" value="Imam Ahmad"></label>
+        <label>Translate from<select id="source-language"></select></label>
+        <label>Translate to<select id="target-language"></select></label>
+        <label>Whisper model<select id="whisper-model"><option value="large-v3">Large v3 · best quality</option><option value="large-v3-turbo">Large v3 Turbo · faster</option><option value="medium">Medium</option><option value="small">Small</option></select></label>
+        <label>Transcription provider<select id="transcription-provider"><option value="whisper">Whisper · recommended</option><option value="gemma">Whisper + local Gemma suggestion</option></select></label>
+        <label>Text correction<select id="correction-provider"><option value="none">Off</option><option value="gemma">Gemma suggestions</option></select></label>
+        <label>Translation provider<select id="translation-provider"><option value="auto">Auto · best available</option><option value="hunyuan">Hunyuan-MT · recommended local</option><option value="deepl">DeepL API Free</option><option value="microsoft">Microsoft Translator</option><option value="google">Google Cloud Translate</option><option value="libretranslate">LibreTranslate · self-hosted</option><option value="smartcat">Smartcat · configured profile</option><option value="local">Argos · lightweight offline</option><option value="nllb">Meta NLLB-200 · prototype</option><option value="gemma">Local Gemma · offline</option></select></label>
+        <label class="toggle-label" title="With Auto selected, use local engines only. Smartcat is blocked. An explicitly selected cloud provider remains explicit.">Privacy mode <span class="info-mark" aria-hidden="true">i</span><span class="toggle-row"><input id="privacy-mode" type="checkbox"><span>Keep automatic routing local</span></span></label>
+        <label class="toggle-label">Moderator mode<span class="toggle-row"><input id="moderator-enabled" type="checkbox" checked><span>Review before publishing</span></span></label>
+        <label class="threshold-field">Automatic citation threshold<span class="range-row"><input id="reference-threshold" type="range" min="50" max="100" value="80"><output id="reference-threshold-output">80%</output></span></label>
+        <button type="submit">Start live session</button>
+      </form>
+    </section>
+    <section id="studio" class="hidden">
+      <div class="session-bar">
+        <div><span class="live"><i></i> Broadcasting</span><h2 id="lecture-title"></h2><p id="lecture-meta"></p></div>
+        <div class="session-actions">
+          <label class="inline-toggle"><input id="live-moderator" type="checkbox"><span>Moderator mode</span></label>
+          <label id="live-threshold-field" class="threshold-control"><span>Auto citation</span><input id="live-reference-threshold" type="range" min="50" max="100" value="80"><output id="live-reference-threshold-output">80%</output></label>
+          <button id="seed" class="ghost">Load demo transcript</button>
+          <a id="download-export" class="ghost" download>Download package</a>
+          <a id="audience-link" class="ghost" target="_blank">Open audience ↗</a>
+        </div>
+      </div>
+      <section id="review-console" class="review-console">
+        <header class="review-console-header">
+          <div>
+            <p class="eyebrow">Review queue</p>
+            <div class="review-heading-row"><h3 id="review-title">Current segment</h3><span id="review-position" class="queue-position">Waiting</span></div>
+          </div>
+          <div class="queue-progress-block">
+            <div class="queue-progress-copy"><span id="review-badge">0 to review</span><span id="review-complete-count">0 completed</span></div>
+            <div class="queue-progress" aria-hidden="true"><span id="review-progress"></span></div>
+          </div>
+        </header>
+        <div id="decision-flash" class="decision-flash" aria-live="polite"></div>
+        <div id="detail" class="review-detail empty"><strong>Waiting for speech</strong><p>The next transcript will appear here for review.</p></div>
+      </section>
+      <section class="review-ledger" aria-label="Review history">
+        <div class="review-tabs" role="tablist" aria-label="Segment views">
+          <button class="review-tab active" type="button" role="tab" aria-selected="true" data-review-tab="queue">Queue <span id="queue-tab-count">0</span></button>
+          <button class="review-tab" type="button" role="tab" aria-selected="false" data-review-tab="published">Published <span id="published-tab-count">0</span></button>
+          <button class="review-tab" type="button" role="tab" aria-selected="false" data-review-tab="rejected">Rejected <span id="rejected-tab-count">0</span></button>
+          <button class="review-tab" type="button" role="tab" aria-selected="false" data-review-tab="modified">Modified <span id="modified-tab-count">0</span></button>
+        </div>
+        <div id="segments" class="segment-list ledger-list" role="tabpanel"></div>
+      </section>
+      <div class="operations-divider"><span>Live capture</span></div>
+      <section class="audio-console">
+        <div><p class="eyebrow">Audio input</p><h3>Live microphone</h3><p id="audio-status">Choose an input, then start listening.</p></div>
+        <label>Input device<select id="audio-input"><option value="">Default microphone</option></select></label>
+        <label>Source language<select id="live-source-language"></select></label>
+        <label>Target language<select id="live-target-language"></select></label>
+        <label>Whisper model<select id="live-whisper-model"><option value="large-v3">Large v3 · best quality</option><option value="large-v3-turbo">Large v3 Turbo · faster</option><option value="medium">Medium</option><option value="small">Small</option></select></label>
+        <label>Transcription provider<select id="live-transcription-provider"><option value="whisper">Whisper · recommended</option><option value="gemma">Whisper + local Gemma suggestion</option></select></label>
+        <label>Text correction<select id="live-correction-provider"><option value="none">Off</option><option value="gemma">Gemma suggestions</option></select></label>
+        <label>Audio segmentation<select id="segmentation-mode"><option value="auto">Automatic · pause aware</option><option value="manual">Manual · press to cut</option></select></label>
+        <label id="pause-duration-field" class="pause-duration-control">Pause duration<span class="range-row"><input id="pause-duration" type="range" min="0.3" max="3" step="0.1" value="0.8"><output id="pause-duration-output">0.8s</output></span></label>
+        <label class="translation-provider-control">Translation provider<select id="live-translation-provider"><option value="auto">Auto · best available</option><option value="hunyuan">Hunyuan-MT · recommended local</option><option value="deepl">DeepL API Free</option><option value="microsoft">Microsoft Translator</option><option value="google">Google Cloud Translate</option><option value="libretranslate">LibreTranslate · self-hosted</option><option value="smartcat">Smartcat · configured profile</option><option value="local">Argos · lightweight offline</option><option value="nllb">Meta NLLB-200 · prototype</option><option value="gemma">Local Gemma · offline</option></select><small id="translation-route-status" class="provider-route-status" aria-live="polite">The chosen engine will appear with each result</small></label>
+        <label class="inline-toggle" title="With Auto selected, use local engines only. Smartcat is blocked. An explicitly selected cloud provider remains explicit."><input id="live-privacy-mode" type="checkbox"><span>Privacy mode <span class="info-mark" aria-hidden="true">i</span></span></label>
+        <label>Test audio file<input id="audio-file" type="file" accept="audio/*,.webm,.wav,.mp3,.m4a"></label>
+        <button id="refresh-inputs" class="ghost" type="button">Refresh inputs</button>
+        <button id="listen" type="button">Start listening</button>
+      </section>
+      <form id="segment-form" class="composer">
+        <div><span class="mic">⌁</span><div><strong>Audio fragment control</strong><small id="fragment-help">Automatic pause-aware segmentation is active</small></div></div>
+        <div class="waveform-shell">
+          <canvas id="waveform" width="900" height="96" aria-label="Live microphone waveform"></canvas>
+          <div class="waveform-overlay"><span id="waveform-status">Waiting for audio</span><strong id="waveform-time">00:00.0</strong></div>
+        </div>
+        <button id="fragment-button" type="submit" disabled>Auto segmentation active</button>
+      </form>
+      <div class="stats">
+        <article><small>Segments</small><strong id="segment-count">0</strong></article>
+        <article><small>Published</small><strong id="published-count">0</strong></article>
+        <article><small>Avg. confidence</small><strong id="confidence">—</strong></article>
+        <article><small>Connected</small><strong id="connection">Live</strong></article>
+      </div>
+    </section>
+  </main>
+  <div id="toast"></div>
+  <script src="/admin-assets/app.js?v=20260723e"></script>
+</body>
+</html>
