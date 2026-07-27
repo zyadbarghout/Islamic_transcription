@@ -2,7 +2,7 @@ import re
 from typing import Any
 
 
-PUBLIC_REFERENCE_STATUSES = {"verified", "admin_approved"}
+PUBLIC_REFERENCE_STATUSES = {"verified", "admin_approved", "auto_applied"}
 
 
 def _ref_value(ref: Any, name: str, default: Any = None) -> Any:
@@ -46,5 +46,10 @@ def replace_placeholders(translated_text: str, placeholder_map: dict[str, Any], 
         if replacement:
             parts = re.findall(r"[A-Z0-9]+", placeholder.upper())
             translated_placeholder = r"\[\s*" + r"[\s_-]*".join(map(re.escape, parts)) + r"\s*\]"
+            if replacement.rstrip().endswith((".", "!", "?")):
+                translated_placeholder += r"\s*[,;:]?"
             output = re.sub(translated_placeholder, lambda _: replacement, output, flags=re.IGNORECASE)
-    return output
+    # The optional punctuation in the placeholder expression prevents cloud
+    # punctuation from following a verified sentence as ".," without touching
+    # legitimate punctuation inside the verified translation itself.
+    return re.sub(r"\s+([,.;:!?])", r"\1", output)

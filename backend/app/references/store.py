@@ -113,6 +113,7 @@ class LocalReferenceStore:
         query = self.normalize(text)
         if len(query.split()) < 2:
             return []
+        tokens = [token for token in query.split() if len(token) > 2][:16]
         with self._connect() as db:
             rows = db.execute(
                 """
@@ -123,23 +124,78 @@ class LocalReferenceStore:
                 """,
                 (f"%{query}%", limit),
             ).fetchall()
-            if len(rows) < limit:
-                tokens = [token for token in query.split() if len(token) > 2][:8]
-                if tokens:
-                    clauses = " OR ".join("text_normalized LIKE ?" for _ in tokens)
-                    params = [f"%{token}%" for token in tokens]
-                    rows.extend(
-                        db.execute(
-                            f"""
-                            SELECT ayah_key, surah_number, ayah_number, text_uthmani, text_normalized, source_name, source_url
-                            FROM quran_ayahs
-                            WHERE {clauses}
-                            LIMIT ?
-                            """,
-                            (*params, max(2000, limit * 200)),
-                        ).fetchall()
-                    )
+            if tokens:
+                fts_query = " OR ".join(f'"{token}"' for token in tokens)
+                rows.extend(
+                    db.execute(
+                        """
+                        SELECT q.ayah_key, q.surah_number, q.ayah_number, q.text_uthmani,
+                               q.text_normalized, q.source_name, q.source_url
+                        FROM quran_ayahs_fts
+                        JOIN quran_ayahs AS q ON q.rowid = quran_ayahs_fts.rowid
+                        WHERE quran_ayahs_fts MATCH ?
+                        ORDER BY bm25(quran_ayahs_fts)
+                        LIMIT ?
+                        """,
+                        (fts_query, max(160, limit * 12)),
+                    ).fetchall()
+                )
         return self._rank_quran(query, rows, limit)
+
+    def search_quran_windows(
+        self,
+        texts: list[str],
+        limit_per_window: int = 16,
+        total_limit: int = 256,
+    ) -> list[QuranAyah]:
+        """Retrieve a diverse candidate set for multiple possible quote spans.
+
+        All window queries share one SQLite connection. Ranking each window
+        independently prevents one long or repeated quotation from consuming
+        the candidate budget for every other quotation in the segment.
+        """
+        queries = list(dict.fromkeys(
+            query
+            for text in texts
+            for query in [self.normalize(text)]
+            if len(query.split()) >= 2
+        ))
+        if not queries:
+            return []
+        candidates: dict[str, QuranAyah] = {}
+        with self._connect() as db:
+            for query in queries:
+                rows = db.execute(
+                    """
+                    SELECT ayah_key, surah_number, ayah_number, text_uthmani,
+                           text_normalized, source_name, source_url
+                    FROM quran_ayahs
+                    WHERE text_normalized LIKE ?
+                    LIMIT ?
+                    """,
+                    (f"%{query}%", limit_per_window),
+                ).fetchall()
+                tokens = [token for token in query.split() if len(token) > 2][:12]
+                if tokens:
+                    fts_query = " OR ".join(f'"{token}"' for token in tokens)
+                    rows.extend(db.execute(
+                        """
+                        SELECT q.ayah_key, q.surah_number, q.ayah_number,
+                               q.text_uthmani, q.text_normalized,
+                               q.source_name, q.source_url
+                        FROM quran_ayahs_fts
+                        JOIN quran_ayahs AS q ON q.rowid = quran_ayahs_fts.rowid
+                        WHERE quran_ayahs_fts MATCH ?
+                        ORDER BY bm25(quran_ayahs_fts)
+                        LIMIT ?
+                        """,
+                        (fts_query, max(48, limit_per_window * 4)),
+                    ).fetchall())
+                for ayah in self._rank_quran(query, rows, limit_per_window):
+                    candidates.setdefault(ayah.ayah_key, ayah)
+                    if len(candidates) >= total_limit:
+                        return list(candidates.values())
+        return list(candidates.values())
 
     def search_quran_phrase(self, text: str, limit: int = 10) -> list[QuranAyah]:
         query = self.normalize(text)
@@ -165,41 +221,24 @@ class LocalReferenceStore:
         if not tokens:
             return []
         with self._connect() as db:
+            fts_query = " OR ".join(f'"{token}"' for token in tokens)
             rows = db.execute(
                 """
-                SELECT hadith_key, collection, hadith_number, arabic_text, normalized_text,
-                       english_text, grade, source_name, source_url
-                FROM hadiths
-                WHERE normalized_text LIKE ?
-                ORDER BY CASE
-                    WHEN source_name = 'LK Hadith Corpus (Bukhari gold)' THEN 0
-                    WHEN source_name LIKE 'LK Hadith Corpus%' THEN 1
-                    ELSE 2
-                END
+                SELECT h.hadith_key, h.collection, h.hadith_number, h.arabic_text, h.normalized_text,
+                       h.english_text, h.grade, h.source_name, h.source_url
+                FROM hadiths_fts
+                JOIN hadiths AS h ON h.rowid = hadiths_fts.rowid
+                WHERE hadiths_fts MATCH ?
+                ORDER BY bm25(hadiths_fts),
+                    CASE
+                        WHEN h.source_name = 'LK Hadith Corpus (Bukhari gold)' THEN 0
+                        WHEN h.source_name LIKE 'LK Hadith Corpus%' THEN 1
+                        ELSE 2
+                    END
                 LIMIT ?
                 """,
-                (f"%{query}%", max(20, limit * 4)),
+                (fts_query, max(120, limit * 16)),
             ).fetchall()
-            fts_query = " OR ".join(f'"{token}"' for token in tokens)
-            rows.extend(
-                db.execute(
-                    """
-                    SELECT h.hadith_key, h.collection, h.hadith_number, h.arabic_text, h.normalized_text,
-                           h.english_text, h.grade, h.source_name, h.source_url
-                    FROM hadiths_fts
-                    JOIN hadiths AS h ON h.rowid = hadiths_fts.rowid
-                    WHERE hadiths_fts MATCH ?
-                    ORDER BY bm25(hadiths_fts),
-                        CASE
-                            WHEN h.source_name = 'LK Hadith Corpus (Bukhari gold)' THEN 0
-                            WHEN h.source_name LIKE 'LK Hadith Corpus%' THEN 1
-                            ELSE 2
-                        END
-                    LIMIT ?
-                    """,
-                    (fts_query, max(80, limit * 12)),
-                ).fetchall()
-            )
         return self._rank_hadith(query, rows, limit)
 
     def quran_translations(self, ayah_key: str) -> dict[str, str]:
@@ -411,6 +450,26 @@ class LocalReferenceStore:
                     source_url TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_quran_normalized ON quran_ayahs(text_normalized);
+                CREATE VIRTUAL TABLE IF NOT EXISTS quran_ayahs_fts USING fts5(
+                    text_normalized,
+                    content='quran_ayahs',
+                    content_rowid='rowid',
+                    tokenize='unicode61'
+                );
+                CREATE TRIGGER IF NOT EXISTS quran_ayahs_ai AFTER INSERT ON quran_ayahs BEGIN
+                    INSERT INTO quran_ayahs_fts(rowid, text_normalized)
+                    VALUES (new.rowid, new.text_normalized);
+                END;
+                CREATE TRIGGER IF NOT EXISTS quran_ayahs_ad AFTER DELETE ON quran_ayahs BEGIN
+                    INSERT INTO quran_ayahs_fts(quran_ayahs_fts, rowid, text_normalized)
+                    VALUES ('delete', old.rowid, old.text_normalized);
+                END;
+                CREATE TRIGGER IF NOT EXISTS quran_ayahs_au AFTER UPDATE ON quran_ayahs BEGIN
+                    INSERT INTO quran_ayahs_fts(quran_ayahs_fts, rowid, text_normalized)
+                    VALUES ('delete', old.rowid, old.text_normalized);
+                    INSERT INTO quran_ayahs_fts(rowid, text_normalized)
+                    VALUES (new.rowid, new.text_normalized);
+                END;
                 CREATE TABLE IF NOT EXISTS quran_translations (
                     ayah_key TEXT NOT NULL,
                     language TEXT NOT NULL,
@@ -490,6 +549,17 @@ class LocalReferenceStore:
                     """
                     INSERT OR REPLACE INTO reference_meta (key, value)
                     VALUES ('quran_normalization_version', '4')
+                    """
+                )
+            quran_fts_version = db.execute(
+                "SELECT value FROM reference_meta WHERE key = 'quran_ayahs_fts_version'"
+            ).fetchone()
+            if not quran_fts_version or quran_fts_version["value"] != "1":
+                db.execute("INSERT INTO quran_ayahs_fts(quran_ayahs_fts) VALUES ('rebuild')")
+                db.execute(
+                    """
+                    INSERT OR REPLACE INTO reference_meta (key, value)
+                    VALUES ('quran_ayahs_fts_version', '1')
                     """
                 )
 
@@ -664,8 +734,8 @@ class LocalReferenceStore:
             seen.add(key)
             normalized = row["text_normalized"]
             overlap = len(query_tokens & set(normalized.split())) / max(1, len(query_tokens))
-            similarity = fuzz.ratio(query, normalized) / 100
-            ranked.append((max(overlap, similarity), row))
+            similarity, window_overlap = best_window_similarity(query, normalized)
+            ranked.append((max(overlap, similarity, window_overlap), row))
         ranked.sort(key=lambda item: item[0], reverse=True)
         return [
             QuranAyah(

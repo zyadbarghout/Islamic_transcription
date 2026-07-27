@@ -18,7 +18,14 @@ TranslationProviderName = Literal[
     "hunyuan",
     "gemma",
 ]
-TranscriptionProviderName = Literal["huggingface", "whisper", "gemma"]
+TranscriptionProviderName = Literal[
+    "auto",
+    "huggingface",
+    "cohere",
+    "speechmatics",
+    "whisper",
+    "gemma",
+]
 
 
 def utc_now() -> datetime:
@@ -105,6 +112,8 @@ class ReferenceMatch(BaseModel):
     normalized_query: str | None = None
     translations: dict[str, str] = Field(default_factory=dict)
     translation_sources: dict[str, str] = Field(default_factory=dict)
+    translation_excerpts: dict[str, str] = Field(default_factory=dict)
+    translation_excerpt_sources: dict[str, str] = Field(default_factory=dict)
     detected_text: str | None = None
     start_char: int | None = None
     end_char: int | None = None
