@@ -1,0 +1,40 @@
+[project]
+name = "islamic-live-transcription"
+version = "2.0.0"
+description = "Venue-edge Arabic transcription, Islamic reference review, and live English captions"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "argon2-cffi==25.1.0",
+  "fastapi==0.115.12",
+  "httpx==0.28.1",
+  "pydantic==2.11.4",
+  "python-dotenv==1.2.2",
+  "python-multipart==0.0.20",
+  "rapidfuzz==3.14.5",
+  "uvicorn[standard]==0.34.2",
+  "websockets==16.1.1",
+]
+
+[dependency-groups]
+dev = [
+  "jiwer==4.0.0",
+  "pytest==8.3.5",
+  "sacrebleu==2.6.0",
+  "yt-dlp==2026.7.4",
+]
+data = [
+  "pyarrow==25.0.0",
+]
+legacy = [
+  "argostranslate==1.11.0",
+  "faster-whisper==1.2.1",
+  "huggingface-hub==0.36.2",
+  "transformers==4.57.6",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["backend"]
+testpaths = ["backend/tests"]
+
+[tool.uv]
+package = false

@@ -1,4 +1,5 @@
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -13,11 +14,27 @@ from .asr import huggingface_whisper
 from .exports import build_lecture_export, safe_filename
 from .schemas import Lecture, LectureCreate, LectureUpdate, ReferenceApply, ReferenceCreate, RetranslateRequest, Segment, SegmentCreate, SegmentUpdate, Status, TranslationUpdate
 from .services import asr_router, gemma_audio, hub, normalize_arabic, references, segment_best_text, store, translator, whisper
+from .live_service import live_runtime
+from .v2 import router as live_v2_router
+
+LEGACY_API_ENABLED = os.getenv("ENABLE_LEGACY_API", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await live_runtime.reconcile_pipeline_state()
+    yield
+    await live_runtime.shutdown()
+
 
 app = FastAPI(
     title="Islamic Live Translation Platform",
     version="1.0.0",
     description="Real-time lecture transcription, translation, review, and broadcast.",
+    lifespan=lifespan,
 )
 ROOT = Path(__file__).resolve().parents[2]
 AUDIO_ROOT = Path(os.getenv("AUDIO_STORAGE_DIR", ROOT / "data" / "audio")).resolve()
@@ -32,9 +49,10 @@ CORS_ORIGINS = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
-    allow_methods=["GET", "POST", "PATCH"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "X-CSRF-Token"],
 )
+app.include_router(live_v2_router)
 
 
 def get_lecture(lecture_id: UUID) -> Lecture:
@@ -116,6 +134,12 @@ def whisper_context(lecture: Lecture) -> str | None:
 
 @app.get("/health")
 def health() -> dict:
+    if not LEGACY_API_ENABLED:
+        return {
+            "status": "ok",
+            "service": "iltp-edge-v2",
+            "legacy_api_enabled": False,
+        }
     return {
         "status": "ok",
         "service": "iltp-api",
@@ -450,7 +474,7 @@ async def update_segment(lecture_id: UUID, segment_id: UUID, body: SegmentUpdate
                 get_lecture(lecture_id).translation_provider,
                 get_lecture(lecture_id).privacy_mode,
             )
-        except RuntimeError as exc:
+        except RuntimeError:
             segment.translations = await run_in_threadpool(
                 translator.translate,
                 edited_text,
@@ -699,15 +723,43 @@ async def lecture_socket(websocket: WebSocket, lecture_id: UUID) -> None:
         hub.disconnect(lecture_id, websocket)
 
 
+LIVE_FRONTEND_ROOT = ROOT / "frontend-live" / "dist"
+LIVE_FRONTEND_INDEX = LIVE_FRONTEND_ROOT / "index.html"
+
+
 @app.get("/")
 def admin_app() -> FileResponse:
+    if LIVE_FRONTEND_INDEX.exists():
+        return FileResponse(LIVE_FRONTEND_INDEX)
     return FileResponse(ROOT / "frontend-admin" / "index.html")
 
 
 @app.get("/audience")
 def audience_app() -> FileResponse:
+    if LIVE_FRONTEND_INDEX.exists():
+        return FileResponse(LIVE_FRONTEND_INDEX)
     return FileResponse(ROOT / "frontend-audience" / "index.html")
 
 
+if not LEGACY_API_ENABLED:
+    disabled_prefixes = (
+        "/api/lectures",
+        "/api/references",
+        "/api/whisper",
+        "/ws/lectures",
+    )
+    app.router.routes = [
+        route
+        for route in app.router.routes
+        if not str(getattr(route, "path", "")).startswith(disabled_prefixes)
+    ]
+
+
+if LIVE_FRONTEND_ROOT.exists():
+    app.mount(
+        "/live-assets",
+        StaticFiles(directory=LIVE_FRONTEND_ROOT),
+        name="live-assets",
+    )
 app.mount("/admin-assets", StaticFiles(directory=ROOT / "frontend-admin"), name="admin-assets")
 app.mount("/audience-assets", StaticFiles(directory=ROOT / "frontend-audience"), name="audience-assets")

@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import asyncio
+import html
+import json
+import os
+import sys
+import tempfile
+import time
+import wave
+from dataclasses import asdict
+from pathlib import Path
+from uuid import UUID
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "backend"))
+
+from app.live_broker import LiveEventBroker  # noqa: E402
+from app.live_models import LiveSessionCreate  # noqa: E402
+from app.live_providers import (  # noqa: E402
+    CohereArabicClient,
+    LocalNemotronClient,
+    LocalWhisperKitClient,
+    SpeechProviderFactory,
+    TranslationBatchResult,
+)
+from app.live_service import LiveAudioStream, LivePipeline, TextRelay  # noqa: E402
+from app.live_store import LiveStore  # noqa: E402
+from app.sermon_evaluation import (  # noqa: E402
+    boundary_metrics,
+    load_boundary_annotations,
+    normalize_evaluation_text,
+    score_transcript,
+)
+from app.services import references  # noqa: E402
+
+
+MANIFEST_PATH = ROOT / "benchmarks" / "sermon-v1" / "manifest.json"
+DATA_ROOT = ROOT / "benchmarks" / "data" / "sermon-v1"
+DEFAULT_RESULTS = ROOT / "benchmarks" / "results" / "sermon-v1"
+
+
+class EvaluationTranslations:
+    """Keep production enrichment intact without spending time on translation."""
+
+    async def translate_many(self, _text, session, *args, **kwargs):
+        translations = {
+            locale: "[translation excluded from this evaluation]"
+            for locale in session.target_locales
+        }
+        return TranslationBatchResult(
+            translations=translations,
+            providers={locale: "evaluation-disabled" for locale in translations},
+            latencies_ms={locale: 0 for locale in translations},
+            errors={},
+        )
+
+    @staticmethod
+    def _translation_error(exc: BaseException) -> str:
+        return f"evaluation:{type(exc).__name__}"
+
+
+def read_wav(path: Path) -> bytes:
+    with wave.open(str(path), "rb") as source:
+        params = (source.getnchannels(), source.getsampwidth(), source.getframerate())
+        if params != (1, 2, 16_000):
+            raise RuntimeError(f"Expected mono PCM16 16 kHz, got {params}: {path}")
+        return source.readframes(source.getnframes())
+
+
+async def settle_pipeline(pipeline: LivePipeline, session_id: UUID) -> None:
+    await pipeline.flush_semantic_units(session_id)
+    for _ in range(4):
+        tasks = [
+            task
+            for task in pipeline._enrichment_tasks
+            if pipeline._task_sessions.get(task) == session_id
+        ]
+        if not tasks:
+            break
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await pipeline.flush_semantic_units(session_id)
+    # Deep reference discovery is metadata-only and never blocks live
+    # publication. Evaluation waits for its bounded FIFO so recall includes
+    # late citations instead of measuring only the fast path.
+    background = [
+        task for task in pipeline._background_reference_tasks if not task.done()
+    ]
+    if background:
+        await asyncio.gather(*background, return_exceptions=True)
+
+
+async def gold_references(text: str) -> set[tuple[str, str]]:
+    matches = await asyncio.to_thread(
+        references.detect_local,
+        normalize_evaluation_text(text),
+        0.99,
+        deadline_seconds=3.0,
+    )
+    return {
+        (match.kind, match.reference)
+        for match in matches
+        if match.status in {"verified", "auto_applied"}
+    }
+
+
+async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dict:
+    audio_path = DATA_ROOT / "audio" / f"{window['id']}.wav"
+    transcript_path = DATA_ROOT / "transcripts" / f"{window['id']}.txt"
+    if not audio_path.exists() or not transcript_path.exists():
+        raise RuntimeError(
+            f"Missing {window['id']}; run scripts/fetch_sermon_evaluation.py first"
+        )
+    reference_text = transcript_path.read_text(encoding="utf-8").strip()
+    pcm = read_wav(audio_path)
+    if args.max_audio_seconds:
+        pcm = pcm[: int(args.max_audio_seconds * 32_000)]
+    audio_seconds = len(pcm) / 32_000
+
+    with tempfile.TemporaryDirectory(prefix="bayan-sermon-eval-") as temp:
+        store = LiveStore(Path(temp) / "live.sqlite3")
+        broker = LiveEventBroker(store)
+        nemotron = LocalNemotronClient()
+        whisper = LocalWhisperKitClient()
+        cohere = CohereArabicClient()
+        factory = SpeechProviderFactory(
+            whisper,
+            cohere,
+            nemotron_client=nemotron,
+            semantic_completion_probe=references.has_complete_quran_ending,
+            semantic_continuation_probe=references.has_likely_quran_continuation,
+        )
+        pipeline = LivePipeline(
+            store,
+            broker,
+            EvaluationTranslations(),
+            TextRelay(),
+            adaptive_finalizer=cohere,
+        )
+        session = store.create_session(
+            LiveSessionCreate(
+                title=f"Evaluation {window['id']}",
+                speaker="SAT benchmark",
+                mode="local_only",
+                asr_engine=args.mode,
+                source_locale="ar-SA",
+                target_locale="en",
+                target_locales=["en"],
+                input_profile="line",
+                review_policy="review_all",
+                auto_publish_delay_seconds=0,
+                phrase_hints=[],
+            ),
+            selected_asr=args.mode,
+            selected_translation="evaluation-disabled",
+        )
+        if args.mode == "adaptive":
+            await cohere.warm_for_session(str(session.id))
+        stream = LiveAudioStream(session, pipeline, broker, factory)
+        started = time.perf_counter()
+        await stream.start()
+        engine_status = await nemotron.status()
+        packet_size = 3_200
+        for seq, offset in enumerate(range(0, len(pcm), packet_size)):
+            while stream.buffered_seconds > 2.0:
+                await asyncio.sleep(0.01)
+            await stream.push(seq, pcm[offset : offset + packet_size])
+            # The native streaming sidecar acknowledges transport before its
+            # decoder has necessarily emitted callbacks. Preserve enough
+            # cadence for VAD/final events and the bounded reconnect buffer;
+            # an instantaneous five-minute burst is not a valid live test.
+            if args.pace == "realtime":
+                await asyncio.sleep(0.1)
+            else:
+                await asyncio.sleep(0.1 / args.speed)
+        await stream.close(drain=True)
+        audio_metrics = stream.audio_metrics
+        await settle_pipeline(pipeline, session.id)
+        wall_seconds = time.perf_counter() - started
+        segments = store.segments(session.id)
+        events = store.events_after(session.id, 0)
+        if args.mode == "adaptive":
+            await cohere.release_session(str(session.id))
+
+    hypothesis_text = " ".join(segment.arabic_text for segment in segments)
+    score = score_transcript(reference_text, hypothesis_text)
+    cumulative = 0
+    predicted_boundaries = []
+    for segment in segments[:-1]:
+        cumulative += len(normalize_evaluation_text(segment.arabic_text).split())
+        predicted_boundaries.append(cumulative)
+    expected_boundaries = boundary_annotations.get(window["id"])
+    live_refs = {
+        (reference.kind, reference.reference)
+        for segment in segments
+        for reference in segment.references
+        if reference.accepted or reference.display_verified
+    }
+    expected_refs = await gold_references(reference_text) if args.references else set()
+    matched_refs = live_refs & expected_refs
+    stage_keys = {
+        key
+        for segment in segments
+        for key in segment.stage_timings_ms
+    }
+    stage_timings = {
+        key: [
+            segment.stage_timings_ms[key]
+            for segment in segments
+            if key in segment.stage_timings_ms
+        ]
+        for key in stage_keys
+    }
+    incidents = [
+        {"type": event.type, "payload": event.payload}
+        for event in events
+        if event.type in {"audio.gap", "pipeline.degraded"}
+    ]
+    valid_run = bool(
+        not incidents
+        and float(audio_metrics["coverage_ratio"]) >= 0.999
+        and int(audio_metrics["dropped_bytes"]) == 0
+    )
+    invalid_reasons = []
+    if incidents:
+        invalid_reasons.append("pipeline_incident")
+    if float(audio_metrics["coverage_ratio"]) < 0.999:
+        invalid_reasons.append("audio_coverage_below_99_9_percent")
+    if int(audio_metrics["dropped_bytes"]):
+        invalid_reasons.append("dropped_audio")
+    return {
+        "id": window["id"],
+        "split": window["split"],
+        "audio_path": str(audio_path),
+        "audio_seconds": audio_seconds,
+        "speech_seconds": window["duration_seconds"],
+        "wall_seconds": wall_seconds,
+        "real_time_factor": wall_seconds / audio_seconds,
+        "valid_run": valid_run,
+        "invalid_reasons": invalid_reasons,
+        "audio_metrics": audio_metrics,
+        "engine_status": engine_status,
+        "score": asdict(score),
+        "reference_text": reference_text,
+        "hypothesis_text": hypothesis_text,
+        "segments": [
+            {
+                "text": segment.arabic_text,
+                "boundary_kind": segment.boundary_kind,
+                "boundary_reason": segment.boundary_reason,
+                "verification_status": segment.verification_status,
+                "asr_provider": segment.asr_provider,
+                "asr_candidates": [
+                    candidate.model_dump(mode="json")
+                    for candidate in segment.asr_candidates
+                ],
+                "asr_risk_signals": {
+                    key: value
+                    for key, value in segment.stage_timings_ms.items()
+                    if key.startswith("asr_")
+                    and (
+                        key.endswith("_milli")
+                        or key in {
+                            "asr_risk_score_milli",
+                            "asr_candidate_advantage_milli",
+                        }
+                    )
+                },
+                "references": [
+                    {
+                        "kind": reference.kind,
+                        "reference": reference.reference,
+                        "confidence": reference.confidence,
+                        "accepted": reference.accepted,
+                        "display_verified": reference.display_verified,
+                        "decision": reference.decision,
+                    }
+                    for reference in segment.references
+                ],
+            }
+            for segment in segments
+        ],
+        "boundary_metrics": boundary_metrics(expected_boundaries, predicted_boundaries),
+        "reference_metrics": {
+            "provenance": "gold_derived_from_reference_transcript",
+            "expected": len(expected_refs),
+            "detected": len(live_refs),
+            "matched": len(matched_refs),
+            "expected_references": [
+                {"kind": kind, "reference": reference}
+                for kind, reference in sorted(expected_refs)
+            ],
+            "detected_references": [
+                {"kind": kind, "reference": reference}
+                for kind, reference in sorted(live_refs)
+            ],
+            "precision": len(matched_refs) / len(live_refs) if live_refs else None,
+            "recall": len(matched_refs) / len(expected_refs) if expected_refs else None,
+        }
+        if args.references
+        else None,
+        "stage_timings_ms": stage_timings,
+        "event_counts": {
+            event_type: sum(event.type == event_type for event in events)
+            for event_type in sorted({event.type for event in events})
+        },
+        "pipeline_incidents": incidents,
+    }
+
+
+def write_html(results: list[dict], path: Path) -> None:
+    cards = []
+    for result in results:
+        segment_rows = "".join(
+            f"<li dir='rtl'>{html.escape(row['text'])}</li>"
+            for row in result["segments"]
+        )
+        cards.append(
+            f"""
+            <article>
+              <h2>{html.escape(result['id'])} · WER {result['score']['wer']:.1%}</h2>
+              <audio controls preload="none" src="{Path(result['audio_path']).as_uri()}"></audio>
+              <h3>Reference</h3><p dir="rtl">{html.escape(result['reference_text'])}</p>
+              <h3>Pipeline output</h3><p dir="rtl">{html.escape(result['hypothesis_text'])}</p>
+              <details><summary>{len(result['segments'])} semantic units</summary><ol>{segment_rows}</ol></details>
+            </article>
+            """
+        )
+    path.write_text(
+        """<!doctype html><meta charset='utf-8'><title>Bayān sermon evaluation</title>
+        <style>body{font:16px system-ui;max-width:1100px;margin:auto;padding:24px;background:#f7f3ea;color:#183b31}article{background:white;padding:24px;margin:20px 0;border-radius:14px}p[dir=rtl],li{font-size:1.3rem;line-height:2}audio{width:100%}</style>"""
+        + "".join(cards),
+        encoding="utf-8",
+    )
+
+
+async def main_async(args) -> int:
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    if args.split in {"test", "all"} and not args.unlock_test:
+        raise SystemExit("The held-out test split requires --unlock-test")
+    requested_ids = set(args.ids or [])
+    windows = [
+        row
+        for row in manifest["windows"]
+        if (args.split == "all" or row["split"] == args.split)
+        and (not requested_ids or row["id"] in requested_ids)
+    ]
+    annotations = load_boundary_annotations(
+        ROOT / "benchmarks" / "sermon-v1" / "boundaries.jsonl"
+    )
+    results = []
+    for index, window in enumerate(windows, 1):
+        print(f"[{index}/{len(windows)}] Evaluating {window['id']}...", flush=True)
+        results.append(await evaluate_window(window, args, annotations))
+        validity = "valid" if results[-1]["valid_run"] else "INVALID"
+        print(f"  WER {results[-1]['score']['wer']:.1%}, RTF {results[-1]['real_time_factor']:.2f}, {validity}", flush=True)
+    output = Path(args.output) if args.output else DEFAULT_RESULTS / f"{args.split}-{args.mode}-{args.pace}.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    valid_results = [row for row in results if row["valid_run"]]
+    total_reference = " ".join(row["reference_text"] for row in valid_results)
+    total_hypothesis = " ".join(row["hypothesis_text"] for row in valid_results)
+    report = {
+        "suite_id": manifest["suite_id"],
+        "split": args.split,
+        "mode": args.mode,
+        "verify_all": args.verify_all,
+        "pace": args.pace,
+        "boundary_ground_truth_available": bool(annotations),
+        "aggregate_score": (
+            asdict(score_transcript(total_reference, total_hypothesis))
+            if valid_results
+            else None
+        ),
+        "valid_runs": len(valid_results),
+        "invalid_runs": len(results) - len(valid_results),
+        "audio_minutes": sum(row["audio_seconds"] for row in results) / 60,
+        "speech_minutes": sum(row["speech_seconds"] for row in results) / 60,
+        "scores_comparable": bool(
+            args.max_audio_seconds is None and len(valid_results) == len(results)
+        ),
+        "results": results,
+    }
+    output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_html(results, output.with_suffix(".html"))
+    if report["aggregate_score"] is not None:
+        print(f"Aggregate WER: {report['aggregate_score']['wer']:.1%}")
+    else:
+        print("Aggregate WER: unavailable (all runs invalid)")
+    print(f"Report: {output}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run the production live pipeline on SAT sermons")
+    parser.add_argument("--split", choices=("dev", "test", "all"), default="dev")
+    parser.add_argument("--mode", choices=("nemotron", "adaptive"), default="nemotron")
+    parser.add_argument("--pace", choices=("accelerated", "realtime"), default="accelerated")
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=4.0,
+        help="Audio speed-up in accelerated mode (default: 4x)",
+    )
+    parser.add_argument("--ids", nargs="*")
+    parser.add_argument("--references", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--unlock-test", action="store_true")
+    parser.add_argument(
+        "--verify-all",
+        action="store_true",
+        help="Run Cohere on every unit to collect paired selector calibration data",
+    )
+    parser.add_argument("--output")
+    parser.add_argument(
+        "--max-audio-seconds",
+        type=float,
+        help="Diagnostic truncation; transcript scores are not comparable when set",
+    )
+    args = parser.parse_args()
+    if args.verify_all:
+        os.environ["ASR_VERIFY_ALL"] = "1"
+    if args.speed < 1 or args.speed > 8:
+        parser.error("--speed must be between 1 and 8")
+    return asyncio.run(main_async(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

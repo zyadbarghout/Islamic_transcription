@@ -19,6 +19,7 @@ def fetch_json(url: str):
 def main() -> None:
     parser = ArgumentParser()
     parser.add_argument("--translation", default="english_saheeh")
+    parser.add_argument("--language", default="en")
     parser.add_argument(
         "--output",
         type=Path,
@@ -26,7 +27,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    catalog = fetch_json(f"{API_ROOT}/translations/list/en?localization=en")["translations"]
+    catalog = fetch_json(
+        f"{API_ROOT}/translations/list/{args.language}"
+        f"?localization={args.language}"
+    )["translations"]
     resource = next(item for item in catalog if item["key"] == args.translation)
     verses = []
     for chapter in range(1, 115):
@@ -44,13 +48,13 @@ def main() -> None:
 
     output = {
         "metadata": {
-            "language": "en",
+            "language": resource.get("language_iso_code", args.language),
             "edition": f'{resource["title"]} v{resource["version"]}',
             "translation_key": resource["key"],
             "version": resource["version"],
             "last_update": resource["last_update"],
             "source_name": "QuranEnc.com",
-            "source_url": "https://quranenc.com/en/home/api/",
+            "source_url": f"https://quranenc.com/{args.language}/home/api/",
         },
         "quran": verses,
     }

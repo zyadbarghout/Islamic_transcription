@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
@@ -102,13 +102,25 @@ class ReferenceMatch(BaseModel):
     source_name: str = "local_corpus"
     source_url: str | None = None
     canonical_arabic_text: str | None = None
+    canonical_arabic_title: str | None = None
     normalized_query: str | None = None
     translations: dict[str, str] = Field(default_factory=dict)
     translation_sources: dict[str, str] = Field(default_factory=dict)
+    translation_titles: dict[str, str] = Field(default_factory=dict)
+    canonical_translation_excerpts: dict[str, str] = Field(
+        default_factory=dict
+    )
     detected_text: str | None = None
     start_char: int | None = None
     end_char: int | None = None
     suggestion_accepted: bool = False
+    alternate_references: list[str] = Field(default_factory=list)
+    source_attribution: str | None = None
+    corpus_version: str | None = None
+    translation_excerpt_confidence: float | None = Field(
+        default=None, ge=0, le=1
+    )
+    clause_alignments: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SegmentCreate(BaseModel):

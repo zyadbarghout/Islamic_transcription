@@ -1,0 +1,3964 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import difflib
+import io
+import inspect
+import json
+import os
+import re
+import time
+import unicodedata
+import wave
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Awaitable, Callable
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+from websockets.asyncio.client import connect as websocket_connect
+
+from .live_models import (
+    AsrCandidate,
+    EngineHypothesis,
+    LiveSession,
+    StableAsrToken,
+    TargetLocale,
+    TranslationWarning,
+)
+from .semantic_boundaries import (
+    normalize_boundary_arabic,
+    score_boundary,
+    typical_pause_seconds,
+)
+
+
+TARGET_LANGUAGE_NAMES: dict[TargetLocale, str] = {
+    "en": "English",
+    "de": "German",
+}
+TranslationReadyCallback = Callable[
+    [TargetLocale, str, str, int],
+    Awaitable[None],
+]
+
+
+@dataclass(frozen=True)
+class TranslationBatchResult:
+    translations: dict[TargetLocale, str]
+    providers: dict[TargetLocale, str]
+    latencies_ms: dict[TargetLocale, int]
+    errors: dict[TargetLocale, str]
+    drafts: dict[TargetLocale, str] = field(default_factory=dict)
+    warnings: dict[TargetLocale, list[TranslationWarning]] = field(
+        default_factory=dict
+    )
+    queue_wait_ms: int = 0
+    decode_ms: int = 0
+
+
+@dataclass(frozen=True)
+class _DirectTranslationResult:
+    locale: TargetLocale
+    restored: str
+    elapsed_ms: int
+    provider: str
+    raw: str
+    warnings: list[TranslationWarning] = field(default_factory=list)
+
+
+class NoSpeechDetected(RuntimeError):
+    """The ASR endpoint accepted audio but found no transcribable speech."""
+
+
+class ProtectedReferenceAltered(RuntimeError):
+    """A translator changed or omitted a protected sacred-text marker."""
+
+
+def is_non_speech_transcript(text: str) -> bool:
+    """Recognize explicit local-model annotations that are not spoken words."""
+    cleaned = re.sub(
+        r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]",
+        "",
+        text,
+    ).strip()
+    compact = re.sub(r"\s+", "", cleaned)
+    return bool(
+        not compact
+        or compact.startswith("@@@@")
+        or re.fullmatch(r"\*{2,}.+\*{2,}", compact)
+    )
+
+
+_ASR_GENERATED_CITATION = re.compile(
+    r"[\[\(（]\s*[\u0600-\u06ff][\u0600-\u06ff\sـًٌٍَُِّْٰٕٔ]*"
+    r"\s*[:：]\s*[\d٠-٩]+\s*[\]\)）]"
+)
+
+
+def sanitize_asr_transcript(text: str) -> str:
+    """Remove generated formatting that cannot have come from live audio."""
+
+    cleaned = _ASR_GENERATED_CITATION.sub(" ", text)
+    cleaned = cleaned.replace("﴿", " ").replace("﴾", " ")
+    return " ".join(cleaned.split())
+
+
+def local_sidecar_url(value: str, *, name: str) -> str:
+    """Accept only loopback HTTP endpoints for live inference sidecars."""
+    normalized = value.strip().rstrip("/")
+    parsed = urlsplit(normalized)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
+    ):
+        raise ValueError(
+            f"{name} must use a loopback URL (127.0.0.1, ::1, or localhost)"
+        )
+    return normalized
+
+
+def pcm_to_wav(pcm: bytes, sample_rate: int = 16_000) -> bytes:
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(pcm)
+    return output.getvalue()
+
+
+@dataclass
+class _StreamingUtterance:
+    future: asyncio.Future[EngineHypothesis]
+    started: asyncio.Future[None]
+    on_partial: Callable[[str, EngineHypothesis, str], Awaitable[None]]
+    on_progress: Callable[[str, int, int | None], Awaitable[None]] | None
+    started_at: float
+    last_revision: int = 0
+    last_partial_text: str = ""
+    last_stable_text: str = ""
+    last_partial_sent_at: float = 0.0
+
+
+class WhisperKitPCMStream:
+    """One persistent local PCM connection shared by a live capture session.
+
+    Audio remains in RAM and is decoded by the already-loaded Swift process.
+    Multiple utterance ids may overlap briefly so an accurate final cannot stop
+    the next speaker turn from being captured.
+    """
+
+    def __init__(
+        self,
+        socket,
+        provider: str,
+        *,
+        require_start_ack: bool = False,
+    ) -> None:
+        self.socket = socket
+        self.provider = provider
+        self.require_start_ack = require_start_ack
+        self._utterances: dict[str, _StreamingUtterance] = {}
+        self._send_lock = asyncio.Lock()
+        self._closed = False
+        self._reader = asyncio.create_task(self._read())
+
+    @classmethod
+    async def open(
+        cls,
+        url: str,
+        provider: str,
+        *,
+        require_start_ack: bool = False,
+    ) -> "WhisperKitPCMStream":
+        socket = await asyncio.wait_for(
+            websocket_connect(
+                url,
+                open_timeout=2,
+                close_timeout=1,
+                max_size=2 * 1024 * 1024,
+                ping_interval=10,
+                ping_timeout=4,
+            ),
+            timeout=3,
+        )
+        ready = json.loads(await asyncio.wait_for(socket.recv(), timeout=3))
+        if ready.get("type") != "ready":
+            await socket.close()
+            raise RuntimeError("WhisperKit PCM stream did not become ready")
+        return cls(
+            socket,
+            provider,
+            require_start_ack=require_start_ack,
+        )
+
+    async def start_utterance(
+        self,
+        *,
+        locale: str,
+        prompt: str | None,
+        on_partial: Callable[[str, EngineHypothesis, str], Awaitable[None]],
+        on_progress: (
+            Callable[[str, int, int | None], Awaitable[None]] | None
+        ) = None,
+        started_at: float,
+    ) -> str:
+        if self._closed:
+            raise RuntimeError("WhisperKit PCM stream is closed")
+        utterance_id = str(uuid4())
+        future = asyncio.get_running_loop().create_future()
+        started = asyncio.get_running_loop().create_future()
+        self._utterances[utterance_id] = _StreamingUtterance(
+            future=future,
+            started=started,
+            on_partial=on_partial,
+            on_progress=on_progress,
+            started_at=started_at,
+        )
+        await self._send(
+            {
+                "type": "start",
+                "utterance_id": utterance_id,
+                "language": locale.split("-", 1)[0],
+                "prompt": (prompt or "")[:800],
+            }
+        )
+        if self.require_start_ack:
+            try:
+                await asyncio.wait_for(asyncio.shield(started), timeout=2.0)
+            except Exception:
+                self._utterances.pop(utterance_id, None)
+                if not future.done():
+                    future.cancel()
+                raise RuntimeError("Nemotron stream did not start in time")
+        return utterance_id
+
+    async def append(self, utterance_id: str, pcm: bytes) -> None:
+        if not pcm or utterance_id not in self._utterances:
+            return
+        await self._send(
+            {
+                "type": "audio",
+                "utterance_id": utterance_id,
+                "pcm": base64.b64encode(pcm).decode("ascii"),
+            }
+        )
+
+    async def finalize(
+        self,
+        utterance_id: str,
+        *,
+        timeout: float,
+    ) -> EngineHypothesis:
+        utterance = self._utterances.get(utterance_id)
+        if utterance is None:
+            raise RuntimeError("WhisperKit streaming utterance was not found")
+        await self._send({"type": "commit", "utterance_id": utterance_id})
+        try:
+            return await asyncio.wait_for(asyncio.shield(utterance.future), timeout)
+        finally:
+            if utterance.future.done():
+                self._utterances.pop(utterance_id, None)
+
+    async def discard(self, utterance_id: str | None) -> None:
+        if not utterance_id:
+            return
+        utterance = self._utterances.pop(utterance_id, None)
+        if utterance and not utterance.future.done():
+            utterance.future.cancel()
+        if utterance and not utterance.started.done():
+            utterance.started.cancel()
+        if not self._closed:
+            await self._send({"type": "discard", "utterance_id": utterance_id})
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for utterance in self._utterances.values():
+            if not utterance.future.done():
+                utterance.future.cancel()
+            if not utterance.started.done():
+                utterance.started.cancel()
+        self._utterances.clear()
+        await self.socket.close()
+        self._reader.cancel()
+        await asyncio.gather(self._reader, return_exceptions=True)
+
+    async def _send(self, payload: dict) -> None:
+        async with self._send_lock:
+            await self.socket.send(json.dumps(payload, separators=(",", ":")))
+
+    @staticmethod
+    def _stable_tokens(payload: dict, started_at: float) -> list[StableAsrToken]:
+        tokens: list[StableAsrToken] = []
+        for item in payload.get("stable_tokens") or []:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            try:
+                start = started_at + max(0.0, float(item.get("start_seconds") or 0))
+                end = started_at + max(
+                    float(item.get("end_seconds") or 0),
+                    float(item.get("start_seconds") or 0),
+                )
+                posterior = item.get("posterior")
+                if posterior is not None:
+                    posterior = float(posterior)
+                    if not 0 <= posterior <= 1:
+                        posterior = None
+            except (TypeError, ValueError):
+                continue
+            tokens.append(
+                StableAsrToken(
+                    text=text,
+                    start_seconds=start,
+                    end_seconds=end,
+                    stable=bool(item.get("stable", True)),
+                    posterior=posterior,
+                )
+            )
+        return tokens
+
+    async def _read(self) -> None:
+        try:
+            async for message in self.socket:
+                if not isinstance(message, str):
+                    continue
+                payload = json.loads(message)
+                utterance_id = str(payload.get("utterance_id") or "")
+                utterance = self._utterances.get(utterance_id)
+                if utterance is None:
+                    continue
+                message_type = payload.get("type")
+                if message_type == "stream.started":
+                    if not utterance.started.done():
+                        utterance.started.set_result(None)
+                elif message_type == "chunk.progress":
+                    audio_ms = max(0, int(payload.get("audio_ms") or 0))
+                    decode_ms = (
+                        int(payload["chunk_inference_ms"])
+                        if payload.get("chunk_inference_ms") is not None
+                        else None
+                    )
+                    if utterance.on_progress is not None:
+                        asyncio.create_task(
+                            utterance.on_progress(
+                                utterance_id,
+                                audio_ms,
+                                decode_ms,
+                            )
+                        )
+                elif message_type == "partial":
+                    revision = int(payload.get("revision") or 0)
+                    text = sanitize_asr_transcript(str(payload.get("text") or ""))
+                    if revision < utterance.last_revision or is_non_speech_transcript(text):
+                        continue
+                    stable_text = sanitize_asr_transcript(
+                        str(payload.get("stable_text") or "")
+                    )
+                    if (
+                        text == utterance.last_partial_text
+                        and stable_text == utterance.last_stable_text
+                    ):
+                        continue
+                    now = time.monotonic()
+                    # Decoder progress arrives token by token. A bounded update
+                    # cadence keeps browser rendering and event persistence from
+                    # competing with capture, while the completed decode is
+                    # always forwarded immediately.
+                    if (
+                        payload.get("decode_ms") is None
+                        and now - utterance.last_partial_sent_at < 0.12
+                    ):
+                        continue
+                    utterance.last_revision = revision
+                    utterance.last_partial_text = text
+                    utterance.last_stable_text = stable_text
+                    utterance.last_partial_sent_at = now
+                    hypothesis = EngineHypothesis(
+                        text=text,
+                        final=False,
+                        provider=self.provider,
+                        stable_text=stable_text,
+                        utterance_id=utterance_id,
+                        confidence=None,
+                        start_seconds=utterance.started_at,
+                        end_seconds=(
+                            utterance.started_at
+                            + int(payload.get("audio_ms") or 0) / 1000
+                        ),
+                        asr_latency_ms=(
+                            int(payload["decode_ms"])
+                            if payload.get("decode_ms") is not None
+                            else None
+                        ),
+                        first_token_ms=(
+                            int(payload["first_token_ms"])
+                            if payload.get("first_token_ms") is not None
+                            else None
+                        ),
+                        first_stable_token_ms=(
+                            int(payload["first_stable_token_ms"])
+                            if payload.get("first_stable_token_ms") is not None
+                            else None
+                        ),
+                        chunk_inference_ms=(
+                            int(payload["chunk_inference_ms"])
+                            if payload.get("chunk_inference_ms") is not None
+                            else None
+                        ),
+                        token_posterior_mean=payload.get("token_posterior_mean"),
+                        token_posterior_p20=payload.get("token_posterior_p20"),
+                        token_posterior_min=payload.get("token_posterior_min"),
+                        audio_coverage_ratio=payload.get("audio_coverage_ratio"),
+                        transcript_revision_rate=payload.get(
+                            "transcript_revision_rate"
+                        ),
+                        stable_tokens=self._stable_tokens(
+                            payload, utterance.started_at
+                        ),
+                    )
+                    asyncio.create_task(
+                        utterance.on_partial(utterance_id, hypothesis, stable_text)
+                    )
+                elif message_type == "final":
+                    text = sanitize_asr_transcript(str(payload.get("text") or ""))
+                    if is_non_speech_transcript(text):
+                        error: BaseException = NoSpeechDetected(
+                            "WhisperKit returned an empty transcript"
+                        )
+                        if not utterance.future.done():
+                            utterance.future.set_exception(error)
+                        continue
+                    if not utterance.future.done():
+                        utterance.future.set_result(
+                            EngineHypothesis(
+                                text=text,
+                                final=True,
+                                provider=self.provider,
+                                utterance_id=utterance_id,
+                                confidence=None,
+                                start_seconds=utterance.started_at,
+                                asr_latency_ms=(
+                                    int(payload["decode_ms"])
+                                    if payload.get("decode_ms") is not None
+                                    else None
+                                ),
+                                first_token_ms=payload.get("first_token_ms"),
+                                first_stable_token_ms=payload.get(
+                                    "first_stable_token_ms"
+                                ),
+                                chunk_inference_ms=payload.get(
+                                    "chunk_inference_ms"
+                                ),
+                                endpoint_to_final_ms=payload.get(
+                                    "endpoint_to_final_ms"
+                                ),
+                                token_posterior_mean=payload.get(
+                                    "token_posterior_mean"
+                                ),
+                                token_posterior_p20=payload.get(
+                                    "token_posterior_p20"
+                                ),
+                                token_posterior_min=payload.get(
+                                    "token_posterior_min"
+                                ),
+                                audio_coverage_ratio=payload.get(
+                                    "audio_coverage_ratio"
+                                ),
+                                transcript_revision_rate=payload.get(
+                                    "transcript_revision_rate"
+                                ),
+                                stable_tokens=self._stable_tokens(
+                                    payload, utterance.started_at
+                                ),
+                            )
+                        )
+                elif message_type == "error" and not utterance.future.done():
+                    if not utterance.started.done():
+                        utterance.started.set_exception(
+                            RuntimeError(
+                                str(payload.get("detail") or "Streaming ASR failed")
+                            )
+                        )
+                    utterance.future.set_exception(
+                        RuntimeError(
+                            str(payload.get("detail") or "WhisperKit streaming failed")
+                        )
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            for utterance in self._utterances.values():
+                if not utterance.started.done():
+                    utterance.started.set_exception(exc)
+                if not utterance.future.done():
+                    utterance.future.set_exception(exc)
+
+
+class LocalWhisperKitClient:
+    """Uses Argmax's local OpenAI-compatible server without writing audio to disk."""
+
+    def __init__(self) -> None:
+        self.base_url = local_sidecar_url(
+            os.getenv("WHISPERKIT_URL", "http://127.0.0.1:50060"),
+            name="WHISPERKIT_URL",
+        )
+        self.model = os.getenv(
+            "WHISPERKIT_MODEL", "large-v3-v20240930_626MB"
+        )
+        self.timeout = float(os.getenv("WHISPERKIT_TIMEOUT_SECONDS", "20"))
+        self._request_lock = asyncio.Lock()
+        self._inflight: asyncio.Task[EngineHypothesis] | None = None
+        self._circuit_open_until = 0.0
+        self.circuit_cooldown_seconds = max(
+            3.0,
+            float(os.getenv("WHISPERKIT_CIRCUIT_SECONDS", "8")),
+        )
+        self._restart_lock = asyncio.Lock()
+        self._streaming_available = False
+        self._consecutive_timeouts = 0
+        self._process: asyncio.subprocess.Process | None = None
+        self._lifecycle_lock = asyncio.Lock()
+        self.root = Path(__file__).resolve().parents[2]
+
+    @property
+    def streaming_available(self) -> bool:
+        return self._streaming_available
+
+    @property
+    def stream_url(self) -> str:
+        configured = os.getenv("WHISPERKIT_STREAM_URL", "").strip()
+        if configured:
+            parsed = urlsplit(configured)
+            if (
+                parsed.scheme not in {"ws", "wss"}
+                or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
+            ):
+                raise ValueError(
+                    "WHISPERKIT_STREAM_URL must use a loopback WebSocket URL"
+                )
+            return configured
+        parsed = urlsplit(self.base_url)
+        scheme = "wss" if parsed.scheme == "https" else "ws"
+        return f"{scheme}://{parsed.netloc}/v1/audio/stream"
+
+    async def status(self) -> dict:
+        circuit_open = time.monotonic() < self._circuit_open_until
+        request_busy = self._inflight is not None and not self._inflight.done()
+        if circuit_open:
+            available = False
+            self._streaming_available = False
+        else:
+            payload: dict = {}
+            try:
+                async with httpx.AsyncClient(timeout=0.5) as client:
+                    response = await client.get(f"{self.base_url}/health")
+                    available = response.status_code < 500
+                    if available:
+                        try:
+                            payload = response.json()
+                        except (TypeError, ValueError):
+                            payload = {}
+            except Exception:
+                try:
+                    async with httpx.AsyncClient(timeout=0.5) as client:
+                        response = await client.get(f"{self.base_url}/v1/models")
+                        available = response.status_code < 500
+                except Exception:
+                    available = False
+            self._streaming_available = bool(
+                available
+                and str(payload.get("streaming_pcm", "")).lower()
+                in {"1", "true", "yes"}
+            )
+        return {
+            "available": available,
+            "provider": "whisperkit",
+            "model": self.model,
+            "url": self.base_url,
+            "circuit_open": circuit_open,
+            "request_busy": request_busy,
+            "streaming_pcm": self._streaming_available,
+        }
+
+    async def open_pcm_stream(self) -> WhisperKitPCMStream:
+        if not self._streaming_available:
+            raise RuntimeError("WhisperKit PCM streaming is unavailable")
+        return await WhisperKitPCMStream.open(
+            self.stream_url,
+            f"whisperkit-stream:{self.model}",
+        )
+
+    async def ensure_recovery_running(self) -> bool:
+        status = await self.status()
+        if status.get("available"):
+            return True
+        launcher = self.root / "scripts" / "start_whisperkit_server.sh"
+        if not launcher.exists():
+            return False
+        async with self._lifecycle_lock:
+            if self._process is None or self._process.returncode is not None:
+                try:
+                    self._process = await asyncio.create_subprocess_exec(
+                        str(launcher),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                except OSError:
+                    self._process = None
+                    return False
+        deadline = asyncio.get_running_loop().time() + max(
+            5.0,
+            float(os.getenv("WHISPERKIT_WARMUP_TIMEOUT_SECONDS", "45")),
+        )
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.5)
+            if (await self.status()).get("available"):
+                return True
+            if self._process is not None and self._process.returncode is not None:
+                return False
+        return False
+
+    async def stop_recovery(self) -> None:
+        async with self._lifecycle_lock:
+            process = self._process
+            self._process = None
+            if process is None or process.returncode is not None:
+                return
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=4)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+
+    async def transcribe(
+        self,
+        pcm: bytes,
+        locale: str = "ar-SA",
+        prompt: str | None = None,
+    ) -> EngineHypothesis:
+        # Cancelling the HTTP caller does not necessarily cancel Core ML work
+        # already accepted by the Swift sidecar. Keep that detached request as
+        # the one authoritative in-flight decode and wait for it to finish
+        # before submitting another, otherwise stale partials can flood the
+        # sidecar and starve finals.
+        if time.monotonic() < self._circuit_open_until:
+            raise RuntimeError("WhisperKit recovery is in progress")
+        async with self._request_lock:
+            previous = self._inflight
+            if previous is not None and not previous.done():
+                try:
+                    await asyncio.shield(previous)
+                except (Exception, asyncio.CancelledError):
+                    if asyncio.current_task() is not None and (
+                        asyncio.current_task().cancelling()
+                    ):
+                        raise
+            if time.monotonic() < self._circuit_open_until:
+                raise RuntimeError("WhisperKit recovery is in progress")
+            task = asyncio.create_task(
+                self._transcribe_once(pcm, locale, prompt)
+            )
+            task.add_done_callback(self._request_finished)
+            self._inflight = task
+            try:
+                return await asyncio.shield(task)
+            finally:
+                if task.done() and self._inflight is task:
+                    self._inflight = None
+
+    async def _transcribe_once(
+        self,
+        pcm: bytes,
+        locale: str,
+        prompt: str | None,
+    ) -> EngineHypothesis:
+        started = time.perf_counter()
+        wav_bytes = pcm_to_wav(pcm)
+        data = {
+            "model": self.model,
+            "language": locale.split("-", 1)[0],
+            "response_format": "json",
+            "temperature": "0",
+        }
+        if prompt:
+            data["prompt"] = prompt[:800]
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/v1/audio/transcriptions",
+                    data=data,
+                    files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
+                )
+                response.raise_for_status()
+                payload = response.json()
+        finally:
+            wav_bytes = b""
+        text = str(payload.get("text") or "").strip()
+        if is_non_speech_transcript(text):
+            raise NoSpeechDetected("WhisperKit returned an empty transcript")
+        return EngineHypothesis(
+            text=text,
+            final=True,
+            provider=f"whisperkit:{self.model}",
+            confidence=None,
+            asr_latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+
+    def _request_finished(self, task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        try:
+            error = task.exception()
+        except (Exception, asyncio.CancelledError):
+            error = RuntimeError("WhisperKit request failed")
+        if error is None:
+            self._circuit_open_until = 0.0
+            self._consecutive_timeouts = 0
+            return
+        if isinstance(error, NoSpeechDetected):
+            self._circuit_open_until = 0.0
+            self._consecutive_timeouts = 0
+            return
+        self._open_circuit()
+        if isinstance(error, httpx.TimeoutException):
+            self._consecutive_timeouts += 1
+        else:
+            self._consecutive_timeouts = 0
+        restart_threshold = max(
+            2,
+            int(os.getenv("WHISPERKIT_RESTART_TIMEOUT_THRESHOLD", "2")),
+        )
+        if (
+            isinstance(error, httpx.TimeoutException)
+            and self._consecutive_timeouts >= restart_threshold
+            and (
+            os.getenv("WHISPERKIT_AUTO_RESTART", "true").lower()
+            not in {"0", "false", "no"}
+            )
+        ):
+            try:
+                asyncio.get_running_loop().create_task(
+                    self._restart_if_unhealthy()
+                )
+            except RuntimeError:
+                pass
+
+    def _open_circuit(self) -> None:
+        self._circuit_open_until = max(
+            self._circuit_open_until,
+            time.monotonic() + self.circuit_cooldown_seconds,
+        )
+
+    async def _restart_sidecar(self) -> None:
+        """Replace an unhealthy recovery process without keeping it resident."""
+        if os.uname().sysname != "Darwin":
+            return
+        async with self._restart_lock:
+            if self._process is not None:
+                await self.stop_recovery()
+                await self.ensure_recovery_running()
+                return
+            # Compatibility for an older installation which still has the
+            # recovery adapter registered with launchd.
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    "launchctl",
+                    "kickstart",
+                    "-k",
+                    f"gui/{os.getuid()}/com.iltp.whisperkit",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(process.wait(), timeout=4)
+            except (OSError, TimeoutError):
+                return
+
+    async def _restart_if_unhealthy(self) -> None:
+        """Restart only after repeated timeouts and a failed direct health check."""
+
+        try:
+            async with httpx.AsyncClient(timeout=0.8) as client:
+                response = await client.get(f"{self.base_url}/health")
+            if response.status_code < 500:
+                self._circuit_open_until = 0.0
+                self._consecutive_timeouts = 0
+                return
+        except Exception:
+            pass
+        await self._restart_sidecar()
+        self._consecutive_timeouts = 0
+
+
+class LocalNemotronClient:
+    """Native FluidAudio Nemotron streaming adapter for Apple silicon."""
+
+    def __init__(self) -> None:
+        self.base_url = local_sidecar_url(
+            os.getenv("NEMOTRON_URL", "http://127.0.0.1:50062"),
+            name="NEMOTRON_URL",
+        )
+        self.model = os.getenv(
+            "NEMOTRON_MODEL",
+            "nvidia/nemotron-3.5-asr-streaming-0.6b:multilingual-560ms",
+        )
+        self._streaming_available = False
+
+    @property
+    def streaming_available(self) -> bool:
+        return self._streaming_available
+
+    @property
+    def stream_url(self) -> str:
+        configured = os.getenv("NEMOTRON_STREAM_URL", "").strip()
+        if configured:
+            parsed = urlsplit(configured)
+            if (
+                parsed.scheme not in {"ws", "wss"}
+                or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
+            ):
+                raise ValueError(
+                    "NEMOTRON_STREAM_URL must use a loopback WebSocket URL"
+                )
+            return configured
+        parsed = urlsplit(self.base_url)
+        scheme = "wss" if parsed.scheme == "https" else "ws"
+        return f"{scheme}://{parsed.netloc}/v1/audio/stream"
+
+    async def status(self) -> dict:
+        payload: dict = {}
+        try:
+            async with httpx.AsyncClient(timeout=0.7) as client:
+                response = await client.get(f"{self.base_url}/health")
+            available = response.status_code < 500
+            if available:
+                payload = response.json()
+        except Exception:
+            available = False
+        self._streaming_available = bool(
+            available
+            and str(payload.get("streaming_pcm", "")).lower()
+            in {"1", "true", "yes"}
+        )
+        return {
+            "available": available and self._streaming_available,
+            "provider": "nemotron",
+            "model": self.model,
+            "url": self.base_url,
+            "streaming_pcm": self._streaming_available,
+            "chunk_ms": payload.get("chunk_ms", 560),
+            "language": payload.get("language", "ar-AR"),
+            "model_resident": bool(payload.get("model_resident", available)),
+            "manager_pool_size": int(payload.get("manager_pool_size") or 1),
+        }
+
+    async def open_pcm_stream(self) -> WhisperKitPCMStream:
+        if not self._streaming_available:
+            raise RuntimeError("Nemotron PCM streaming is unavailable")
+        return await WhisperKitPCMStream.open(
+            self.stream_url,
+            f"nemotron-stream:{self.model}",
+            require_start_ack=True,
+        )
+
+    async def transcribe(
+        self,
+        pcm: bytes,
+        locale: str = "ar-SA",
+        prompt: str | None = None,
+    ) -> EngineHypothesis:
+        # Nemotron is deliberately stream-only: submitting a whole utterance
+        # here would recreate the redundant batch re-decode being removed.
+        raise RuntimeError("Nemotron requires its incremental PCM stream")
+
+
+class CohereArabicClient:
+    """Optional local MLX Cohere Arabic ASR sidecar."""
+
+    def __init__(self) -> None:
+        self.base_url = local_sidecar_url(
+            os.getenv("COHERE_ASR_URL", "http://127.0.0.1:50061"),
+            name="COHERE_ASR_URL",
+        )
+        self.model = os.getenv(
+            "COHERE_ASR_MODEL", "CohereLabs/cohere-transcribe-arabic-07-2026"
+        )
+        root = Path(__file__).resolve().parents[2]
+        self.device_check_path = Path(
+            os.getenv(
+                "COHERE_DEVICE_CHECK_PATH",
+                root / "data" / "device-checks" / "cohere-asr.json",
+            )
+        )
+        self._request_lock = asyncio.Lock()
+        self._inflight: asyncio.Task[EngineHypothesis] | None = None
+        self._circuit_open_until = 0.0
+        self.circuit_cooldown_seconds = max(
+            5.0,
+            float(os.getenv("COHERE_ASR_CIRCUIT_SECONDS", "30")),
+        )
+        self._process: asyncio.subprocess.Process | None = None
+        self._adaptive_sessions: set[str] = set()
+        self._idle_unload_task: asyncio.Task | None = None
+        self._lifecycle_lock = asyncio.Lock()
+        self.root = Path(__file__).resolve().parents[2]
+
+    def _device_check(self) -> dict:
+        try:
+            payload = json.loads(self.device_check_path.read_text(encoding="utf-8"))
+            valid = (
+                payload.get("model") == self.model
+                and float(payload["realtime_factor"]) <= 0.7
+                and float(payload["live_stack_memory_gb"]) <= 12
+                and bool(payload.get("passed"))
+            )
+            return {**payload, "valid": valid}
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            return {"valid": False}
+
+    async def status(self) -> dict:
+        install_marker = self.root / "data" / "installs" / "cohere-asr.json"
+        configured = bool(
+            self.base_url
+            and install_marker.exists()
+            and self._device_check().get("valid")
+        )
+        if not self.base_url:
+            return {
+                "available": False,
+                "server_available": False,
+                "configured": False,
+                "model": self.model,
+                "device_check": self._device_check(),
+                "provider": "cohere-arabic-mlx",
+                "url": None,
+            }
+        circuit_open = time.monotonic() < self._circuit_open_until
+        request_busy = (
+            self._inflight is not None and not self._inflight.done()
+        )
+        if circuit_open or request_busy:
+            available = False
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=0.5) as client:
+                    response = await client.get(f"{self.base_url}/v1/models")
+                available = response.status_code < 500
+            except Exception:
+                available = False
+        device_check = self._device_check()
+        return {
+            "available": available and device_check["valid"],
+            "server_available": available,
+            # The specialist is intentionally stopped outside a Verified
+            # session. Report installation separately so a healthy on-demand
+            # setup is not presented to the operator as "not configured".
+            "configured": configured,
+            "model": self.model,
+            "device_check": device_check,
+            "provider": "cohere-arabic-mlx",
+            "url": self.base_url,
+            "circuit_open": circuit_open,
+            "request_busy": request_busy,
+            "adaptive_sessions": len(self._adaptive_sessions),
+        }
+
+    async def warm_for_session(self, session_id: str) -> bool:
+        """Start and warm the optional specialist only for adaptive sessions."""
+        self._adaptive_sessions.add(session_id)
+        if self._idle_unload_task is not None:
+            self._idle_unload_task.cancel()
+            self._idle_unload_task = None
+        if not self._device_check().get("valid"):
+            return False
+        install_marker = self.root / "data" / "installs" / "cohere-asr.json"
+        launcher = self.root / "scripts" / "start_cohere_asr_server.sh"
+        if not install_marker.exists() or not launcher.exists():
+            return False
+        current = await self.status()
+        if current.get("server_available"):
+            return True
+        async with self._lifecycle_lock:
+            if self._process is None or self._process.returncode is not None:
+                try:
+                    self._process = await asyncio.create_subprocess_exec(
+                        str(launcher),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                except OSError:
+                    self._process = None
+                    return False
+        deadline = asyncio.get_running_loop().time() + max(
+            5.0,
+            float(os.getenv("COHERE_WARMUP_TIMEOUT_SECONDS", "45")),
+        )
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.5)
+            status = await self.status()
+            if status.get("server_available"):
+                return True
+            if self._process is not None and self._process.returncode is not None:
+                return False
+        return False
+
+    async def release_session(self, session_id: str) -> None:
+        self._adaptive_sessions.discard(session_id)
+        if self._adaptive_sessions:
+            return
+        if self._idle_unload_task is not None:
+            self._idle_unload_task.cancel()
+            self._idle_unload_task = None
+        await self.stop()
+
+    async def _stop_after_idle(self) -> None:
+        try:
+            await asyncio.sleep(
+                max(1.0, float(os.getenv("COHERE_IDLE_UNLOAD_SECONDS", "300")))
+            )
+            if not self._adaptive_sessions:
+                await self.stop()
+        except asyncio.CancelledError:
+            return
+
+    async def stop(self) -> None:
+        async with self._lifecycle_lock:
+            process = self._process
+            self._process = None
+            if process is None or process.returncode is not None:
+                return
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=4)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+
+    async def transcribe(
+        self,
+        pcm: bytes,
+        locale: str = "ar-SA",
+        prompt: str | None = None,
+    ) -> EngineHypothesis:
+        if not self.base_url:
+            raise RuntimeError("Cohere Arabic sidecar is not configured")
+        if time.monotonic() < self._circuit_open_until:
+            raise RuntimeError("Cohere finalizer circuit is open")
+        if self._inflight is not None and not self._inflight.done():
+            self._open_circuit()
+            raise RuntimeError("Cohere finalizer is still busy")
+        async with self._request_lock:
+            if self._inflight is not None and not self._inflight.done():
+                self._open_circuit()
+                raise RuntimeError("Cohere finalizer is still busy")
+            task = asyncio.create_task(
+                self._transcribe_once(pcm, locale)
+            )
+            task.add_done_callback(self._request_finished)
+            self._inflight = task
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                self._open_circuit()
+                raise
+            finally:
+                if task.done() and self._inflight is task:
+                    self._inflight = None
+
+    async def _transcribe_once(
+        self,
+        pcm: bytes,
+        locale: str,
+    ) -> EngineHypothesis:
+        started = time.perf_counter()
+        wav_bytes = pcm_to_wav(pcm)
+        try:
+            # This is an emergency local-sidecar transport guard, not a normal
+            # semantic-unit deadline. Verified mode awaits every request; the
+            # generous ceiling only prevents a crashed socket from blocking a
+            # complete session forever.
+            request_timeout = max(
+                10.0,
+                float(os.getenv("COHERE_REQUEST_TIMEOUT_SECONDS", "30")),
+            )
+            async with httpx.AsyncClient(timeout=request_timeout) as client:
+                response = await client.post(
+                    f"{self.base_url}/v1/audio/transcriptions",
+                    data={
+                        "model": self.model,
+                        "language": locale.split("-", 1)[0],
+                        "response_format": "json",
+                    },
+                    files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
+                )
+                response.raise_for_status()
+                payload = response.json()
+        finally:
+            wav_bytes = b""
+        text = str(payload.get("text") or "").strip()
+        if is_non_speech_transcript(text):
+            raise NoSpeechDetected("Cohere Arabic returned no speech")
+        return EngineHypothesis(
+            text=text,
+            final=True,
+            provider=f"cohere:{self.model}",
+            confidence=None,
+            asr_latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+
+    def _open_circuit(self) -> None:
+        self._circuit_open_until = max(
+            self._circuit_open_until,
+            time.monotonic() + self.circuit_cooldown_seconds,
+        )
+
+    def _request_finished(self, task: asyncio.Task) -> None:
+        if task.cancelled():
+            self._open_circuit()
+            return
+        try:
+            error = task.exception()
+        except (Exception, asyncio.CancelledError):
+            error = RuntimeError("Cohere finalizer request failed")
+        if error is None:
+            self._circuit_open_until = 0.0
+        elif isinstance(error, NoSpeechDetected):
+            self._circuit_open_until = 0.0
+        else:
+            self._open_circuit()
+
+
+class TranslationProviderSet:
+    def __init__(self) -> None:
+        self.local_url = local_sidecar_url(
+            os.getenv(
+                "HY_MT_URL",
+                os.getenv(
+                    "HUNYUAN_TRANSLATION_URL",
+                    "http://127.0.0.1:8081",
+                ),
+            ),
+            name="HY_MT_URL",
+        )
+        self.local_model = os.getenv(
+            "HY_MT_MODEL", "tencent/Hy-MT2-1.8B-GGUF"
+        )
+        self.provider_name = (
+            "hy-mt2-1.8b-q4"
+            if "mt2" in self.local_model.casefold()
+            else "hy-mt1.5-1.8b-q4"
+        )
+        self.local_total_timeout_seconds = max(
+            3.0,
+            float(os.getenv("HY_MT_TOTAL_TIMEOUT_SECONDS", "12")),
+        )
+        self.local_attempt_timeout_seconds = max(
+            2.0,
+            min(
+                self.local_total_timeout_seconds,
+                float(os.getenv("HY_MT_ATTEMPT_TIMEOUT_SECONDS", "7")),
+            ),
+        )
+        self.local_max_attempts = max(
+            1,
+            min(3, int(os.getenv("HY_MT_MAX_ATTEMPTS", "2"))),
+        )
+        self.suggestion_timeout_seconds = max(
+            2.0,
+            float(os.getenv("HY_MT_SUGGESTION_TIMEOUT_SECONDS", "6")),
+        )
+        # One semantic bundle owns both llama.cpp slots at a time. This keeps
+        # older captions ahead of newer ones while allowing English and German
+        # for that caption to decode concurrently on their dedicated slots.
+        self._translation_batch_lock = asyncio.Lock()
+        root = Path(__file__).resolve().parents[2]
+        configured_acceptance_path = Path(
+            os.getenv(
+                "HY_MT_LICENSE_ACCEPTANCE_PATH",
+                root / "data" / "licenses" / "hy-mt2.accepted.json",
+            )
+        )
+        # The venue services normally start from the repository root, while
+        # CI and packaged launchers may use another working directory. Treat a
+        # configured relative path as repository-relative so license state
+        # cannot disappear merely because the process cwd changed.
+        self.hy_mt_acceptance_path = (
+            configured_acceptance_path
+            if configured_acceptance_path.is_absolute()
+            else root / configured_acceptance_path
+        )
+        self.hy_mt_legacy_acceptance_path = (
+            root / "data" / "licenses" / "hy-mt1.5.accepted.json"
+        )
+        self.terminology = {
+            locale: self._load_terminology(locale)
+            for locale in TARGET_LANGUAGE_NAMES
+        }
+
+    async def local_status(self) -> dict:
+        try:
+            async with httpx.AsyncClient(timeout=0.5) as client:
+                response = await client.get(f"{self.local_url}/v1/models")
+            available = response.status_code < 500
+        except Exception:
+            available = False
+        return {
+            "available": available,
+            "provider": "hy-mt2" if "mt2" in self.local_model.casefold() else "hy-mt-1.5",
+            "model": self.local_model,
+            "license_accepted": (
+                self._license_accepted()
+            ),
+            "license_acceptance_path": str(self.hy_mt_acceptance_path),
+        }
+
+    def _license_accepted(self) -> bool:
+        explicitly_accepted = (
+            os.getenv("HY_MT_LICENSE_ACCEPTED", "false").lower() == "true"
+        )
+        if "mt2" in self.local_model.casefold():
+            return self.hy_mt_acceptance_path.exists() or explicitly_accepted
+        return bool(
+            self.hy_mt_acceptance_path.exists()
+            or self.hy_mt_legacy_acceptance_path.exists()
+            or explicitly_accepted
+        )
+
+    async def translate(
+        self,
+        text: str,
+        session: LiveSession,
+        previous_context: str | None = None,
+        sacred_replacements: dict[str, dict[str, str]] | None = None,
+        usage_text: str | None = None,
+    ) -> tuple[str, str]:
+        """Compatibility adapter for older single-target callers."""
+        locale = session.target_locale
+        result = await self.translate_many(
+            text,
+            session,
+            {locale: previous_context} if previous_context else None,
+            sacred_replacements,
+            usage_text,
+        )
+        if locale not in result.translations:
+            raise RuntimeError(
+                result.errors.get(locale, f"{locale} translation unavailable")
+            )
+        return result.translations[locale], result.providers[locale]
+
+    async def translate_many(
+        self,
+        text: str,
+        session: LiveSession,
+        previous_context: dict[TargetLocale, str] | None = None,
+        sacred_replacements: dict[str, dict[str, str]] | None = None,
+        usage_text: str | None = None,
+        on_locale_ready: TranslationReadyCallback | None = None,
+        fallback_translations: dict[TargetLocale, str] | None = None,
+        recovery_drafts: dict[TargetLocale, str] | None = None,
+        recovery_warnings: dict[TargetLocale, list[TranslationWarning]] | None = None,
+    ) -> TranslationBatchResult:
+        targets = list(dict.fromkeys(session.target_locales))
+        if not targets:
+            return TranslationBatchResult({}, {}, {}, {})
+        license_accepted = self._license_accepted()
+        if not license_accepted:
+            return TranslationBatchResult(
+                translations={},
+                providers={},
+                latencies_ms={},
+                errors={locale: "no_free_engine" for locale in targets},
+            )
+
+        request_started = time.perf_counter()
+        async with self._translation_batch_lock:
+            queue_wait_ms = int(
+                (time.perf_counter() - request_started) * 1000
+            )
+            batch_started = time.perf_counter()
+            deadline = (
+                asyncio.get_running_loop().time()
+                + self.local_total_timeout_seconds
+            )
+            translations: dict[TargetLocale, str] = {}
+            raw_translations: dict[TargetLocale, str] = {}
+            # A retry normally requests only the missing locale. Preserve the
+            # already approved English caption as a German recovery source so
+            # the exceptional EN->DE path remains available on that retry.
+            fallback_english = (fallback_translations or {}).get("en")
+            if fallback_english:
+                pivot_source = self._prepare_german_pivot_source(
+                    fallback_english,
+                    sacred_replacements,
+                )
+                if pivot_source:
+                    raw_translations["en"] = pivot_source
+            providers: dict[TargetLocale, str] = {}
+            latencies: dict[TargetLocale, int] = {}
+            errors: dict[TargetLocale, str] = {}
+            drafts: dict[TargetLocale, str] = {}
+            warnings: dict[TargetLocale, list[TranslationWarning]] = {}
+            direct_errors: dict[TargetLocale, BaseException] = {}
+
+            async def report_ready(
+                locale: TargetLocale,
+                translated: str,
+                provider: str,
+            ) -> _DirectTranslationResult:
+                try:
+                    restored = self._restore_sacred(
+                        translated, sacred_replacements, locale
+                    )
+                except ProtectedReferenceAltered:
+                    # HY-MT occasionally translates, separates, or omits an
+                    # opaque marker—especially when two Quran spans are
+                    # adjacent. Repeating the same temperature-zero request
+                    # cannot recover. Assemble reviewed sacred translations
+                    # deterministically and translate only the intervening
+                    # ordinary speech instead.
+                    restored = await self._translate_protected_fragments(
+                        text,
+                        sacred_replacements,
+                        locale,
+                        deadline,
+                    )
+                    provider = f"{provider}:protected-fragments"
+                validation_warnings = self._validate_critical_anchors(
+                    usage_text or text,
+                    restored,
+                    locale,
+                )
+                elapsed = int((time.perf_counter() - batch_started) * 1000)
+                if on_locale_ready is not None and not validation_warnings:
+                    try:
+                        await on_locale_ready(
+                            locale, restored, provider, elapsed
+                        )
+                    except Exception:
+                        pass
+                return _DirectTranslationResult(
+                    locale=locale,
+                    restored=restored,
+                    elapsed_ms=elapsed,
+                    provider=provider,
+                    raw=translated,
+                    warnings=validation_warnings,
+                )
+
+            async def translate_direct(
+                locale: TargetLocale,
+            ) -> _DirectTranslationResult:
+                last_error: BaseException | None = None
+                repair_draft = (recovery_drafts or {}).get(locale)
+                repair_warnings = list((recovery_warnings or {}).get(locale, []))
+                best_reviewable: _DirectTranslationResult | None = None
+                for attempt in range(self.local_max_attempts):
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0.1:
+                        break
+                    attempt_timeout = min(
+                        self.local_attempt_timeout_seconds, remaining
+                    )
+                    try:
+                        local_translate_kwargs = {"timeout_seconds": attempt_timeout}
+                        local_parameters = inspect.signature(
+                            self._local_translate
+                        ).parameters
+                        if "recovery" in local_parameters:
+                            local_translate_kwargs["recovery"] = attempt > 0
+                        if "recovery_candidate" in local_parameters:
+                            local_translate_kwargs["recovery_candidate"] = repair_draft
+                        if "recovery_warnings" in local_parameters:
+                            local_translate_kwargs["recovery_warnings"] = repair_warnings
+                        translated = await asyncio.wait_for(
+                            self._local_translate(
+                                text,
+                                locale,
+                                (previous_context or {}).get(locale),
+                                **local_translate_kwargs,
+                            ),
+                            timeout=attempt_timeout + 0.15,
+                        )
+                        result = await report_ready(
+                            locale, translated, self.provider_name
+                        )
+                        if not result.warnings:
+                            return result
+                        best_reviewable = result
+                        repair_draft = result.restored
+                        repair_warnings = result.warnings
+                        if attempt + 1 < self.local_max_attempts:
+                            await asyncio.sleep(0.12)
+                            continue
+                        return result
+                    except Exception as exc:
+                        last_error = exc
+                        if (
+                            attempt + 1 < self.local_max_attempts
+                            and self._retryable_local_error(exc)
+                        ):
+                            await asyncio.sleep(0.12)
+                            continue
+                        break
+                if last_error is not None:
+                    raise last_error
+                if best_reviewable is not None:
+                    return best_reviewable
+                raise TimeoutError("Local translation deadline exceeded")
+
+            # llama.cpp exposes dedicated slot 0 for English and slot 1 for
+            # German. Starting both together removes the systematic German
+            # head-of-line delay while the outer lock preserves bundle order.
+            direct_results = await asyncio.gather(
+                *(translate_direct(locale) for locale in targets),
+                return_exceptions=True,
+            )
+            for locale, result in zip(targets, direct_results, strict=True):
+                if isinstance(result, BaseException):
+                    direct_errors[locale] = result
+                    continue
+                raw_translations[result.locale] = result.raw
+                if result.warnings:
+                    drafts[result.locale] = result.restored
+                    warnings[result.locale] = result.warnings
+                    direct_errors[result.locale] = RuntimeError(
+                        "; ".join(warning.message for warning in result.warnings)
+                    )
+                    continue
+                translations[result.locale] = result.restored
+                providers[result.locale] = result.provider
+                latencies[result.locale] = result.elapsed_ms
+
+            # A pivot is an exceptional recovery path only. It runs after both
+            # direct attempts so a healthy German decode is never delayed by
+            # English and the English result can be reused without another call.
+            german_error = direct_errors.get("de")
+            if (
+                "de" in targets
+                and german_error is not None
+                and self._german_fallback_error(german_error)
+                and raw_translations.get("en")
+            ):
+                try:
+                    # Direct Arabic->German attempts may have consumed the
+                    # bundle deadline. Recovery is a different request and
+                    # receives one fresh, bounded attempt rather than failing
+                    # before it is sent.
+                    recovery_timeout = self.local_attempt_timeout_seconds
+                    translated = await asyncio.wait_for(
+                        self._local_translate_german_from_english(
+                            raw_translations["en"],
+                            timeout_seconds=recovery_timeout,
+                        ),
+                        timeout=recovery_timeout + 0.15,
+                    )
+                    recovered = await report_ready(
+                        "de",
+                        translated,
+                        f"{self.provider_name}:en-de-fallback",
+                    )
+                    raw_translations["de"] = recovered.raw
+                    if recovered.warnings:
+                        drafts["de"] = recovered.restored
+                        warnings["de"] = recovered.warnings
+                    else:
+                        translations["de"] = recovered.restored
+                        providers["de"] = recovered.provider
+                        latencies["de"] = recovered.elapsed_ms
+                        drafts.pop("de", None)
+                        warnings.pop("de", None)
+                        direct_errors.pop("de", None)
+                except Exception as exc:
+                    direct_errors["de"] = exc
+
+            for locale, error in direct_errors.items():
+                errors[locale] = self._translation_error("local", error)
+            return TranslationBatchResult(
+                translations=translations,
+                providers=providers,
+                latencies_ms=latencies,
+                errors=errors,
+                drafts=drafts,
+                warnings=warnings,
+                queue_wait_ms=queue_wait_ms,
+                decode_ms=int(
+                    (time.perf_counter() - batch_started) * 1000
+                ),
+            )
+
+    async def _local_translate(
+        self,
+        text: str,
+        target_locale: TargetLocale,
+        previous_context: str | None,
+        timeout_seconds: float | None = None,
+        recovery: bool = False,
+        recovery_candidate: str | None = None,
+        recovery_warnings: list[TranslationWarning] | None = None,
+    ) -> str:
+        target_language = TARGET_LANGUAGE_NAMES[target_locale]
+        if "mt2" in self.local_model.casefold():
+            prompt_parts: list[str] = []
+            if previous_context and "Previous Arabic:" in previous_context:
+                prompt_parts.extend(
+                    ["[Background Information]", previous_context.strip()]
+                )
+            prompt_parts.append(
+                f"Please accurately translate the following text into {target_language}."
+            )
+            relevant_terms = [
+                (arabic, translated)
+                for arabic, translated in self.terminology.get(
+                    target_locale, {}
+                ).items()
+                if arabic and arabic in text
+            ][:8]
+            if relevant_terms:
+                prompt_parts.append(
+                    "[Terminology Reference]\n"
+                    + "\n".join(
+                        f"{arabic} = {translated}"
+                        for arabic, translated in relevant_terms
+                    )
+                )
+            if "QURANSPAN" in text or "REFERENCESPAN" in text:
+                prompt_parts.append(
+                    "You must retain every QURANSPAN and REFERENCESPAN delimiter "
+                    "exactly. Do not omit, escape, translate, split, or move it."
+                )
+            prompt_parts.extend(["[Source Text]", text])
+            if recovery or recovery_candidate:
+                warning_lines = [
+                    f"- {warning.message}"
+                    for warning in (recovery_warnings or [])
+                ]
+                prompt_parts.insert(
+                    -2,
+                    "Repair the candidate translation below. Return only the "
+                    "complete corrected translation. Preserve every meaning-bearing "
+                    "word, name, negation, and grammatical role.\n"
+                    + (
+                        "[Validation Concerns]\n" + "\n".join(warning_lines) + "\n"
+                        if warning_lines
+                        else ""
+                    )
+                    + (
+                        f"[Candidate Translation]\n{recovery_candidate}\n"
+                        if recovery_candidate
+                        else ""
+                    ),
+                )
+            prompt = "\n".join(prompt_parts)
+        else:
+            prompt = (
+                f"Translate the following segment into {target_language}, "
+                f"without additional explanation.\n\n{text}"
+            )
+            if "QURANSPAN" in text or "REFERENCESPAN" in text:
+                prompt = "Copy every QURANSPAN and REFERENCESPAN token exactly. " + prompt
+        messages = [{"role": "user", "content": prompt}]
+        word_count = len(re.findall(r"\S+", text))
+        expansion = 7 if target_locale == "de" else 6
+        hy_mt2 = "mt2" in self.local_model.casefold()
+        body = {
+            "model": self.local_model,
+            "messages": messages,
+            "temperature": 0,
+            "top_p": 1.0,
+            "top_k": 20 if hy_mt2 else 40,
+            "repeat_penalty": 1.05,
+            # The former 192-token ceiling was lower than HY-MT's documented
+            # generation allowance and made a deterministic Retry repeat the
+            # same finish_reason=length failure. This remains bounded for the
+            # two llama.cpp slots, while allowing German's normal expansion.
+            "max_tokens": min(512, max(48, word_count * expansion + 24)),
+            "cache_prompt": True,
+            "id_slot": 0 if target_locale == "en" else 1,
+            "stop": ["</s>", "<|eot_id|>", "<|im_end|>", "<|endoftext|>"],
+        }
+        async with httpx.AsyncClient(
+            timeout=timeout_seconds or self.local_attempt_timeout_seconds
+        ) as client:
+            response = await client.post(
+                f"{self.local_url}/v1/chat/completions", json=body
+            )
+            response.raise_for_status()
+            payload = response.json()
+        choice = payload["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise RuntimeError("Local translation output was truncated")
+        translated = self._clean_local_translation_output(
+            str(choice["message"]["content"])
+        )
+        if not translated:
+            raise RuntimeError("Local translation output was empty")
+        if re.search(r"\bCURRENT\s+ARABIC\b", translated, flags=re.IGNORECASE):
+            raise RuntimeError("Local translation repeated prompt text")
+        letters = re.findall(r"[^\W\d_]", translated, flags=re.UNICODE)
+        arabic_letters = re.findall(r"[\u0600-\u06ff]", translated)
+        if arabic_letters and (
+            len(arabic_letters) >= 6
+            or len(arabic_letters) / max(1, len(letters)) >= 0.12
+        ):
+            raise RuntimeError("Local translation repeated Arabic source text")
+        return translated
+
+    async def _local_translate_german_from_english(
+        self,
+        text: str,
+        timeout_seconds: float | None = None,
+    ) -> str:
+        prompt = (
+            "Translate CURRENT ENGLISH into German. Return only the German "
+            "translation, with no preface, source text, or explanation. This is "
+            "an Islamic lecture caption. Preserve every meaning-bearing word, "
+            "especially negation, grammatical roles, names, and honorifics. "
+            "Do not summarize or complete missing quotations."
+        )
+        if "QURANSPAN" in text or "REFERENCESPAN" in text:
+            prompt += (
+                "\nCopy every QURANSPAN or REFERENCESPAN token exactly and "
+                "translate only the surrounding words."
+            )
+        prompt += f"\n\nCURRENT ENGLISH:\n{text}"
+        body = {
+            "model": self.local_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+            "repeat_penalty": 1.05,
+            "max_tokens": min(192, max(48, len(text.split()) * 4 + 24)),
+            "cache_prompt": True,
+            "id_slot": 1,
+            "stop": ["</s>", "<|eot_id|>", "<|im_end|>"],
+        }
+        async with httpx.AsyncClient(
+            timeout=timeout_seconds or self.local_attempt_timeout_seconds
+        ) as client:
+            response = await client.post(
+                f"{self.local_url}/v1/chat/completions",
+                json=body,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        choice = payload["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise RuntimeError("Local German fallback output was truncated")
+        translated = self._clean_local_translation_output(
+            str(choice["message"]["content"])
+        )
+        if not translated:
+            raise RuntimeError("Local German fallback output was empty")
+        if translated.casefold() == text.strip().casefold():
+            raise RuntimeError(
+                "Local German fallback repeated English source text"
+            )
+        if re.search(r"\bCURRENT\s+ENGLISH\b", translated, re.IGNORECASE):
+            raise RuntimeError("Local German fallback repeated prompt text")
+        letters = re.findall(r"[^\W\d_]", translated, flags=re.UNICODE)
+        arabic_letters = re.findall(r"[\u0600-\u06ff]", translated)
+        if arabic_letters and (
+            len(arabic_letters) >= 6
+            or len(arabic_letters) / max(1, len(letters)) >= 0.12
+        ):
+            raise RuntimeError(
+                "Local German fallback repeated Arabic source text"
+            )
+        return translated
+
+    @staticmethod
+    def _invalid_local_output_error(error: BaseException) -> bool:
+        return isinstance(error, RuntimeError) and bool(
+            re.search(
+                r"\b(?:repeated|truncated|empty|invalid|missing critical)\b",
+                str(error),
+                flags=re.IGNORECASE,
+            )
+        )
+
+    @classmethod
+    def _german_fallback_error(cls, error: BaseException) -> bool:
+        """Return whether an English-to-German recovery is meaningful."""
+
+        return cls._invalid_local_output_error(error) or cls._retryable_local_error(
+            error
+        )
+
+    @staticmethod
+    def _prepare_german_pivot_source(
+        english: str,
+        sacred_replacements: dict[str, dict[str, str]] | None,
+    ) -> str | None:
+        """Re-mask reviewed English spans before an EN->DE retry.
+
+        Stored English is already restored for display. Replacing exact
+        reviewed excerpts with their opaque markers lets the German fallback
+        restore the corresponding reviewed German text deterministically.
+        """
+
+        pivot = english.strip()
+        protected = sacred_replacements or {}
+        for marker, translations in protected.items():
+            canonical = (translations.get("en") or "").strip()
+            if not canonical or canonical not in pivot:
+                return None
+            pivot = pivot.replace(canonical, marker)
+        if protected and any(marker not in pivot for marker in protected):
+            return None
+        return pivot or None
+
+    @staticmethod
+    def _retryable_local_error(error: BaseException) -> bool:
+        if isinstance(error, (asyncio.TimeoutError, TimeoutError, httpx.TransportError)):
+            return True
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            return status in {408, 409, 425, 429} or status >= 500
+        if isinstance(error, RuntimeError):
+            return bool(
+                re.search(
+                    r"\b(?:temporary|busy|overloaded|unavailable|server failure|"
+                    r"repeated|truncated|empty|invalid|missing critical|"
+                    r"protected reference)\b",
+                    str(error),
+                    flags=re.IGNORECASE,
+                )
+            )
+        return False
+
+    @staticmethod
+    def _validate_critical_anchors(
+        source: str,
+        translation: str,
+        locale: TargetLocale,
+    ) -> list[TranslationWarning]:
+        """Return reviewable warnings without discarding a usable translation.
+
+        Bare Arabic forms are deliberately not treated as roles without local
+        context.  In particular ``أم`` may be the conjunction "or" or the
+        first half of a kunya such as ``أم سيف``.
+        """
+
+        token_spans: list[tuple[str, int, int, str]] = []
+        for match in re.finditer(r"[\u0600-\u06ff]+", source):
+            normalized = normalize_boundary_arabic(match.group())
+            if normalized:
+                token_spans.append(
+                    (normalized, match.start(), match.end(), match.group())
+                )
+        source_tokens = [item[0] for item in token_spans]
+        lowered = translation.casefold()
+        warnings: list[TranslationWarning] = []
+
+        def warning(
+            code: str,
+            message: str,
+            token_index: int | None = None,
+            source_text: str | None = None,
+        ) -> TranslationWarning:
+            start = end = None
+            excerpt = source_text
+            if token_index is not None and token_index < len(token_spans):
+                _, start, end, excerpt = token_spans[token_index]
+            return TranslationWarning(
+                code=code,
+                message=message,
+                source_text=excerpt,
+                start_char=start,
+                end_char=end,
+            )
+
+        names: dict[str, dict[TargetLocale, tuple[str, ...]]] = {
+            "اسحاق": {"en": ("isaac", "ishaq"), "de": ("isaak", "ishaq")},
+            "اسماعيل": {
+                "en": ("ishmael", "ismail"),
+                "de": ("ismael", "ismail"),
+            },
+            "يعقوب": {"en": ("jacob", "yaqub"), "de": ("jakob", "yaqub")},
+            "عيسى": {"en": ("jesus", "isa"), "de": ("jesus", "isa")},
+            "مريم": {"en": ("mary", "mariam"), "de": ("maria", "mariam")},
+            "محمد": {
+                "en": ("muhammad", "mohammed"),
+                "de": ("muhammad", "mohammed"),
+            },
+        }
+        for name, variants in names.items():
+            if name not in source_tokens or any(
+                variant in lowered for variant in variants[locale]
+            ):
+                continue
+            index = source_tokens.index(name)
+            warnings.append(
+                warning(
+                    "missing_name",
+                    f"Translation may omit the name {token_spans[index][3]}",
+                    index,
+                )
+            )
+
+        def normalized_digits(value: str) -> list[str]:
+            # Opaque protected-span identifiers are transport markers, not
+            # numbers spoken by the lecturer. Their ordinals must never make
+            # an otherwise valid deterministic sacred-text assembly fail.
+            value = re.sub(r"REFERENCESPAN\d+", "", value)
+            groups = re.findall(r"[0-9٠-٩]+", value)
+            return [
+                "".join(
+                    str(unicodedata.digit(character))
+                    for character in group
+                )
+                for group in groups
+            ]
+
+        source_digits = normalized_digits(source)
+        translated_digits = normalized_digits(translation)
+        if source_digits and source_digits != translated_digits:
+            warnings.append(
+                warning(
+                    "missing_number",
+                    "Translation may omit or change a spoken number",
+                    source_text=", ".join(source_digits),
+                )
+            )
+
+        anchor_variants: dict[str, dict[TargetLocale, tuple[str, ...]]] = {
+            "ابن": {"en": ("son", "ibn", "bin"), "de": ("sohn", "ibn", "bin")},
+            "بنت": {"en": ("daughter", "bint"), "de": ("tochter", "bint")},
+            "اخ": {"en": ("brother",), "de": ("bruder",)},
+            "اخت": {"en": ("sister",), "de": ("schwester",)},
+            "اب": {"en": ("father",), "de": ("vater",)},
+            "امام": {"en": ("imam",), "de": ("imam",)},
+            "نبي": {"en": ("prophet",), "de": ("prophet",)},
+            "رسول": {"en": ("messenger", "apostle"), "de": ("gesandt", "bote")},
+            "ملائكه": {"en": ("angel",), "de": ("engel",)},
+        }
+        for index, anchor in enumerate(source_tokens):
+            variants = anchor_variants.get(anchor)
+            if variants is None or any(
+                variant in lowered for variant in variants[locale]
+            ):
+                continue
+            warnings.append(
+                warning(
+                    "missing_role",
+                    f"Translation may omit the role {token_spans[index][3]}",
+                    index,
+                )
+            )
+
+        # Only constructions that unambiguously express motherhood are role
+        # anchors. A bare ``أم`` before an arbitrary name is a kunya, while a
+        # clause-initial ``أم`` is normally the conjunction "or".
+        mother_objects = {
+            "الطفل",
+            "الولد",
+            "البنت",
+            "الاطفال",
+            "المومنين",
+            "المومنات",
+        }
+        mother_indices = [
+            index
+            for index, token in enumerate(source_tokens)
+            if token == "ام"
+            and index + 1 < len(source_tokens)
+            and source_tokens[index + 1] in mother_objects
+        ]
+        mother_indices.extend(
+            index
+            for index, token in enumerate(source_tokens)
+            if token.startswith("ام")
+            and token in {"امه", "امها", "امهم", "امهن"}
+        )
+        mother_variants = {
+            "en": ("mother",),
+            "de": ("mutter",),
+        }
+        if mother_indices and not any(
+            variant in lowered for variant in mother_variants[locale]
+        ):
+            index = mother_indices[0]
+            warnings.append(
+                warning(
+                    "missing_role",
+                    f"Translation may omit the role {token_spans[index][3]}",
+                    index,
+                )
+            )
+
+        unambiguous_negations = set(source_tokens) & {
+            "لا", "ليس", "لن", "لم", "دون", "غير"
+        }
+        negation_markers = {
+            "en": (" not ", " no ", " never ", " without ", " except ", " other "),
+            "de": (" nicht ", " kein", " nie ", " ohne ", " außer ", " ander"),
+        }
+        padded = f" {lowered} "
+        if unambiguous_negations and not any(
+            marker in padded for marker in negation_markers[locale]
+        ):
+            first = next(
+                index
+                for index, token in enumerate(source_tokens)
+                if token in unambiguous_negations
+            )
+            warnings.append(
+                warning(
+                    "missing_negation",
+                    "Translation may omit or reverse a negation",
+                    first,
+                )
+            )
+        return warnings
+
+    @staticmethod
+    def _clean_local_translation_output(output: str) -> str:
+        """Remove a harmless leading response label without accepting prompt echoes."""
+        cleaned = output.strip()
+        leading_label = re.compile(
+            (
+                r"^\s*(?:CURRENT\s+(?:ARABIC|ENGLISH)|ARABIC|"
+                r"(?:ENGLISH|GERMAN)(?:\s+TRANSLATION)?|TRANSLATION)"
+                r"\s*:\s*"
+            ),
+            flags=re.IGNORECASE,
+        )
+        return leading_label.sub("", cleaned, count=1).strip()
+
+    @staticmethod
+    def _translation_error(provider: str, error: BaseException) -> str:
+        detail = " ".join(str(error).split())
+        if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+            detail = "translation timed out"
+        elif not detail:
+            detail = type(error).__name__
+        return f"{provider}: {detail[:240]}"
+
+    async def suggest_english_replacements(
+        self,
+        *,
+        arabic_text: str,
+        translation: str,
+        selected_text: str,
+        selected_start: int,
+        selected_end: int,
+        previous_context: str | None,
+    ) -> list[str]:
+        """Compatibility wrapper for the original English reviewer API."""
+        return await self.suggest_translation_replacements(
+            arabic_text=arabic_text,
+            translation=translation,
+            selected_text=selected_text,
+            selected_start=selected_start,
+            selected_end=selected_end,
+            previous_context=previous_context,
+            target_locale="en",
+        )
+
+    async def suggest_translation_replacements(
+        self,
+        *,
+        arabic_text: str,
+        translation: str,
+        selected_text: str,
+        selected_start: int,
+        selected_end: int,
+        previous_context: str | None,
+        target_locale: TargetLocale,
+    ) -> list[str]:
+        """Generate phrase alternatives that fit the surrounding translation."""
+        local_status = await self.local_status()
+        if not (
+            local_status["available"]
+            and local_status["license_accepted"]
+        ):
+            return []
+        target_language = TARGET_LANGUAGE_NAMES[target_locale]
+        before = translation[:selected_start].strip()
+        after = translation[selected_end:].strip()
+        prompt = (
+            "Suggest 3 to 5 faithful replacement phrases for SELECTED TEXT in "
+            f"this {target_language} Islamic lecture translation. Each replacement "
+            "must fit grammatically between BEFORE and AFTER and preserve the Arabic "
+            "meaning, negation, grammatical roles, names, and honorifics. Return only "
+            "a JSON array of replacement strings, not the complete sentence."
+        )
+        if previous_context:
+            prompt += f"\nPrevious approved context (do not repeat): {previous_context}"
+        prompt += (
+            f"\nArabic source:\n{arabic_text}"
+            f"\nCurrent {target_language} translation:\n{translation}"
+            f"\nBEFORE:\n{before[-180:]}"
+            f"\nSELECTED TEXT:\n{selected_text}"
+            f"\nAFTER:\n{after[:180]}"
+        )
+        body = {
+            "model": self.local_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.55,
+            "max_tokens": 160,
+        }
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.suggestion_timeout_seconds
+            ) as client:
+                response = await client.post(
+                    f"{self.local_url}/v1/chat/completions", json=body
+                )
+                response.raise_for_status()
+                payload = response.json()
+            raw_output = str(
+                payload["choices"][0]["message"]["content"]
+            ).strip()
+        except (httpx.HTTPError, KeyError, TypeError):
+            return []
+        replacements = self._parse_phrase_replacements(
+            raw_output,
+            selected_text,
+        )
+        if replacements:
+            return replacements
+        alternative = " ".join(raw_output.split())
+        if (
+            not alternative
+            or alternative.casefold() == translation.casefold()
+            or len(alternative) > 500
+            or not re.search(r"[^\W\d_]", alternative, re.UNICODE)
+        ):
+            return []
+        return self._aligned_replacement(
+            translation,
+            alternative,
+            selected_text,
+            selected_start,
+            selected_end,
+        )
+
+    @staticmethod
+    def _parse_phrase_replacements(
+        raw_output: str,
+        selected_text: str,
+    ) -> list[str]:
+        cleaned = raw_output.strip()
+        if not cleaned:
+            return []
+        values: list[str] = []
+        array_match = re.search(r"\[[\s\S]*\]", cleaned)
+        if array_match:
+            try:
+                decoded = json.loads(array_match.group())
+                if isinstance(decoded, list):
+                    values = [
+                        str(value).strip()
+                        for value in decoded
+                        if isinstance(value, str)
+                    ]
+            except json.JSONDecodeError:
+                pass
+        if not values and "\n" in cleaned:
+            values = [
+                re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip(
+                    " \t\"'`"
+                )
+                for line in cleaned.splitlines()
+                if line.strip()
+            ]
+        selected_words = max(1, len(selected_text.split()))
+        replacements: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            normalized = " ".join(value.split()).strip(" \t\"'`")
+            key = normalized.casefold()
+            arabic_letters = re.findall(r"[\u0600-\u06ff]", normalized)
+            letters = re.findall(r"[^\W\d_]", normalized, flags=re.UNICODE)
+            if (
+                not normalized
+                or key == selected_text.casefold().strip()
+                or key in seen
+                or len(normalized) > 180
+                or len(normalized.split()) > min(14, selected_words + 6)
+                or "selected text" in key
+                or "current translation" in key
+                or (
+                    arabic_letters
+                    and len(arabic_letters) / max(1, len(letters)) >= 0.12
+                )
+            ):
+                continue
+            seen.add(key)
+            replacements.append(normalized)
+            if len(replacements) == 5:
+                break
+        return replacements
+
+    @staticmethod
+    def _aligned_replacement(
+        current: str,
+        alternative: str,
+        selected_text: str,
+        selected_start: int,
+        selected_end: int,
+    ) -> list[str]:
+        word_re = re.compile(r"[^\W\d_]+(?:[’'\-][^\W\d_]+)*", re.UNICODE)
+        current_matches = list(word_re.finditer(current))
+        alternative_matches = list(word_re.finditer(alternative))
+        selected_indices = [
+            index
+            for index, match in enumerate(current_matches)
+            if match.start() >= selected_start and match.end() <= selected_end
+        ]
+        if (
+            not selected_indices
+            or current_matches[selected_indices[0]].start() != selected_start
+            or current_matches[selected_indices[-1]].end() != selected_end
+        ):
+            return []
+        selected_word_start = selected_indices[0]
+        selected_word_end = selected_indices[-1] + 1
+        current_words = [match.group() for match in current_matches]
+        alternative_words = [match.group() for match in alternative_matches]
+        matcher = difflib.SequenceMatcher(
+            None,
+            [word.casefold() for word in current_words],
+            [word.casefold() for word in alternative_words],
+            autojunk=False,
+        )
+        opcodes = matcher.get_opcodes()
+        changed = any(
+            tag != "equal"
+            and current_start < selected_word_end
+            and current_end > selected_word_start
+            for tag, current_start, current_end, _alt_start, _alt_end in opcodes
+        )
+        if not changed:
+            return []
+
+        def alternative_boundary(current_boundary: int, end: bool) -> int | None:
+            for tag, current_start, current_end, alt_start, alt_end in opcodes:
+                if (
+                    current_start <= current_boundary < current_end
+                    or (
+                        end
+                        and current_start < current_boundary <= current_end
+                    )
+                ):
+                    if tag == "equal":
+                        return alt_start + current_boundary - current_start
+                    return alt_end if end else alt_start
+            if current_boundary == len(current_words):
+                return len(alternative_words)
+            return None
+
+        alt_start = alternative_boundary(selected_word_start, False)
+        alt_end = alternative_boundary(selected_word_end, True)
+        if alt_start is None or alt_end is None or alt_end <= alt_start:
+            return []
+        replacement = " ".join(alternative_words[alt_start:alt_end]).strip()
+        if (
+            not replacement
+            or replacement.casefold() == selected_text.casefold().strip()
+            or len(replacement) > 180
+            or len(replacement.split()) > 14
+            or len(replacement.split())
+            > (
+                2
+                if len(selected_text.split()) == 1
+                else max(3, len(selected_text.split()) + 4)
+            )
+        ):
+            return []
+        return [replacement]
+
+    @staticmethod
+    def _restore_sacred(
+        translated: str,
+        replacements: dict[str, dict[str, str]] | None,
+        target_locale: TargetLocale,
+    ) -> str:
+        for placeholder, canonical_by_locale in (replacements or {}).items():
+            if placeholder not in translated:
+                raise ProtectedReferenceAltered(
+                    "Translation engine altered a protected reference span"
+                )
+            canonical = canonical_by_locale.get(target_locale)
+            if not canonical:
+                raise RuntimeError(
+                    f"No reviewed reference translation is available for {target_locale}"
+                )
+            translated = translated.replace(placeholder, canonical)
+        return translated
+
+    async def _translate_protected_fragments(
+        self,
+        source_text: str,
+        replacements: dict[str, dict[str, str]] | None,
+        target_locale: TargetLocale,
+        deadline: float,
+    ) -> str:
+        """Translate speech around markers and insert reviewed text exactly."""
+
+        protected = replacements or {}
+        if not protected:
+            raise ProtectedReferenceAltered(
+                "Translation engine altered a protected reference span"
+            )
+        marker_pattern = re.compile(
+            "(" + "|".join(
+                re.escape(marker)
+                for marker in sorted(protected, key=len, reverse=True)
+            ) + ")"
+        )
+        parts = marker_pattern.split(source_text)
+        markers_in_source = [part for part in parts if part in protected]
+        if set(markers_in_source) != set(protected):
+            raise ProtectedReferenceAltered(
+                "Translation source lost a protected reference span"
+            )
+
+        assembled: list[str] = []
+        for part in parts:
+            if not part:
+                continue
+            if part in protected:
+                canonical = protected[part].get(target_locale)
+                if not canonical:
+                    raise RuntimeError(
+                        "No reviewed reference translation is available for "
+                        f"{target_locale}"
+                    )
+                assembled.append(canonical.strip())
+                continue
+            ordinary = part.strip()
+            if not ordinary:
+                continue
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.1:
+                raise TimeoutError("Local translation deadline exceeded")
+            translated_fragment = await asyncio.wait_for(
+                self._local_translate(
+                    ordinary,
+                    target_locale,
+                    None,
+                    timeout_seconds=min(
+                        self.local_attempt_timeout_seconds,
+                        remaining,
+                    ),
+                ),
+                timeout=min(
+                    self.local_attempt_timeout_seconds,
+                    remaining,
+                )
+                + 0.15,
+            )
+            assembled.append(translated_fragment.strip())
+
+        restored = " ".join(part for part in assembled if part).strip()
+        restored = re.sub(r"\s+([,.;:!?…])", r"\1", restored)
+        if not restored:
+            raise RuntimeError("Local translation output was empty")
+        if any(marker in restored for marker in protected):
+            raise ProtectedReferenceAltered(
+                "Translation engine altered a protected reference span"
+            )
+        return restored
+
+    @staticmethod
+    def _load_terminology(target_locale: TargetLocale) -> dict[str, str]:
+        root = Path(__file__).resolve().parents[2]
+        path = (
+            root
+            / "datasets"
+            / "terminology"
+            / f"islamic-{target_locale}.v1.json"
+        )
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            translation_key = (
+                "english" if target_locale == "en" else target_locale
+            )
+            return {
+                str(item["arabic"]): str(item[translation_key])
+                for item in payload.get("terms", [])
+            }
+        except (OSError, KeyError, TypeError, json.JSONDecodeError):
+            return {}
+
+
+@dataclass
+class SpeechSessionCallbacks:
+    on_hypothesis: Callable[[EngineHypothesis], Awaitable[None]]
+    on_degraded: Callable[[str], Awaitable[None]]
+    on_recovered: Callable[[str], Awaitable[None]]
+    on_audio_finalized: Callable[[int | None], Awaitable[None]] | None = None
+    on_audio_gap: Callable[[str, int], Awaitable[None]] | None = None
+    on_speech_started: Callable[[float], Awaitable[None]] | None = None
+    on_speech_ended: Callable[[float, str], Awaitable[None]] | None = None
+    on_pause_candidate: Callable[[float, float], Awaitable[None]] | None = None
+    on_final_audio: Callable[[EngineHypothesis, bytes], Awaitable[None]] | None = None
+
+
+class SileroVad:
+    """Small ONNX Silero VAD with an energy fallback when weights are absent."""
+
+    chunk_samples = 512
+    _shared_path: Path | None = None
+    _shared_session = None
+    _shared_np = None
+
+    def __init__(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        self.path = Path(
+            os.getenv(
+                "SILERO_VAD_MODEL",
+                root / "models" / "silero-vad" / "silero_vad.onnx",
+            )
+        )
+        self.threshold = float(os.getenv("SILERO_VAD_THRESHOLD", "0.28"))
+        self.available = False
+        self._pending = bytearray()
+        self._state = None
+        self._np = None
+        self._session = None
+        if not self.path.exists():
+            return
+        try:
+            if self.__class__._shared_path != self.path:
+                import numpy as np
+                import onnxruntime as ort
+
+                self.__class__._shared_np = np
+                self.__class__._shared_session = ort.InferenceSession(
+                    str(self.path),
+                    providers=["CPUExecutionProvider"],
+                )
+                self.__class__._shared_path = self.path
+            self._np = self.__class__._shared_np
+            self._session = self.__class__._shared_session
+            self._state = self._np.zeros((2, 1, 128), dtype=self._np.float32)
+            self.available = True
+        except Exception:
+            self.available = False
+
+    def is_speech(self, pcm: bytes) -> bool | None:
+        if not self.available or self._session is None or self._np is None:
+            return None
+        self._pending.extend(pcm)
+        highest = 0.0
+        chunk_bytes = self.chunk_samples * 2
+        while len(self._pending) >= chunk_bytes:
+            raw = bytes(self._pending[:chunk_bytes])
+            del self._pending[:chunk_bytes]
+            audio = (
+                self._np.frombuffer(raw, dtype=self._np.int16)
+                .astype(self._np.float32)
+                / 32768.0
+            )
+            try:
+                output, self._state = self._session.run(
+                    None,
+                    {
+                        "input": audio.reshape(1, -1),
+                        "state": self._state,
+                        "sr": self._np.array(16_000, dtype=self._np.int64),
+                    },
+                )
+            except Exception:
+                self.available = False
+                self._pending.clear()
+                return None
+            highest = max(highest, float(output.reshape(-1)[0]))
+        return highest >= self.threshold
+
+    def reset(self) -> None:
+        self._pending.clear()
+        if self.available and self._np is not None:
+            self._state = self._np.zeros((2, 1, 128), dtype=self._np.float32)
+
+
+class AdaptiveLocalSpeechSession:
+    """Rolling in-memory transcription with one adaptive VAD and no audio files.
+
+    The selected native streaming client owns the normal final. Adaptive
+    Cohere refinement happens later, once per risky semantic unit in
+    ``LivePipeline``; only stored legacy ``cohere_arabic`` sessions still use
+    the per-utterance comparison client here.
+    """
+
+    bytes_per_second = 16_000 * 2
+
+    @dataclass
+    class FinalJob:
+        pcm: bytearray
+        start: float
+        end: float
+        deduplicate_overlap: bool
+        end_seq: int | None
+        boundary_reason: str
+        boundary_pause_seconds: float | None = None
+        stream_utterance_id: str | None = None
+        utterance_id: str | None = None
+
+    def __init__(
+        self,
+        session: LiveSession,
+        client,
+        callbacks: SpeechSessionCallbacks,
+        final_client=None,
+        semantic_completion_probe: Callable[[str], bool] | None = None,
+        semantic_continuation_probe: Callable[[str], bool] | None = None,
+    ) -> None:
+        self.session = session
+        self.client = client
+        self.final_client = final_client
+        self.callbacks = callbacks
+        self.semantic_completion_probe = semantic_completion_probe
+        self.semantic_continuation_probe = semantic_continuation_probe
+        self.buffer = bytearray()
+        self.pre_roll = bytearray()
+        self.speech_started_at: float | None = None
+        # Audio timestamps—not packet arrival timestamps—remain correct when
+        # browser reconnects or an ASR call causes queued packets to arrive in
+        # a burst.
+        self.last_voice_at: float | None = None
+        self.last_partial_at = 0.0
+        # Start low enough for a built-in laptop microphone. The floor adapts
+        # upward during genuine room noise, while Silero remains the primary
+        # detector for normal speech.
+        self.noise_floor = 100.0
+        self.vad = SileroVad()
+        self._last_silero_voice_at: float | None = None
+        self.energy_bridge_seconds = min(
+            0.45,
+            max(0.15, float(os.getenv("VAD_ENERGY_BRIDGE_SECONDS", "0.28"))),
+        )
+        self._inference_lock = asyncio.Lock()
+        self._pcm_stream: WhisperKitPCMStream | None = None
+        self._stream_utterance_id: str | None = None
+        self._active_utterance_id: str | None = None
+        self._stream_sent_bytes = 0
+        self._stream_stable_text = ""
+        self._stream_partial_text = ""
+        self._stream_progress_at = 0.0
+        self._stream_processed_bytes = 0
+        self._stream_recovery_prefixes: dict[str, str] = {}
+        self._stream_recovering = False
+        # A completed acoustic stream hands its voiced tail directly to the
+        # second resident manager. Waiting for VAD to reopen after the pause
+        # can miss the continuation entirely when the first quiet word is a
+        # Silero false-negative.
+        self._handoff_awaiting_voice = False
+        self._handoff_prefix = ""
+        self._forced_boundary_eligible_at: float | None = None
+        self._stream_mode = False
+        self._partial_task: asyncio.Task | None = None
+        self._final_queue: asyncio.Queue[
+            AdaptiveLocalSpeechSession.FinalJob | None
+        ] = asyncio.Queue(
+            maxsize=max(1, int(os.getenv("ASR_FINAL_QUEUE_SIZE", "4")))
+        )
+        self._final_worker_task: asyncio.Task | None = None
+        self._final_queued_bytes = 0
+        self._closed = False
+        self._last_seq: int | None = None
+        self._elapsed_seconds = 0.0
+        self._current_has_overlap = False
+        self._pre_roll_overlap_bytes = 0
+        self._last_final_text = ""
+        self._last_voice_ended_at: float | None = None
+        self._pause_candidate_started_at: float | None = None
+        self._pause_profile: deque[float] = deque(maxlen=24)
+        self.pre_roll_seconds = max(
+            0.3, float(os.getenv("VAD_PRE_ROLL_SECONDS", "0.6"))
+        )
+        self.early_endpoint_silence_seconds = max(
+            1.0,
+            float(os.getenv("VAD_EARLY_ENDPOINT_SILENCE_SECONDS", "1.5")),
+        )
+        self.pause_sensitive_target_seconds = max(
+            4.0,
+            float(os.getenv("VAD_PAUSE_SENSITIVE_TARGET_SECONDS", "8")),
+        )
+        self.target_endpoint_silence_seconds = max(
+            0.4,
+            float(os.getenv("VAD_TARGET_ENDPOINT_SILENCE_SECONDS", "0.55")),
+        )
+        self.forced_boundary_seconds = max(
+            self.pause_sensitive_target_seconds + 1.0,
+            float(os.getenv("VAD_FORCED_BOUNDARY_SECONDS", "12")),
+        )
+        self.stream_stall_seconds = max(
+            1.5,
+            float(os.getenv("VAD_STREAM_STALL_SECONDS", "2.5")),
+        )
+        self.semantic_soft_tokens = max(
+            24, int(os.getenv("SEMANTIC_SOFT_TOKENS", "48"))
+        )
+        self.semantic_max_tokens = max(
+            self.semantic_soft_tokens + 12,
+            int(os.getenv("SEMANTIC_MAX_TOKENS", "80")),
+        )
+        self.emergency_buffer_seconds = max(
+            30.0,
+            float(os.getenv("SEMANTIC_AUDIO_CAPACITY_SECONDS", "90")),
+        )
+        self._final_queue_max_bytes = int(
+            max(
+                self.emergency_buffer_seconds * 2,
+                float(os.getenv("ASR_FINAL_QUEUE_MAX_SECONDS", "180")),
+            )
+            * self.bytes_per_second
+        )
+        self.boundary_overlap_seconds = min(
+            1.6,
+            max(
+                0.3,
+                float(os.getenv("VAD_BOUNDARY_OVERLAP_SECONDS", "1.2")),
+            ),
+        )
+        self.final_deadline_seconds = max(
+            4.0, float(os.getenv("ASR_FINAL_DEADLINE_SECONDS", "12"))
+        )
+        self.final_comparison_grace_seconds = max(
+            0.2, float(os.getenv("ASR_FINAL_COMPARISON_GRACE_SECONDS", "1.4"))
+        )
+
+    async def start(self) -> None:
+        """Open one native PCM stream for the lifetime of this capture."""
+
+        if not getattr(self.client, "streaming_available", False):
+            return
+        try:
+            self._pcm_stream = await self.client.open_pcm_stream()
+            self._stream_mode = True
+        except Exception as exc:
+            self._pcm_stream = None
+            self._stream_mode = False
+            await self.callbacks.on_degraded(
+                f"local_asr_stream:{type(exc).__name__}"
+            )
+
+    @property
+    def buffered_seconds(self) -> float:
+        return len(self.buffer) / self.bytes_per_second
+
+    def _typical_pause(self) -> float:
+        return typical_pause_seconds(
+            self._pause_profile,
+            default=self.target_endpoint_silence_seconds,
+        )
+
+    def _semantic_continuation_expected(self, text: str) -> bool:
+        """Return whether a short acoustic breath is inside sacred speech.
+
+        A decoder can expose the beginning of its newest word as stable just
+        before a pause (``... جاعل الملائ`` in the venue trace).  The complete
+        string may then be too corrupted for the Quran continuation index,
+        while the same text without that unfinished final token is a strong
+        match.  Probe both forms before handing the stream to another manager.
+        This only postpones the cheap eight-second handoff; the twelve-second
+        safeguard and emergency capacity remain intact.
+        """
+
+        probe = self.semantic_continuation_probe
+        cleaned = " ".join(text.split()).strip()
+        if probe is None or not cleaned:
+            return False
+        try:
+            if probe(cleaned):
+                return True
+            words = cleaned.split()
+            return bool(len(words) >= 5 and probe(" ".join(words[:-1])))
+        except Exception:
+            # Reference hints must never interrupt audio capture.
+            return False
+
+    @staticmethod
+    def _unstable_tail_settle_seconds(typical_pause: float) -> float:
+        """Wait for one decoder frame, not a fixed 1.1-second long pause.
+
+        Nemotron's newest word may remain revisable at the beginning of a
+        genuine breath. One 560 ms frame plus a small margin is sufficient to
+        avoid committing in the middle of that word. Requiring 1.1 seconds
+        made every short pause unusable for fast speakers.
+        """
+
+        return max(0.62, min(0.82, typical_pause + 0.12))
+
+    def _prompt(self) -> str | None:
+        # Whisper prompt tokens are decoded as plausible preceding speech.
+        # Names, terminology and even earlier transcript text therefore leak
+        # into silence/quiet speech. Keep them exclusively in the reviewer and
+        # comparison layers; live decoding must remain audio-only.
+        return None
+
+    async def _stream_partial(
+        self,
+        utterance_id: str,
+        hypothesis: EngineHypothesis,
+        stable_text: str,
+    ) -> None:
+        if self._closed or utterance_id != self._stream_utterance_id:
+            return
+        prefix = self._stream_recovery_prefixes.get(utterance_id, "")
+        if prefix:
+            hypothesis.text = self._join_recovered_text(prefix, hypothesis.text)
+            stable_text = self._join_recovered_text(prefix, stable_text)
+        if self._handoff_prefix:
+            raw_stable = stable_text
+            hypothesis.text = self._trim_known_handoff_overlap(
+                self._handoff_prefix,
+                hypothesis.text,
+            )
+            stable_text = self._trim_known_handoff_overlap(
+                self._handoff_prefix,
+                stable_text,
+            )
+            removed_stable_words = max(
+                0,
+                len(raw_stable.split()) - len(stable_text.split()),
+            )
+            if removed_stable_words and hypothesis.stable_tokens:
+                hypothesis.stable_tokens = hypothesis.stable_tokens[
+                    min(removed_stable_words, len(hypothesis.stable_tokens)):
+                ]
+            if not hypothesis.text and not stable_text:
+                # The new manager has decoded only the deliberately replayed
+                # boundary tail. It is not new live speech.
+                return
+            self._handoff_awaiting_voice = False
+        hypothesis.stable_text = stable_text
+        hypothesis.utterance_id = utterance_id
+        self._stream_partial_text = hypothesis.text
+        self._stream_stable_text = stable_text
+        # Decoder progress is direct evidence that the speaker is still
+        # producing useful audio, even when Silero misses a quiet syllable.
+        # The former endpoint used only VAD's last positive frame. In the
+        # venue trace that timestamp stopped six seconds before Nemotron did,
+        # so the stream was committed in words such as الله and ضلالة. Keep
+        # the fixed pause clock anchored to the latest decoded speech too.
+        progress_at = min(self._elapsed_seconds, hypothesis.end_seconds)
+        if progress_at > 0:
+            self.last_voice_at = max(self.last_voice_at or 0.0, progress_at)
+        await self.callbacks.on_hypothesis(hypothesis)
+
+    @classmethod
+    def _trim_known_handoff_overlap(cls, previous: str, current: str) -> str:
+        """Remove audio that is known to have been replayed at a handoff.
+
+        Unlike general transcript deduplication, a one-word match is safe here:
+        the second stream was explicitly seeded with the first stream's voiced
+        tail. A genuinely repeated next word remains as the following token.
+        """
+
+        previous_words = previous.strip().split()
+        current_words = current.strip().split()
+        if not previous_words or not current_words:
+            return " ".join(current_words)
+        previous_tokens = cls._normalized_tokens(previous)
+        current_tokens = cls._normalized_tokens(current)
+        maximum = min(10, len(previous_tokens), len(current_tokens))
+        for size in range(maximum, 0, -1):
+            if previous_tokens[-size:] == current_tokens[:size]:
+                return " ".join(current_words[size:]).strip()
+        return " ".join(current_words).strip()
+
+    async def _stream_progress(
+        self,
+        utterance_id: str,
+        audio_milliseconds: int,
+        _decode_milliseconds: int | None,
+    ) -> None:
+        if self._closed or utterance_id != self._stream_utterance_id:
+            return
+        self._stream_progress_at = time.monotonic()
+        self._stream_processed_bytes = max(
+            self._stream_processed_bytes,
+            int(audio_milliseconds * self.bytes_per_second / 1000),
+        )
+        if self._stream_recovering:
+            self._stream_recovering = False
+            await self.callbacks.on_recovered("local_asr")
+
+    @classmethod
+    def _join_recovered_text(cls, prefix: str, suffix: str) -> str:
+        prefix = " ".join(prefix.split()).strip()
+        suffix = " ".join(suffix.split()).strip()
+        if not prefix:
+            return suffix
+        if not suffix:
+            return prefix
+        trimmed = cls._trim_text_overlap(prefix, suffix)
+        return " ".join(part for part in (prefix, trimmed) if part).strip()
+
+    async def _recover_stalled_stream(self) -> None:
+        """Replace a decoder stream without dropping accepted capture audio."""
+
+        if (
+            self._stream_recovering
+            or self._pcm_stream is None
+            or self._stream_utterance_id is None
+            or self.speech_started_at is None
+        ):
+            return
+        self._stream_recovering = True
+        previous_id = self._stream_utterance_id
+        prefix = self._stream_stable_text
+        processed = min(len(self.buffer), self._stream_processed_bytes)
+        replay_overlap = int(self.boundary_overlap_seconds * self.bytes_per_second)
+        replay_start = max(0, processed - replay_overlap)
+        try:
+            await self.callbacks.on_degraded("local_asr_stream:stalled_recovering")
+            await self._pcm_stream.discard(previous_id)
+            self._stream_recovery_prefixes.pop(previous_id, None)
+            replacement_id = await self._pcm_stream.start_utterance(
+                locale=self.session.source_locale,
+                prompt=None,
+                on_partial=self._stream_partial,
+                on_progress=self._stream_progress,
+                started_at=(
+                    self.speech_started_at
+                    + replay_start / self.bytes_per_second
+                ),
+            )
+            self._stream_utterance_id = replacement_id
+            self._active_utterance_id = replacement_id
+            self._stream_recovery_prefixes[replacement_id] = prefix
+            self._stream_sent_bytes = len(self.buffer)
+            self._stream_processed_bytes = replay_start
+            self._stream_progress_at = time.monotonic()
+            replay = bytes(self.buffer[replay_start:])
+            if replay:
+                await self._pcm_stream.append(replacement_id, replay)
+        except Exception:
+            self._stream_recovering = False
+            raise
+
+    async def _push_stream_buffer(self) -> None:
+        if not self._stream_mode or self._pcm_stream is None:
+            return
+        if self.speech_started_at is None:
+            return
+        if self._stream_utterance_id is None:
+            self._stream_utterance_id = await self._pcm_stream.start_utterance(
+                locale=self.session.source_locale,
+                prompt=self._prompt(),
+                on_partial=self._stream_partial,
+                on_progress=self._stream_progress,
+                started_at=self.speech_started_at,
+            )
+            self._active_utterance_id = self._stream_utterance_id
+            self._stream_sent_bytes = 0
+            self._stream_stable_text = ""
+            self._stream_partial_text = ""
+            self._stream_progress_at = time.monotonic()
+            self._stream_processed_bytes = 0
+        if len(self.buffer) <= self._stream_sent_bytes:
+            return
+        pending = bytes(self.buffer[self._stream_sent_bytes :])
+        self._stream_sent_bytes = len(self.buffer)
+        await self._pcm_stream.append(self._stream_utterance_id, pending)
+        unprocessed = max(0, self._stream_sent_bytes - self._stream_processed_bytes)
+        if (
+            unprocessed >= int(1.12 * self.bytes_per_second)
+            and self._stream_progress_at > 0
+            and time.monotonic() - self._stream_progress_at
+            >= self.stream_stall_seconds
+        ):
+            await self._recover_stalled_stream()
+
+    async def push(self, pcm: bytes, seq: int | None = None) -> None:
+        if self._closed:
+            return
+        self._last_seq = seq
+        self._ensure_final_worker()
+        now = time.monotonic()
+        packet_seconds = len(pcm) / self.bytes_per_second
+        self._elapsed_seconds += packet_seconds
+        rms = self._rms(pcm)
+        silero_signal = self.vad.is_speech(pcm)
+        silero_voiced = silero_signal is True
+        if silero_voiced:
+            self._last_silero_voice_at = self._elapsed_seconds
+        elif silero_signal is False and self.speech_started_at is None:
+            # Let a moderate, steady room/line-input floor converge quickly.
+            # Never learn the noise floor from an active utterance. Doing that
+            # made quiet speech become its own "noise" after a few packets and
+            # prevented the next words from reopening capture.
+            self.noise_floor = self.noise_floor * 0.88 + rms * 0.12
+        # Silero can return a false negative for quiet, short, or distant
+        # speech. Do not let that suppress a clearly elevated microphone
+        # signal entirely; use adaptive energy as a secondary detector.
+        energy_multiplier = 1.55 if self.speech_started_at is not None else 1.75
+        energy_high = rms > max(90.0, self.noise_floor * energy_multiplier)
+        if silero_signal is None:
+            # True fallback mode when Silero weights/runtime are unavailable.
+            energy_voiced = energy_high
+        else:
+            # With Silero available, energy bridges only a short false-negative
+            # around a detected word. Before Silero's first positive it can
+            # bootstrap quiet speech, but the adapting floor prevents a steady
+            # room hum from becoming an endless utterance.
+            recent_silero = bool(
+                self._last_silero_voice_at is not None
+                and self._elapsed_seconds - self._last_silero_voice_at
+                <= self.energy_bridge_seconds
+            )
+            bootstrap_energy = bool(
+                self._last_silero_voice_at is None
+                and (
+                    self.speech_started_at is None
+                    or self._elapsed_seconds - self.speech_started_at <= 1.2
+                )
+            )
+            energy_voiced = bool(
+                energy_high
+                and (recent_silero or bootstrap_energy)
+            )
+        voiced = silero_voiced or energy_voiced
+        if not voiced and silero_signal is not False:
+            self.noise_floor = self.noise_floor * 0.96 + rms * 0.04
+
+        packet_started_at = max(0.0, self._elapsed_seconds - packet_seconds)
+        if voiced:
+            if self._handoff_awaiting_voice:
+                # VAD saw the continuation while the second manager was
+                # already receiving the replay tail.
+                self._handoff_awaiting_voice = False
+            if (
+                self.speech_started_at is not None
+                and self._pause_candidate_started_at is not None
+                and packet_started_at > self._pause_candidate_started_at
+            ):
+                # Learn the speaker's normal breath cadence even when a short
+                # hesitation is intentionally kept inside the same native
+                # stream. Without these samples, fast speakers remain stuck at
+                # the conservative cold-start threshold indefinitely.
+                self._pause_profile.append(
+                    packet_started_at - self._pause_candidate_started_at
+                )
+                if self.callbacks.on_pause_candidate is not None:
+                    await self.callbacks.on_pause_candidate(
+                        self._pause_candidate_started_at,
+                        packet_started_at,
+                    )
+                self._pause_candidate_started_at = None
+            if self.speech_started_at is None:
+                if (
+                    self._last_voice_ended_at is not None
+                    and packet_started_at > self._last_voice_ended_at
+                ):
+                    self._pause_profile.append(
+                        packet_started_at - self._last_voice_ended_at
+                    )
+                self.speech_started_at = max(
+                    0.0,
+                    self._elapsed_seconds
+                    - packet_seconds
+                    - len(self.pre_roll) / self.bytes_per_second,
+                )
+                self.buffer.clear()
+                self._current_has_overlap = self._pre_roll_overlap_bytes > 0
+                if not self._current_has_overlap:
+                    self._handoff_prefix = ""
+                    self._handoff_awaiting_voice = False
+                self._active_utterance_id = str(uuid4())
+                self._forced_boundary_eligible_at = None
+                self.buffer.extend(self.pre_roll)
+                self.pre_roll.clear()
+                self._pre_roll_overlap_bytes = 0
+                if self.callbacks.on_speech_started is not None:
+                    # Semantic cadence uses the detected physical onset, not
+                    # the ASR buffer start which intentionally includes
+                    # overlap/pre-roll from before this utterance.
+                    await self.callbacks.on_speech_started(
+                        packet_started_at
+                    )
+            self.last_voice_at = self._elapsed_seconds
+            self.buffer.extend(pcm)
+        elif self.speech_started_at is not None:
+            if (
+                self._pause_candidate_started_at is None
+                and self.last_voice_at is not None
+            ):
+                self._pause_candidate_started_at = self.last_voice_at
+            self.buffer.extend(pcm)
+        else:
+            self.pre_roll.extend(pcm)
+            max_pre_roll_seconds = self.pre_roll_seconds + (
+                self.boundary_overlap_seconds
+                if self._pre_roll_overlap_bytes > 0
+                else 0.0
+            )
+            max_pre_roll = int(
+                max_pre_roll_seconds * self.bytes_per_second
+            )
+            if len(self.pre_roll) > max_pre_roll:
+                removed = len(self.pre_roll) - max_pre_roll
+                del self.pre_roll[:removed]
+                self._pre_roll_overlap_bytes = max(
+                    0,
+                    self._pre_roll_overlap_bytes - removed,
+                )
+
+        if self.speech_started_at is not None and self._stream_mode:
+            try:
+                await self._push_stream_buffer()
+            except Exception as exc:
+                await self.callbacks.on_degraded(
+                    f"local_asr_stream:{type(exc).__name__}"
+                )
+                if self._pcm_stream is not None:
+                    await self._pcm_stream.close()
+                self._pcm_stream = None
+                self._stream_mode = False
+
+        if (
+            not self._stream_mode
+            and
+            self.speech_started_at is not None
+            and self.buffered_seconds >= 0.8
+            and now - self.last_partial_at >= 0.9
+            and (
+                self._partial_task is None
+                or self._partial_task.done()
+            )
+            and self._final_queue.empty()
+        ):
+            self.last_partial_at = now
+            partial_window_bytes = int(
+                max(
+                    2.0,
+                    float(os.getenv("ASR_PARTIAL_WINDOW_SECONDS", "8")),
+                )
+                * self.bytes_per_second
+            )
+            self._schedule_partial(
+                bytes(self.buffer[-partial_window_bytes:]),
+                self._active_utterance_id,
+            )
+
+        silence = (
+            self._elapsed_seconds - self.last_voice_at
+            if self.last_voice_at is not None
+            else 0
+        )
+        if (
+            self._handoff_awaiting_voice
+            and not self._stream_stable_text.strip()
+            and silence
+            >= max(self.early_endpoint_silence_seconds, self.stream_stall_seconds)
+            and not self._stream_recovering
+        ):
+            # Nothing beyond the replay tail was speech. Release the standby
+            # manager without generating an empty/duplicate acoustic final.
+            await self._discard_empty_handoff()
+            return
+        has_stable_text = bool(self._stream_stable_text.strip())
+        boundary_text = self._stream_stable_text
+        sacred_probe_text = self._stream_stable_text
+        stable_normalized = normalize_boundary_arabic(self._stream_stable_text)
+        partial_normalized = normalize_boundary_arabic(self._stream_partial_text)
+        if (
+            partial_normalized
+            and stable_normalized
+            and partial_normalized.startswith(stable_normalized)
+        ):
+            sacred_probe_text = self._stream_partial_text
+        unstable_tail = self._stream_tail_is_unstable(
+            self._stream_partial_text,
+            self._stream_stable_text,
+        )
+        utterance_seconds = (
+            self._elapsed_seconds - self.speech_started_at
+            if self.speech_started_at is not None
+            else 0.0
+        )
+        # Short breaths remain inside one streaming decode. Before the
+        # eight-second target only a genuine long silence may close it. After
+        # the target, the next stable breath is a cheap handoff opportunity.
+        # Twelve seconds is the bounded safeguard for continuous speech; it
+        # waits one final 560 ms frame if the decoder still owns a revisable
+        # token suffix.
+        early_endpoint = bool(
+            utterance_seconds < self.pause_sensitive_target_seconds
+            and silence >= self.early_endpoint_silence_seconds
+        )
+        target_endpoint = bool(
+            utterance_seconds >= self.pause_sensitive_target_seconds
+            and silence >= self.target_endpoint_silence_seconds
+        )
+        endpoint_candidate = bool(
+            self.speech_started_at is not None
+            and (early_endpoint or target_endpoint)
+            and not unstable_tail
+            and (has_stable_text or not self._stream_mode)
+        )
+        continuing_sacred_text = bool(
+            endpoint_candidate
+            and self._semantic_continuation_expected(sacred_probe_text)
+        )
+        natural_endpoint = bool(
+            endpoint_candidate
+            and not continuing_sacred_text
+        )
+        if (
+            utterance_seconds >= self.forced_boundary_seconds
+            and self._forced_boundary_eligible_at is None
+        ):
+            self._forced_boundary_eligible_at = self._elapsed_seconds
+        # Twelve seconds makes the stream eligible for a handoff, but never
+        # cuts active speech. The former one-frame fallback reset the decoder
+        # while a word was being spoken and repeatedly lost the tokens owned
+        # by neither manager. Wait for a genuine stable pause; the 90-second
+        # emergency buffer remains the only time-independent safety cut.
+        forced_boundary = bool(
+            self.speech_started_at is not None
+            and self._forced_boundary_eligible_at is not None
+            and silence >= self.target_endpoint_silence_seconds
+            and not unstable_tail
+            and (has_stable_text or not self._stream_mode)
+            and not self._semantic_continuation_expected(sacred_probe_text)
+        )
+        boundary = score_boundary(
+            boundary_text,
+            pause_seconds=silence,
+            typical_pause=self.target_endpoint_silence_seconds,
+        )
+        soft_boundary = bool(
+            has_stable_text
+            and silence >= 0.20
+            and boundary.kind == "soft"
+            and boundary.score >= 0.55
+            and boundary.token_count >= self.semantic_soft_tokens
+        )
+        emergency_boundary = self.buffered_seconds >= self.emergency_buffer_seconds
+        if self.speech_started_at is not None and (
+            natural_endpoint
+            or forced_boundary
+            or soft_boundary
+            or emergency_boundary
+        ):
+            if not has_stable_text and silero_signal is False and rms > 0:
+                # A false energy-only start with no decoded speech is room
+                # noise. Learn that floor before returning to idle so the very
+                # next packet cannot immediately open another empty stream.
+                self.noise_floor = max(self.noise_floor, rms)
+            utterance = bytearray(self.buffer)
+            start = self.speech_started_at
+            end = self._elapsed_seconds
+            has_overlap = self._current_has_overlap
+            stream_utterance_id = self._stream_utterance_id
+            utterance_id = stream_utterance_id or self._active_utterance_id
+            handoff_prefix = self._stream_stable_text or self._stream_partial_text
+            self._stream_utterance_id = None
+            self._active_utterance_id = None
+            self._stream_sent_bytes = 0
+            self._stream_processed_bytes = 0
+            self._stream_progress_at = 0.0
+            self._stream_stable_text = ""
+            self._stream_partial_text = ""
+            self._pause_candidate_started_at = None
+            self._forced_boundary_eligible_at = None
+            overlap = b""
+            handoff_pre_roll = b""
+            if (emergency_boundary or forced_boundary) and voiced:
+                overlap_bytes = int(
+                    self.boundary_overlap_seconds * self.bytes_per_second
+                )
+                overlap = utterance[-overlap_bytes:]
+            elif not emergency_boundary:
+                # Keep a short tail in the next stream's pre-roll. It covers
+                # quiet boundary words and native-stream handoff latency; the
+                # ordered final worker removes any repeated words from the next
+                # transcript. Unlike an emergency overlap, this remains idle
+                # until new speech is actually detected and cannot create an
+                # empty duplicate utterance during silence.
+                voice_overlap_bytes = int(
+                    self.boundary_overlap_seconds * self.bytes_per_second
+                )
+                trailing_silence_bytes = min(
+                    len(utterance),
+                    max(0, int(silence * self.bytes_per_second)),
+                )
+                voice_end = len(utterance) - trailing_silence_bytes
+                handoff_start = max(0, voice_end - voice_overlap_bytes)
+                # Preserve the voiced tail plus only the newest 600 ms of the
+                # pause. Keeping an entire 1.5-second early-endpoint silence
+                # would push the voiced overlap out of the bounded pre-roll.
+                kept_silence_bytes = min(
+                    trailing_silence_bytes,
+                    int(self.pre_roll_seconds * self.bytes_per_second),
+                )
+                handoff_pre_roll = bytes(
+                    utterance[handoff_start:voice_end]
+                    + utterance[len(utterance) - kept_silence_bytes :]
+                )
+            for index in range(len(self.buffer)):
+                self.buffer[index] = 0
+            self.buffer.clear()
+            self.speech_started_at = None
+            self._last_voice_ended_at = self.last_voice_at
+            self.last_voice_at = None
+            self._current_has_overlap = False
+            self.vad.reset()
+            self._last_silero_voice_at = None
+            await self._cancel_partial()
+            boundary_reason = (
+                "emergency"
+                if emergency_boundary
+                else "forced"
+                if forced_boundary
+                else "soft"
+                if soft_boundary
+                else "silence"
+            )
+            if self.callbacks.on_speech_ended is not None:
+                await self.callbacks.on_speech_ended(
+                    self._last_voice_ended_at or end,
+                    boundary_reason,
+                )
+            await self._enqueue_final(
+                utterance,
+                start=start,
+                end=end,
+                deduplicate_overlap=has_overlap,
+                end_seq=seq,
+                boundary_reason=boundary_reason,
+                stream_utterance_id=stream_utterance_id,
+                utterance_id=utterance_id,
+                boundary_pause_seconds=silence,
+            )
+            if emergency_boundary:
+                await self.callbacks.on_degraded("semantic_audio_capacity")
+            if overlap:
+                self.buffer.extend(overlap)
+                overlap_seconds = len(overlap) / self.bytes_per_second
+                self.speech_started_at = max(0.0, end - overlap_seconds)
+                self.last_voice_at = end
+                self._current_has_overlap = True
+                self._active_utterance_id = str(uuid4())
+                self._handoff_prefix = handoff_prefix
+                self._handoff_awaiting_voice = False
+            elif handoff_pre_roll:
+                if self._stream_mode and self._pcm_stream is not None:
+                    # Do not return to an idle VAD gate between managers. Seed
+                    # the standby manager immediately with the voiced tail and
+                    # keep feeding it while the first manager flushes. If no
+                    # speech follows, `_discard_empty_handoff` releases it.
+                    self.buffer.extend(handoff_pre_roll)
+                    overlap_seconds = (
+                        len(handoff_pre_roll) / self.bytes_per_second
+                    )
+                    self.speech_started_at = max(0.0, end - overlap_seconds)
+                    self.last_voice_at = self._last_voice_ended_at or max(
+                        0.0,
+                        end - min(silence, overlap_seconds),
+                    )
+                    self._current_has_overlap = True
+                    self._active_utterance_id = str(uuid4())
+                    self._handoff_prefix = handoff_prefix
+                    self._handoff_awaiting_voice = True
+                else:
+                    # Legacy/file adapters have no second streaming manager;
+                    # preserve their VAD-owned pre-roll behavior.
+                    self.pre_roll.clear()
+                    self.pre_roll.extend(handoff_pre_roll)
+                    self._pre_roll_overlap_bytes = len(handoff_pre_roll)
+
+    async def _discard_empty_handoff(self) -> None:
+        stream_id = self._stream_utterance_id
+        if self._pcm_stream is not None and stream_id is not None:
+            await self._pcm_stream.discard(stream_id)
+        self._stream_recovery_prefixes.pop(stream_id or "", None)
+        self._stream_utterance_id = None
+        self._active_utterance_id = None
+        self._stream_sent_bytes = 0
+        self._stream_processed_bytes = 0
+        self._stream_progress_at = 0.0
+        self._stream_stable_text = ""
+        self._stream_partial_text = ""
+        self._stream_recovering = False
+        self._handoff_awaiting_voice = False
+        self._handoff_prefix = ""
+        self._pause_candidate_started_at = None
+        self._forced_boundary_eligible_at = None
+        self.speech_started_at = None
+        self.last_voice_at = None
+        self._current_has_overlap = False
+        self._erase_audio(self.buffer)
+        self.vad.reset()
+        self._last_silero_voice_at = None
+
+    @staticmethod
+    def _stream_tail_is_unstable(partial_text: str, stable_text: str) -> bool:
+        partial = " ".join(partial_text.split()).strip()
+        stable = " ".join(stable_text.split()).strip()
+        if not partial or not stable or partial == stable:
+            return False
+        # Any unresolved suffix or revision means the current decoder frame
+        # has not yet confirmed the last word as safe to cut after.
+        return True
+
+    async def close(self) -> None:
+        self._closed = True
+        await self._cancel_partial()
+        if self._handoff_awaiting_voice:
+            await self._discard_empty_handoff()
+        if self.buffer and self.speech_started_at is not None:
+            utterance = bytearray(self.buffer)
+            stream_utterance_id = self._stream_utterance_id
+            utterance_id = stream_utterance_id or self._active_utterance_id
+            self._stream_utterance_id = None
+            self._active_utterance_id = None
+            for index in range(len(self.buffer)):
+                self.buffer[index] = 0
+            self.buffer.clear()
+            if self.callbacks.on_speech_ended is not None:
+                await self.callbacks.on_speech_ended(
+                    self.last_voice_at or self._elapsed_seconds,
+                    "close",
+                )
+            await self._enqueue_final(
+                utterance,
+                start=self.speech_started_at,
+                end=self._elapsed_seconds,
+                deduplicate_overlap=self._current_has_overlap,
+                end_seq=self._last_seq,
+                boundary_reason="close",
+                stream_utterance_id=stream_utterance_id,
+                utterance_id=utterance_id,
+                boundary_pause_seconds=None,
+            )
+        if self._final_worker_task is not None:
+            drain_timed_out = False
+            drain_timeout = min(
+                45.0,
+                max(
+                    self.final_deadline_seconds + 2.0,
+                    self.final_deadline_seconds * self._final_queue.qsize()
+                    + 2.0,
+                ),
+            )
+            try:
+                await asyncio.wait_for(
+                    self._final_queue.join(),
+                    timeout=drain_timeout,
+                )
+            except TimeoutError:
+                drain_timed_out = True
+                await self.callbacks.on_degraded(
+                    "asr_final_queue:drain_timeout"
+                )
+            if drain_timed_out and self._final_worker_task is not None:
+                self._final_worker_task.cancel()
+            await self._stop_final_worker()
+        if self._pcm_stream is not None:
+            await self._pcm_stream.discard(self._stream_utterance_id)
+            await self._pcm_stream.close()
+            self._pcm_stream = None
+            self._stream_utterance_id = None
+        self.vad.reset()
+        for index in range(len(self.pre_roll)):
+            self.pre_roll[index] = 0
+        self.pre_roll.clear()
+        self._pre_roll_overlap_bytes = 0
+        self._stream_recovery_prefixes.clear()
+        self._stream_progress_at = 0.0
+        self._stream_processed_bytes = 0
+        self._handoff_awaiting_voice = False
+        self._handoff_prefix = ""
+
+    def _ensure_final_worker(self) -> None:
+        if self._final_worker_task is None:
+            self._final_worker_task = asyncio.create_task(
+                self._run_final_worker()
+            )
+
+    async def _enqueue_final(
+        self,
+        pcm: bytearray,
+        *,
+        start: float,
+        end: float,
+        deduplicate_overlap: bool,
+        end_seq: int | None,
+        boundary_reason: str = "silence",
+        boundary_pause_seconds: float | None = None,
+        stream_utterance_id: str | None = None,
+        utterance_id: str | None = None,
+    ) -> None:
+        self._ensure_final_worker()
+        job = self.FinalJob(
+            pcm=pcm,
+            start=start,
+            end=end,
+            deduplicate_overlap=deduplicate_overlap,
+            end_seq=end_seq,
+            boundary_reason=boundary_reason,
+            boundary_pause_seconds=boundary_pause_seconds,
+            stream_utterance_id=stream_utterance_id,
+            utterance_id=utterance_id,
+        )
+        try:
+            if self._final_queued_bytes + len(pcm) > self._final_queue_max_bytes:
+                raise asyncio.QueueFull
+            self._final_queue.put_nowait(job)
+            self._final_queued_bytes += len(pcm)
+            # The ordered final queue now owns its own in-memory copy, so the
+            # outer reconnect ring can erase packets through this boundary
+            # immediately instead of retaining duplicate audio while inference
+            # runs.
+            if self.callbacks.on_audio_finalized is not None:
+                await self.callbacks.on_audio_finalized(end_seq)
+        except asyncio.QueueFull:
+            dropped_bytes = len(pcm)
+            self._erase_audio(pcm)
+            await self.callbacks.on_degraded("asr_final_queue:overflow")
+            if self.callbacks.on_audio_gap is not None:
+                await self.callbacks.on_audio_gap(
+                    "asr_final_queue_overflow",
+                    dropped_bytes,
+                )
+            if self.callbacks.on_audio_finalized is not None:
+                await self.callbacks.on_audio_finalized(end_seq)
+
+    async def _run_final_worker(self) -> None:
+        while True:
+            job = await self._final_queue.get()
+            if job is None:
+                self._final_queue.task_done()
+                return
+            try:
+                await self._transcribe(
+                    bytes(job.pcm),
+                    final=True,
+                    start=job.start,
+                    end=job.end,
+                    deduplicate_overlap=job.deduplicate_overlap,
+                    boundary_reason=job.boundary_reason,
+                    boundary_pause_seconds=job.boundary_pause_seconds,
+                    stream_utterance_id=job.stream_utterance_id,
+                    utterance_id=job.utterance_id,
+                )
+            finally:
+                self._final_queued_bytes = max(
+                    0,
+                    self._final_queued_bytes - len(job.pcm),
+                )
+                self._erase_audio(job.pcm)
+                self._final_queue.task_done()
+
+    async def _stop_final_worker(self) -> None:
+        task = self._final_worker_task
+        if task is None:
+            return
+        if not task.done():
+            try:
+                self._final_queue.put_nowait(None)
+            except asyncio.QueueFull:
+                task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self._final_worker_task = None
+        while not self._final_queue.empty():
+            queued = self._final_queue.get_nowait()
+            if isinstance(queued, self.FinalJob):
+                dropped_bytes = len(queued.pcm)
+                self._erase_audio(queued.pcm)
+                if self.callbacks.on_audio_gap is not None:
+                    await self.callbacks.on_audio_gap(
+                        "asr_final_queue_shutdown",
+                        dropped_bytes,
+                    )
+                if self.callbacks.on_audio_finalized is not None:
+                    await self.callbacks.on_audio_finalized(queued.end_seq)
+            self._final_queue.task_done()
+
+    @staticmethod
+    def _erase_audio(pcm: bytearray) -> None:
+        for index in range(len(pcm)):
+            pcm[index] = 0
+        pcm.clear()
+
+    def _schedule_partial(
+        self,
+        pcm: bytes,
+        utterance_id: str | None,
+    ) -> None:
+        task = asyncio.create_task(
+            self._transcribe(
+                pcm,
+                final=False,
+                utterance_id=utterance_id,
+            )
+        )
+        self._partial_task = task
+
+        def finished(completed: asyncio.Task) -> None:
+            if self._partial_task is completed:
+                self._partial_task = None
+
+        task.add_done_callback(finished)
+
+    async def _cancel_partial(self) -> None:
+        task = self._partial_task
+        if task is None or task.done() or task is asyncio.current_task():
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if self._partial_task is task:
+            self._partial_task = None
+
+    async def _transcribe(
+        self,
+        pcm: bytes,
+        *,
+        final: bool,
+        start: float = 0,
+        end: float = 0,
+        deduplicate_overlap: bool = False,
+        boundary_reason: str | None = None,
+        boundary_pause_seconds: float | None = None,
+        stream_utterance_id: str | None = None,
+        utterance_id: str | None = None,
+    ) -> None:
+        if stream_utterance_id and self._pcm_stream is not None:
+            await self._transcribe_inner(
+                pcm,
+                final=final,
+                start=start,
+                end=end,
+                deduplicate_overlap=deduplicate_overlap,
+                boundary_reason=boundary_reason,
+                boundary_pause_seconds=boundary_pause_seconds,
+                stream_utterance_id=stream_utterance_id,
+                utterance_id=utterance_id or stream_utterance_id,
+            )
+            return
+        # Compatibility path for Docker/tests and older Argmax file servers.
+        async with self._inference_lock:
+            await self._transcribe_inner(
+                pcm,
+                final=final,
+                start=start,
+                end=end,
+                deduplicate_overlap=deduplicate_overlap,
+                boundary_reason=boundary_reason,
+                boundary_pause_seconds=boundary_pause_seconds,
+                stream_utterance_id=None,
+                utterance_id=utterance_id,
+            )
+
+    async def _transcribe_inner(
+        self,
+        pcm: bytes,
+        *,
+        final: bool,
+        start: float,
+        end: float,
+        deduplicate_overlap: bool,
+        boundary_reason: str | None,
+        boundary_pause_seconds: float | None,
+        stream_utterance_id: str | None,
+        utterance_id: str | None,
+    ) -> None:
+        try:
+            prompt = self._prompt()
+            if final and self.final_client is not None:
+                hypothesis, engine_failures = await self._hybrid_final(
+                    pcm,
+                    prompt,
+                    stream_utterance_id=stream_utterance_id,
+                )
+                if hypothesis is None:
+                    return
+            elif stream_utterance_id and self._pcm_stream is not None:
+                hypothesis = await self._pcm_stream.finalize(
+                    stream_utterance_id,
+                    timeout=self.final_deadline_seconds,
+                )
+                engine_failures = []
+            else:
+                hypothesis = await self.client.transcribe(
+                    pcm,
+                    self.session.source_locale,
+                    prompt,
+                )
+                engine_failures = []
+            if final:
+                recovery_prefix = self._stream_recovery_prefixes.pop(
+                    stream_utterance_id or utterance_id or "",
+                    "",
+                )
+                if recovery_prefix:
+                    hypothesis.text = self._join_recovered_text(
+                        recovery_prefix,
+                        hypothesis.text,
+                    )
+                raw_text = hypothesis.text
+                if deduplicate_overlap and self._last_final_text:
+                    hypothesis.text = self._trim_text_overlap(
+                        self._last_final_text,
+                        hypothesis.text,
+                    )
+                    removed_words = max(
+                        0,
+                        len(raw_text.split()) - len(hypothesis.text.split()),
+                    )
+                    if removed_words and hypothesis.stable_tokens:
+                        hypothesis.stable_tokens = hypothesis.stable_tokens[
+                            min(removed_words, len(hypothesis.stable_tokens)):
+                        ]
+                self._last_final_text = raw_text
+                if not hypothesis.text.strip():
+                    return
+            hypothesis.final = final
+            hypothesis.start_seconds = start
+            hypothesis.end_seconds = end
+            hypothesis.boundary_reason = boundary_reason
+            hypothesis.boundary_pause_seconds = boundary_pause_seconds
+            hypothesis.utterance_id = (
+                utterance_id
+                or stream_utterance_id
+                or hypothesis.utterance_id
+            )
+            if final:
+                risk_reasons = list(hypothesis.uncertainty_reasons)
+                if hypothesis.token_posterior_mean is not None and (
+                    hypothesis.token_posterior_mean < 0.70
+                ):
+                    risk_reasons.append("asr_low_token_posterior")
+                if hypothesis.token_posterior_p20 is not None and (
+                    hypothesis.token_posterior_p20 < 0.45
+                ):
+                    risk_reasons.append("asr_low_tail_posterior")
+                duration = max(0.1, end - start)
+                words_per_second = len(hypothesis.text.split()) / duration
+                if words_per_second > 6.5 or (
+                    duration >= 3 and words_per_second < 0.25
+                ):
+                    risk_reasons.append("asr_implausible_word_rate")
+                hypothesis.uncertainty_reasons = list(dict.fromkeys(risk_reasons))
+                if self.callbacks.on_final_audio is not None:
+                    await self.callbacks.on_final_audio(hypothesis, pcm)
+            await self.callbacks.on_hypothesis(hypothesis)
+            if not any(
+                failure.startswith("local_asr:")
+                for failure in engine_failures
+            ):
+                await self.callbacks.on_recovered("local_asr")
+            if final and self.final_client is not None:
+                if not any(
+                    failure.startswith("cohere_finalizer:")
+                    for failure in engine_failures
+                ):
+                    await self.callbacks.on_recovered("cohere_finalizer")
+                for failure in engine_failures:
+                    await self.callbacks.on_degraded(failure)
+        except NoSpeechDetected:
+            return
+        except Exception as exc:
+            detail = " ".join(str(exc).split())[:160]
+            component = "asr_final" if final else "local_asr"
+            reason = f"{component}:{type(exc).__name__}"
+            if detail:
+                reason = f"{reason}:{detail}"
+            await self.callbacks.on_degraded(reason)
+        finally:
+            pcm = b""
+
+    async def _hybrid_final(
+        self,
+        pcm: bytes,
+        prompt: str | None,
+        *,
+        stream_utterance_id: str | None = None,
+    ) -> tuple[EngineHypothesis | None, list[str]]:
+        """Race both local engines, compare usable results, and bound the tail."""
+
+        if stream_utterance_id and self._pcm_stream is not None:
+            local_task = asyncio.create_task(
+                self._pcm_stream.finalize(
+                    stream_utterance_id,
+                    timeout=self.final_deadline_seconds,
+                )
+            )
+        else:
+            local_task = asyncio.create_task(
+                self.client.transcribe(
+                    pcm,
+                    self.session.source_locale,
+                    prompt,
+                )
+            )
+        tasks = {
+            "local_asr": local_task,
+            "cohere_finalizer": asyncio.create_task(
+                self.final_client.transcribe(
+                    pcm,
+                    self.session.source_locale,
+                    prompt,
+                )
+            ),
+        }
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.final_deadline_seconds
+        results: dict[str, EngineHypothesis | BaseException] = {}
+        pending = set(tasks.values())
+        try:
+            done, pending = await asyncio.wait(
+                pending,
+                timeout=self.final_deadline_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                component = next(
+                    name for name, candidate in tasks.items() if candidate is task
+                )
+                try:
+                    results[component] = task.result()
+                except BaseException as exc:
+                    results[component] = exc
+
+            usable_first = any(
+                isinstance(result, EngineHypothesis)
+                for result in results.values()
+            )
+            remaining = max(0.0, deadline - loop.time())
+            followup_timeout = (
+                min(self.final_comparison_grace_seconds, remaining)
+                if usable_first
+                else remaining
+            )
+            if pending and followup_timeout > 0:
+                more_done, pending = await asyncio.wait(
+                    pending,
+                    timeout=followup_timeout,
+                )
+                for task in more_done:
+                    component = next(
+                        name
+                        for name, candidate in tasks.items()
+                        if candidate is task
+                    )
+                    try:
+                        results[component] = task.result()
+                    except BaseException as exc:
+                        results[component] = exc
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        for component, task in tasks.items():
+            if component not in results:
+                results[component] = TimeoutError(
+                    "ASR comparison deadline exceeded"
+                )
+
+        whisper = results["local_asr"]
+        cohere = results["cohere_finalizer"]
+        usable = {
+            component: result
+            for component, result in results.items()
+            if isinstance(result, EngineHypothesis)
+            and result.text.strip()
+        }
+        failures = [
+            self._engine_failure(component, result)
+            for component, result in results.items()
+            if isinstance(result, BaseException)
+            and not isinstance(result, NoSpeechDetected)
+        ]
+
+        if not usable:
+            if all(
+                isinstance(result, NoSpeechDetected)
+                for result in (whisper, cohere)
+            ):
+                return None, []
+            real_failure = next(
+                (
+                    result
+                    for result in (whisper, cohere)
+                    if isinstance(result, BaseException)
+                    and not isinstance(result, NoSpeechDetected)
+                    and not (
+                        isinstance(result, TimeoutError)
+                        and str(result)
+                        == "ASR comparison deadline exceeded"
+                    )
+                ),
+                None,
+            )
+            if real_failure is not None:
+                raise real_failure
+            raise TimeoutError("Final ASR deadline exceeded")
+
+        selected = (
+            usable.get("cohere_finalizer")
+            or usable.get("local_asr")
+        )
+        assert isinstance(selected, EngineHypothesis)
+        # Missing the short comparison grace is not a live-pipeline failure
+        # when Cohere already produced the selected final. WhisperKit may still
+        # be serving healthy partials, and exposing a raw timeout in this case
+        # incorrectly tells the operator that transcription failed.
+        if "cohere_finalizer" in usable:
+            failures = [
+                failure
+                for failure in failures
+                if not failure.startswith(
+                    "local_asr:TimeoutError:ASR comparison deadline exceeded"
+                )
+            ]
+        elif "local_asr" in usable:
+            failures = [
+                (
+                    "cohere_finalizer:comparison_timeout"
+                    if failure.startswith(
+                        "cohere_finalizer:TimeoutError:"
+                        "ASR comparison deadline exceeded"
+                    )
+                    else failure
+                )
+                for failure in failures
+            ]
+        uncertainty: list[str] = []
+        if isinstance(whisper, EngineHypothesis) and isinstance(
+            cohere, EngineHypothesis
+        ):
+            uncertainty = self._asr_disagreement_reasons(
+                whisper.text,
+                cohere.text,
+            )
+        candidates = [
+            AsrCandidate(
+                provider=result.provider,
+                text=" ".join(result.text.split()),
+                latency_ms=result.asr_latency_ms,
+                selected=result is selected,
+            )
+            for result in (whisper, cohere)
+            if isinstance(result, EngineHypothesis) and result.text.strip()
+        ]
+        return (
+            selected.model_copy(
+                update={
+                    "candidates": candidates,
+                    "uncertainty_reasons": uncertainty,
+                }
+            ),
+            failures,
+        )
+
+    @staticmethod
+    def _engine_failure(
+        component: str,
+        result: BaseException,
+    ) -> str:
+        detail = " ".join(str(result).split())[:160]
+        reason = f"{component}:{type(result).__name__}"
+        return f"{reason}:{detail}" if detail else reason
+
+    def _asr_disagreement_reasons(
+        self,
+        whisper_text: str,
+        cohere_text: str,
+    ) -> list[str]:
+        whisper_tokens = self._normalized_tokens(whisper_text)
+        cohere_tokens = self._normalized_tokens(cohere_text)
+        if not whisper_tokens or not cohere_tokens:
+            return ["asr_engine_disagreement"]
+        reasons: list[str] = []
+        agreement = difflib.SequenceMatcher(
+            None, whisper_tokens, cohere_tokens, autojunk=False
+        ).ratio()
+        length_ratio = len(cohere_tokens) / max(1, len(whisper_tokens))
+        if agreement < 0.72:
+            reasons.append("asr_engine_disagreement")
+        if length_ratio < 0.68 or length_ratio > 1.45:
+            reasons.append("asr_possible_omission")
+        protected = {
+            "لا",
+            "ليس",
+            "لن",
+            "لم",
+            "ما",
+            "غير",
+            "الله",
+            "محمد",
+            "رسول",
+            "النبي",
+            "القران",
+            "الصلاه",
+            "الزكاه",
+            "الصيام",
+            "الحج",
+        }
+        for hint in self.session.phrase_hints:
+            protected.update(self._normalized_tokens(hint))
+        whisper_protected = set(whisper_tokens) & protected
+        cohere_protected = set(cohere_tokens) & protected
+        if whisper_protected != cohere_protected:
+            reasons.append("asr_critical_term_disagreement")
+        whisper_numbers = {
+            token for token in whisper_tokens if any(char.isdigit() for char in token)
+        }
+        cohere_numbers = {
+            token for token in cohere_tokens if any(char.isdigit() for char in token)
+        }
+        if whisper_numbers != cohere_numbers:
+            reasons.append("asr_number_disagreement")
+        return list(dict.fromkeys(reasons))
+
+    @staticmethod
+    def _normalized_tokens(text: str) -> list[str]:
+        text = re.sub(r"[\u064b-\u065f\u0670]", "", text)
+        text = text.translate(
+            str.maketrans(
+                {
+                    "أ": "ا",
+                    "إ": "ا",
+                    "آ": "ا",
+                    "ى": "ي",
+                    "ة": "ه",
+                }
+            )
+        )
+        return [
+            token.casefold()
+            for token in re.findall(r"[\w\u0600-\u06ff]+", text)
+            if token
+        ]
+
+    @staticmethod
+    def _trim_text_overlap(previous: str, current: str) -> str:
+        def normalized(token: str) -> str:
+            token = re.sub(r"[\u064b-\u065f\u0670]", "", token)
+            token = token.translate(
+                str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي"})
+            )
+            return re.sub(r"[^\w\u0600-\u06ff]", "", token).casefold()
+
+        previous_tokens = previous.split()
+        current_tokens = current.split()
+        previous_normalized = [normalized(token) for token in previous_tokens]
+        current_normalized = [normalized(token) for token in current_tokens]
+        maximum = min(10, len(previous_tokens), len(current_tokens))
+        # Never delete a one-word match: it can be an intentional repeated
+        # word rather than overlap. Multi-word agreement is sufficiently
+        # distinctive for safe automatic trimming.
+        for size in range(maximum, 1, -1):
+            previous_tail = previous_normalized[-size:]
+            current_head = current_normalized[:size]
+            exact = previous_tail == current_head
+            # A manager handoff can revise one Arabic prefix while preserving
+            # the rest of an overlapped phrase (يزيد في -> تزيد في). Treat a
+            # single same-length, one-character revision as overlap only when
+            # the phrase has at least two words and another word agrees
+            # exactly. This deliberately excludes short conjunctions such as
+            # ومن/فمن which may be genuine rhetoric rather than replay.
+            differences = [
+                index
+                for index, (left, right) in enumerate(
+                    zip(previous_tail, current_head, strict=True)
+                )
+                if left != right
+            ]
+            fuzzy_handoff = bool(
+                len(differences) == 1
+                and any(left == right for left, right in zip(previous_tail, current_head, strict=True))
+                and len(previous_tail[differences[0]]) >= 4
+                and len(previous_tail[differences[0]])
+                == len(current_head[differences[0]])
+                and difflib.SequenceMatcher(
+                    None,
+                    previous_tail[differences[0]],
+                    current_head[differences[0]],
+                    autojunk=False,
+                ).ratio()
+                >= 0.75
+            )
+            if (exact or fuzzy_handoff) and all(previous_tail):
+                return " ".join(current_tokens[size:]).strip()
+        return current.strip()
+
+    @staticmethod
+    def _rms(pcm: bytes) -> float:
+        if len(pcm) < 2:
+            return 0.0
+        view = memoryview(pcm).cast("h")
+        return (sum(sample * sample for sample in view) / len(view)) ** 0.5
+
+
+class SpeechProviderFactory:
+    def __init__(
+        self,
+        whisper_client: LocalWhisperKitClient,
+        cohere_client: CohereArabicClient,
+        nemotron_client: LocalNemotronClient | None = None,
+        semantic_completion_probe: Callable[[str], bool] | None = None,
+        semantic_continuation_probe: Callable[[str], bool] | None = None,
+    ) -> None:
+        self.nemotron_client = nemotron_client or LocalNemotronClient()
+        self.whisper_client = whisper_client
+        self.cohere_client = cohere_client
+        self.semantic_completion_probe = semantic_completion_probe
+        self.semantic_continuation_probe = semantic_continuation_probe
+
+    async def create(self, session: LiveSession, callbacks: SpeechSessionCallbacks):
+        nemotron_status, whisper_status, cohere_status = await asyncio.gather(
+            self.nemotron_client.status(),
+            self.whisper_client.status(),
+            self.cohere_client.status(),
+        )
+        client = self.whisper_client
+        if session.asr_engine in {"adaptive", "nemotron"}:
+            if nemotron_status["available"]:
+                client = self.nemotron_client
+            elif session.asr_engine == "adaptive":
+                if not whisper_status["available"]:
+                    whisper_status["available"] = (
+                        await self.whisper_client.ensure_recovery_running()
+                    )
+                if whisper_status["available"]:
+                    await callbacks.on_degraded(
+                        "nemotron:unavailable:whisperkit_recovery_active"
+                    )
+                else:
+                    raise RuntimeError("No local streaming ASR is ready")
+            else:
+                raise RuntimeError("Nemotron streaming ASR is not ready")
+        elif not whisper_status["available"]:
+            if not await self.whisper_client.ensure_recovery_running():
+                raise RuntimeError("WhisperKit recovery ASR is not ready")
+
+        final_client = None
+        # The legacy stored-session mode retains its old behavior. Adaptive
+        # sessions invoke Cohere selectively after a healthy Nemotron final;
+        # they never race both engines for every utterance.
+        if session.asr_engine == "cohere_arabic":
+            if cohere_status["available"]:
+                final_client = self.cohere_client
+            else:
+                await callbacks.on_degraded("cohere_finalizer:unavailable")
+        speech_session = AdaptiveLocalSpeechSession(
+            session,
+            client,
+            callbacks,
+            final_client=final_client,
+            semantic_completion_probe=self.semantic_completion_probe,
+            semantic_continuation_probe=self.semantic_continuation_probe,
+        )
+        await speech_session.start()
+        return speech_session
