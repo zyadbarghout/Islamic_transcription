@@ -9,8 +9,24 @@ models/*
 !models/.gitkeep
 data/*
 !data/.gitkeep
+backend/data/
 datasets/hadith/sanad-hadith/
 datasets/hadith/lk-hadith/
 benchmarks/data/
 benchmarks/results/*.json
+benchmarks/results/**
 benchmarks/review.html
+frontend-live/node_modules/
+frontend-live/dist/
+frontend-live/data/
+frontend-live/*.tsbuildinfo
+frontend-live/vite.config.js
+frontend-live/vite.config.d.ts
+frontend-live/playwright-report/
+frontend-live/test-results/
+# Optional ASR training data, checkpoints, and CUDA run artifacts.
+training/
+
+# Native Swift dependencies, binaries, and model build products are rebuilt
+# locally and can occupy several gigabytes.
+native/**/.build/

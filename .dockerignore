@@ -11,4 +11,8 @@ benchmarks/review.html
 data
 models
 datasets/hadith/*/.git
+frontend-live/node_modules
+frontend-live/dist
+relay/node_modules
+relay/.wrangler
 .DS_Store

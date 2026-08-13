@@ -36,17 +36,8 @@ source .venv/bin/activate
 uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
-Select `Hunyuan-MT` in the moderator studio or use `auto`. Automatic routing
-tries configured cloud providers first unless privacy mode is enabled, then
-tries Hunyuan, NLLB, Gemma, and Argos in that order.
-
-## Optional free cloud comparison
-
-DeepL API Free supports Arabic and includes 500,000 translated characters per
-month. Store its key as `DEEPL_API_KEY` in `.env`; never put it in source control
-or chat. Azure Translator F0 is also already supported and includes a free
-monthly allowance. Neither provider should receive lecture text when privacy
-mode is enabled.
+The production v2 studio uses the local HY-MT sidecar exclusively. Hosted
+translation providers do not participate in live routing.
 
 ## LibreTranslate
 

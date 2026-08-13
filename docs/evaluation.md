@@ -1,5 +1,138 @@
 # Evaluation-Driven Project Definition
 
+## Mecca sermon suite
+
+The `sat-mecca-sermons-v1` suite exercises the same streaming ASR, semantic
+assembly, and local Quran/Hadith pipeline used by a live session. It contains a
+fixed 60-minute development split and a separately locked 30-minute held-out
+split from the CC BY 4.0 SAT corpus.
+
+```bash
+.venv/bin/python scripts/fetch_sermon_evaluation.py --split dev
+.venv/bin/python scripts/run_sermon_evaluation.py \
+  --split dev --mode nemotron --pace accelerated
+```
+
+Use `--pace realtime --ids sat_sermon_1_dev` for a five-minute real-time
+transport and latency rehearsal. Verified mode is selected with
+`--mode adaptive`. The held-out split requires an explicit unlock:
+
+```bash
+.venv/bin/python scripts/fetch_sermon_evaluation.py --split test
+.venv/bin/python scripts/run_sermon_evaluation.py \
+  --split test --mode nemotron --pace accelerated --unlock-test
+```
+
+Reports are written to `benchmarks/results/sermon-v1/` as JSON and a local HTML
+review page with audio, reference text, pipeline text, and semantic units.
+Audio remains in the ignored `benchmarks/data/` directory and is never written
+to the production session database.
+
+### Consistent ASR workflow
+
+The sermon runner now records accepted, committed, and dropped PCM bytes. A run
+with an audio gap, a pipeline incident, less than 99.9% committed coverage, or
+dropped audio is marked invalid and excluded from aggregate WER. Diagnostic
+truncation through `--max-audio-seconds` is also marked non-comparable. This
+prevents a queue overflow or incomplete capture from being misreported as a
+model-quality failure.
+
+Compare the 560 ms and 1120 ms Core ML builds without disturbing the running
+venue service:
+
+```bash
+python scripts/run_nemotron_chunk_sweep.py \
+  --split dev --chunks 560 1120 --pace realtime
+```
+
+The sweep starts each model on its own temporary local port and selects by p90
+window WER, aggregate WER, then latency. The model download may make the first
+run slow. Do not unlock the held-out split while selecting a chunk size.
+
+In Verified mode, Nemotron supplies real selected-token posterior statistics,
+audio coverage, and transcript revision rate. The versioned selector invokes
+Cohere only for risky units. Missing posterior data fails safe and invokes the
+specialist. To collect an unbiased paired development run and calibrate the
+selector:
+
+```bash
+python scripts/run_sermon_evaluation.py \
+  --split dev --mode adaptive --verify-all --pace realtime \
+  --output benchmarks/results/sermon-v1/dev-paired.json
+python scripts/calibrate_asr_selector.py \
+  benchmarks/results/sermon-v1/dev-paired.json
+```
+
+The automatic specialist budget is two seconds. A miss keeps valid Nemotron
+text and does not block publication. Candidate selection explicitly protects
+negations and numbers and favors the candidate with stronger sacred-text
+alignment. Material disagreement remains reviewable.
+
+### Optional CUDA domain adaptation
+
+Fine-tuning is conditional: run it only if the complete valid development suite
+still misses the accuracy target after chunk and selector calibration. The SAT
+training builder excludes every sermon used by either evaluation split before
+downloading clips, then splits remaining data by sermon to avoid speaker
+leakage.
+
+```bash
+python scripts/check_cuda_asr_cluster.py --require-ready
+python scripts/build_sat_training_manifest.py \
+  --output-root /cluster/data/bayan-sat
+
+export NEMO_ROOT=/cluster/src/NeMo
+export NEMOTRON_NEMO=/cluster/models/nemotron-3.5-asr-streaming-0.6b.nemo
+export ASR_TRAINING_ROOT=/cluster/data/bayan-sat
+export ASR_FINETUNE_OUTPUT_ROOT=/cluster/runs/bayan-nemotron
+scripts/run_nemotron_finetune.sh
+```
+
+The training launcher refuses manifests without a zero-overlap audit. Its thin
+NeMo wrapper restores the prompt-conditioned checkpoint and copies that
+checkpoint's language-prompt dataset configuration instead of replacing its
+tokenizer or architecture with a generic ASR config. It uses one CUDA GPU,
+BF16, and a low `1e-5` learning rate. Copy the resulting `.nemo` checkpoint to
+the Mobius conversion environment and convert a 1120 ms Core ML candidate:
+
+```bash
+export MOBIUS_ROOT=/cluster/src/mobius
+export NEMOTRON_NEMO=/cluster/runs/bayan-nemotron/model.nemo
+export NEMOTRON_COREML_OUTPUT=/cluster/models/bayan-1120ms
+scripts/convert_nemotron_coreml.sh
+```
+
+Evaluate the converted artifact locally before enabling it:
+
+```bash
+python scripts/run_nemotron_chunk_sweep.py \
+  --split dev --chunks 1120 --pace realtime \
+  --output-root benchmarks/results/sermon-v1/baseline-1120
+python scripts/run_nemotron_chunk_sweep.py \
+  --split dev --chunks 1120 --model-path /path/to/bayan-1120ms --pace realtime \
+  --output-root benchmarks/results/sermon-v1/candidate-1120
+python scripts/compare_asr_reports.py \
+  benchmarks/results/sermon-v1/baseline-1120/dev-1120ms.json \
+  benchmarks/results/sermon-v1/candidate-1120/dev-1120ms.json
+```
+
+Only after the development gate passes should the held-out split be run once.
+An under-15% target is an acceptance criterion, not a value the code can claim
+before those full, valid runs complete.
+
+SAT removed detected pauses and kept 200 ms at either edge of each phrase. The
+fetcher inserts a documented 450 ms silent separator when reconstructing each
+window, giving the production VAD an approximately 850 ms endpoint candidate.
+Spoken PCM is not changed. Reports distinguish the fixed 90 minutes of speech
+from the longer reconstructed playback duration.
+
+SAT provides human transcripts aligned to short audio phrases. Those cuts are
+not semantic-boundary ground truth. Boundary precision/recall remains unset
+until a reviewer adds word-offset annotations to
+`benchmarks/sermon-v1/boundaries.jsonl`. Quran/Hadith scores are labelled
+`gold_derived_from_reference_transcript`: candidates derive from the human
+transcript but still need a second human reference audit.
+
 ## Revised aim
 
 Build a moderator-first system that transcribes Arabic Islamic lectures, translates
