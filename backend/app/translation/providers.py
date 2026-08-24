@@ -2,6 +2,8 @@ import base64
 import html
 import json
 import os
+from threading import Lock
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -69,8 +71,26 @@ class GoogleTranslateProvider(TranslationProvider):
 class DeepLTranslatorProvider(TranslationProvider):
     name = "deepl"
 
+    def __init__(self) -> None:
+        self._client_factory: Callable[..., Any] | None = None
+        self._cached_client: Any | None = None
+        self._client_lock = Lock()
+
     def available(self) -> bool:
         return bool(os.getenv("DEEPL_API_KEY"))
+
+    def _client(self):
+        try:
+            import httpx
+        except ImportError as exc:
+            raise RuntimeError("DeepL requires httpx") from exc
+        with self._client_lock:
+            if self._cached_client is None:
+                factory = self._client_factory or httpx.Client
+                self._cached_client = factory(
+                    timeout=float(os.getenv("DEEPL_TIMEOUT_SECONDS", "20")),
+                )
+            return self._cached_client
 
     def translate(self, request: TranslationRequest) -> str:
         api_key = os.getenv("DEEPL_API_KEY")
@@ -79,26 +99,25 @@ class DeepLTranslatorProvider(TranslationProvider):
         target_languages = {"en": "EN-US", "de": "DE", "fr": "FR", "tr": "TR", "id": "ID"}
         target = target_languages.get(request.target_lang, request.target_lang.upper())
         endpoint = os.getenv("DEEPL_API_URL", "https://api-free.deepl.com").rstrip("/")
-        body = json.dumps({
+        body = {
             "text": [request.text],
             "source_lang": request.source_lang.upper(),
             "target_lang": target,
-        }).encode()
-        api_request = Request(
+        }
+        response = self._client().post(
             f"{endpoint}/v2/translate",
-            data=body,
+            json=body,
             headers={
                 "Authorization": f"DeepL-Auth-Key {api_key}",
                 "Content-Type": "application/json",
             },
-            method="POST",
         )
         try:
-            with urlopen(api_request, timeout=20) as response:
-                payload = json.load(response)
-        except HTTPError as exc:
-            detail = exc.read().decode(errors="replace")
+            response.raise_for_status()
+        except Exception as exc:
+            detail = getattr(response, "text", "") or str(exc)
             raise RuntimeError(f"DeepL request failed: {detail}") from exc
+        payload = response.json()
         return html.unescape(payload["translations"][0]["text"])
 
 

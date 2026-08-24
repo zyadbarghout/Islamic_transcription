@@ -30,7 +30,7 @@
         <label>Translate from<select id="source-language"></select></label>
         <label>Translate to<select id="target-language"></select></label>
         <label>Whisper model<select id="whisper-model"><option value="large-v3">Large v3 · best quality</option><option value="large-v3-turbo">Large v3 Turbo · faster</option><option value="medium">Medium</option><option value="small">Small</option></select></label>
-        <label title="Hosted transcription sends audio fragments to Hugging Face. Local Whisper keeps audio processing on this machine.">Transcription provider<select id="transcription-provider"><option value="huggingface">Hugging Face Whisper API · faster hosted</option><option value="whisper">Local Whisper · private</option><option value="gemma">Local Whisper + Gemma suggestion</option></select></label>
+        <label title="Hosted providers send audio fragments off this device. Local providers keep audio processing on this machine.">Transcription provider<select id="transcription-provider"><option value="auto">Auto · prefer configured cloud</option><option value="speechmatics">Speechmatics Arabic · cloud</option><option value="huggingface">Hugging Face Whisper API · cloud</option><option value="cohere">Cohere Arabic 2B · local</option><option value="whisper">Local Whisper · private</option><option value="gemma">Local Whisper + Gemma suggestion</option></select></label>
         <label>Text correction<select id="correction-provider"><option value="none">Off</option><option value="gemma">Gemma suggestions</option></select></label>
         <label>Translation provider<select id="translation-provider"><option value="auto">Auto · best available</option><option value="hunyuan">Hunyuan-MT · recommended local</option><option value="deepl">DeepL API Free</option><option value="microsoft">Microsoft Translator</option><option value="google">Google Cloud Translate</option><option value="libretranslate">LibreTranslate · self-hosted</option><option value="smartcat">Smartcat · configured profile</option><option value="local">Argos · lightweight offline</option><option value="nllb">Meta NLLB-200 · prototype</option><option value="gemma">Local Gemma · offline</option></select></label>
         <label class="toggle-label" title="Blocks hosted audio transcription, keeps automatic translation routing local, and blocks Smartcat.">Privacy mode <span class="info-mark" aria-hidden="true">i</span><span class="toggle-row"><input id="privacy-mode" type="checkbox"><span>Keep audio and automatic routing local</span></span></label>
@@ -80,7 +80,7 @@
         <label>Source language<select id="live-source-language"></select></label>
         <label>Target language<select id="live-target-language"></select></label>
         <label>Whisper model<select id="live-whisper-model"><option value="large-v3">Large v3 · best quality</option><option value="large-v3-turbo">Large v3 Turbo · faster</option><option value="medium">Medium</option><option value="small">Small</option></select></label>
-        <label title="Hosted transcription sends each captured audio fragment to Hugging Face.">Transcription provider<select id="live-transcription-provider"><option value="huggingface">Hugging Face Whisper API · faster hosted</option><option value="whisper">Local Whisper · private</option><option value="gemma">Local Whisper + Gemma suggestion</option></select><small id="asr-route-status" class="provider-route-status" aria-live="polite">Hosted audio processing</small></label>
+        <label title="Hosted providers send each captured audio fragment off this device.">Transcription provider<select id="live-transcription-provider"><option value="auto">Auto · prefer configured cloud</option><option value="speechmatics">Speechmatics Arabic · cloud</option><option value="huggingface">Hugging Face Whisper API · cloud</option><option value="cohere">Cohere Arabic 2B · local</option><option value="whisper">Local Whisper · private</option><option value="gemma">Local Whisper + Gemma suggestion</option></select><small id="asr-route-status" class="provider-route-status" aria-live="polite">Provider route</small></label>
         <label>Text correction<select id="live-correction-provider"><option value="none">Off</option><option value="gemma">Gemma suggestions</option></select></label>
         <label>Audio segmentation<select id="segmentation-mode"><option value="auto">Automatic · pause aware</option><option value="manual">Manual · press to cut</option></select></label>
         <label id="pause-duration-field" class="pause-duration-control">Pause duration<span class="range-row"><input id="pause-duration" type="range" min="0.3" max="3" step="0.1" value="0.8"><output id="pause-duration-output">0.8s</output></span></label>
@@ -107,6 +107,6 @@
     </section>
   </main>
   <div id="toast"></div>
-  <script src="/admin-assets/app.js?v=20260724a"></script>
+  <script src="/admin-assets/app.js?v=20260727a"></script>
 </body>
 </html>

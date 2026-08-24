@@ -4,7 +4,11 @@ import json
 import pytest
 
 from app.translation.base import TranslationRequest
-from app.translation.providers import LibreTranslateProvider, SmartcatTranslatorProvider
+from app.translation.providers import (
+    DeepLTranslatorProvider,
+    LibreTranslateProvider,
+    SmartcatTranslatorProvider,
+)
 import app.translation.providers as provider_module
 
 
@@ -21,6 +25,49 @@ class JsonResponse:
 
     def read(self):
         return json.dumps(self.payload).encode()
+
+
+def test_deepl_reuses_http_client_and_posts_expected_languages(monkeypatch):
+    monkeypatch.setenv("DEEPL_API_KEY", "server-only-key")
+    factories = []
+    requests = []
+
+    class Response:
+        text = ""
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"translations": [{"text": "Faith &amp; patience"}]}
+
+    class Client:
+        def post(self, url, json, headers):
+            requests.append({"url": url, "json": json, "headers": headers})
+            return Response()
+
+    def client_factory(**options):
+        factories.append(options)
+        return Client()
+
+    provider = DeepLTranslatorProvider()
+    provider._client_factory = client_factory
+
+    first = provider.translate(TranslationRequest("الإيمان والصبر", "ar", "en"))
+    second = provider.translate(TranslationRequest("هذا اختبار", "ar", "de"))
+
+    assert first == "Faith & patience"
+    assert second == "Faith & patience"
+    assert factories == [{"timeout": 20.0}]
+    assert len(requests) == 2
+    assert requests[0]["url"] == "https://api-free.deepl.com/v2/translate"
+    assert requests[0]["json"] == {
+        "text": ["الإيمان والصبر"],
+        "source_lang": "AR",
+        "target_lang": "EN-US",
+    }
+    assert requests[1]["json"]["target_lang"] == "DE"
+    assert requests[0]["headers"]["Authorization"] == "DeepL-Auth-Key server-only-key"
 
 
 def test_libretranslate_checks_for_loaded_arabic_model(monkeypatch):

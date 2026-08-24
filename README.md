@@ -14,6 +14,8 @@ observability have not been implemented.
 ## Features
 
 - Hosted Hugging Face Whisper transcription with timestamped segments and explicit provenance
+- Arabic-specialized Cohere Transcribe 2B and Speechmatics cloud transcription
+- Selection-time model warmup plus per-stage latency telemetry and provider routing
 - Local `faster-whisper` fallback with Arabic hotwords and recent context
 - Optional Gemma transcript-correction suggestions using the previous two segments
 - Offline and hosted translation adapters: Argos, Hunyuan-MT, NLLB, Gemma,
@@ -31,10 +33,11 @@ observability have not been implemented.
 
 ## Requirements
 
-- Python 3.12
-- Git and `curl`
-- About 3 GB free for Python packages and a local Whisper model; hosted Whisper
-  avoids the model download. Hunyuan-MT and NLLB need considerably more.
+- Python 3.12 or 3.13
+- Git, `curl`, and FFmpeg (browser audio is normalized before cloud ASR upload)
+- At least 8 GB free for the Python environment and one large local ASR model.
+  Cohere Arabic is about 4.1 GB by itself; local Whisper, Hunyuan-MT, and NLLB
+  require additional space.
 - A modern Chromium, Firefox, or Safari browser with microphone permission for
   live capture
 - Apple Silicon is recommended for the optional MLX Hunyuan server
@@ -105,33 +108,192 @@ Open:
 - [OpenAPI documentation](http://127.0.0.1:8000/docs) for backend integration
 - [Health and provider status](http://127.0.0.1:8000/health) to see which engines are available
 
-### 5. Enable faster hosted Whisper
+## Recommended providers
 
-The studio selects the Hugging Face Whisper API for new sessions. To enable it:
+For Arabic transcription, start with **Speechmatics** when network access and
+cloud processing are acceptable, or **Cohere Arabic** when audio must stay on
+the machine. These were the two strongest Arabic engines in the matched local
+benchmark:
 
-1. Open [Hugging Face token settings](https://huggingface.co/settings/tokens).
-2. Create a fine-grained token with **Inference Providers** permission. A token
-   that grants only repository read access may not be sufficient.
-3. Set the token only in the server-side `.env` file:
+| Provider | Runs where? | Mean latency | WER | Best use |
+| --- | --- | ---: | ---: | --- |
+| Speechmatics enhanced | Speechmatics cloud | **1.67 s** | **6.35%** | Lowest latency, word timestamps, production scaling |
+| Cohere Arabic 2B | This server | 4.60 s (1.99 s median) | 8.38% | Privacy, offline inference after download, predictable per-event cost |
+| Local Whisper large-v3 | This server | 8.43 s | 13.17% | Ungated fully local fallback |
+| Hosted Hugging Face Whisper | Hugging Face Inference Providers | 2.80 s | 31.35% | Convenient hosted fallback; weaker on this Arabic sample |
+
+These results are from five clips, not a universal ranking. Re-run the included
+benchmarks on the speakers, microphones, dialects, and room acoustics expected
+in production. The full measurements are in the
+[latency, citation, and Arabic model report](docs/performance-report-2026-07-27.md).
+
+The important Cohere/Speechmatics difference is operational:
+
+- **Cohere Arabic is local inference.** Hugging Face is used only to authorize
+  and download the gated model. After the approximately 4.1 GB model is cached,
+  lecture audio is processed locally and Privacy mode permits it. It does not
+  return native word timestamps or diarization. The model is loaded when chosen
+  and then reused. Browser WebM/Ogg is converted with FFmpeg before inference.
+- **Speechmatics is a cloud API.** Each captured audio fragment is uploaded to
+  Speechmatics. It was faster in the benchmark and returns word-derived timing
+  and confidence, but needs an API key, network access, quota/billing, and an
+  acceptable data-processing policy. Privacy mode blocks it.
+
+`Auto` ASR tries `ASR_AUTO_PROVIDER_ORDER`, which defaults to Speechmatics,
+hosted Hugging Face, Cohere, then local Whisper. Change it to prefer privacy:
+
+```bash
+ASR_AUTO_PROVIDER_ORDER=cohere,whisper,speechmatics,huggingface
+```
+
+For ordinary Arabic translation, **Auto · best available** is quality-first and
+uses DeepL first, then Microsoft, Google, reachable LibreTranslate, and local
+fallbacks. The current benchmark favored Auto/DeepL overall. A warm local Argos
+request can sometimes be faster, but its measured translation quality was much
+lower. Verified Quran and Hadith passages never use this general routing: the
+application publishes the matching verified local corpus translation or an
+aligned excerpt from it.
+
+## API and model setup
+
+Copy `.env.example` to `.env` and place credentials only in `.env`. It is ignored
+by Git. Never put provider keys in frontend JavaScript, documentation, shell
+history, screenshots, benchmark reports, or commits. Restart the API after
+changing credentials and inspect [provider health](http://127.0.0.1:8000/health).
+
+You only need credentials for the providers you intend to use.
+
+### Hugging Face: Cohere model download and hosted Whisper
+
+One `HF_TOKEN` can support both local Cohere downloads and hosted Whisper when
+its permissions cover both uses:
+
+1. Create/sign in to a [Hugging Face account](https://huggingface.co/join).
+2. Open the [Cohere Arabic model page](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026)
+   and accept its gated-model terms.
+3. Open [token settings](https://huggingface.co/settings/tokens) and create a
+   fine-grained token. Grant read access to the Cohere model. Also grant
+   **Make calls to Inference Providers** if hosted Whisper will be used.
+4. Put the token in the backend `.env`. `hf auth login` is an alternative for a
+   developer machine, but an explicit server-side environment variable is
+   clearer for deployment.
 
 ```bash
 HF_TOKEN=hf_your_token_here
+COHERE_ASR_MODEL=CohereLabs/cohere-transcribe-arabic-07-2026
+COHERE_ASR_DEVICE=auto
 HF_ASR_PROVIDER=hf-inference
+HF_WHISPER_MODEL=openai/whisper-large-v3
 ```
 
-The default hosted model is `openai/whisper-large-v3`; Large v3 Turbo is also
-available. Medium and Small remain local choices because the configured hosted
-provider does not currently serve them. Set `HF_WHISPER_MODEL` only to force
-another compatible Hub model.
+Select Cohere once and wait for the ready message before starting a lecture.
+The first selection downloads/loads the model; later selections reuse the local
+cache. Hosted Whisper sends audio to Hugging Face and may consume Inference
+Providers credits. See the official [token guide](https://huggingface.co/docs/hub/main/security-tokens)
+and [Inference Providers setup](https://huggingface.co/docs/inference-providers/en/index).
 
-Hosted transcription sends recorded audio fragments to Hugging Face. The studio
-labels this route and refuses it while **Privacy mode** is enabled. Local Whisper
-remains available in the same menu and never needs a token. Its first request
-downloads the selected model and may take several minutes.
+### Speechmatics
 
-Inference Providers includes limited monthly experimentation credits, not
-unlimited free production usage. Review current usage and billing before a live
-event.
+1. Create a Speechmatics account and open the
+   [Speechmatics portal](https://portal.speechmatics.com/).
+2. Create an API key, configure billing/quota as required, and keep the key
+   server-side.
+3. Add the configuration below and restart the API.
+
+```bash
+SPEECHMATICS_API_KEY=your_speechmatics_key
+SPEECHMATICS_BATCH_URL=https://eu1.asr.api.speechmatics.com
+SPEECHMATICS_MODEL=enhanced
+SPEECHMATICS_LANGUAGE=ar
+```
+
+Use `ar_en` instead of `ar` for Arabic-English code switching. `enhanced` is the
+recommended quality setting; benchmark `standard` if lower latency matters
+more. The Islamic vocabulary can be changed with
+`SPEECHMATICS_ADDITIONAL_VOCAB`. See the official
+[Speechmatics documentation](https://docs.speechmatics.com/).
+
+### DeepL — recommended general translation API
+
+1. Register for a [DeepL API plan](https://www.deepl.com/pro-api), not only the
+   consumer translator product.
+2. Copy a key from the account's **API Keys** tab.
+3. Use the Free endpoint for an API Free key (keys ending in `:fx`) or the Pro
+   endpoint for a Pro key.
+
+```bash
+# DeepL API Free
+DEEPL_API_KEY=your_deepl_key
+DEEPL_API_URL=https://api-free.deepl.com
+
+# DeepL API Pro uses:
+# DEEPL_API_URL=https://api.deepl.com
+```
+
+The backend authenticates through the `Authorization: DeepL-Auth-Key ...`
+header and reuses its HTTP connection. See DeepL's official
+[authentication guide](https://developers.deepl.com/docs/getting-started/auth).
+
+### Google Cloud Translation
+
+The current adapter calls Cloud Translation Basic v2 with an API key:
+
+1. Create or select a Google Cloud project and attach billing.
+2. Enable the **Cloud Translation API** in that project.
+3. Create an API key under **APIs & Services → Credentials**.
+4. Restrict the key to Cloud Translation and, when possible, to the backend's
+   server IP. Do not use a browser-restricted key for this backend call.
+
+```bash
+GOOGLE_TRANSLATE_API_KEY=your_google_cloud_api_key
+```
+
+Follow Google's official [Cloud Translation setup](https://cloud.google.com/translate/docs/setup)
+and review its [authentication options](https://cloud.google.com/translate/docs/authentication).
+
+### Microsoft Translator
+
+Create a Translator resource in the Azure portal, then copy its key, region,
+and endpoint from **Keys and Endpoint**:
+
+```bash
+MICROSOFT_TRANSLATOR_KEY=your_azure_translator_key
+MICROSOFT_TRANSLATOR_REGION=westeurope
+MICROSOFT_TRANSLATOR_ENDPOINT=https://api.cognitive.microsofttranslator.com
+```
+
+The region must match the deployed resource. See Microsoft's
+[Translator quickstart](https://learn.microsoft.com/azure/ai-services/translator/text-translation/quickstart/client-library-sdk).
+
+### Quran Foundation API (optional reference fallback)
+
+The bundled local Quran corpus works without this API. To enable the optional
+remote fallback, [request Quran Foundation access](https://api-docs.quran.com/request-access/),
+then configure the issued backend client credentials:
+
+```bash
+QF_ENV=prelive
+QF_CLIENT_ID=your_client_id
+QF_CLIENT_SECRET=your_client_secret
+QF_AUTH_URL=https://prelive-oauth2.quran.foundation
+QF_API_URL=https://apis-prelive.quran.foundation
+```
+
+Production credentials use the production URLs supplied by Quran Foundation.
+The integration uses the OAuth2 client-credentials flow; keep the client secret
+on the backend. See the official [Content API quickstart](https://api-docs.quran.com/docs/quickstart/).
+
+### LibreTranslate and Smartcat
+
+- **LibreTranslate** can be self-hosted with
+  `./scripts/start_libretranslate.sh`. Set `LIBRETRANSLATE_URL`; add
+  `LIBRETRANSLATE_API_KEY` only when the selected server requires one. A local
+  instance can be used in Privacy mode.
+- **Smartcat** requires a company account. An administrator obtains the Account
+  ID and creates an API key under **Settings → API**; the Smart Translation
+  profile ID is also required by this adapter. Set `SMARTCAT_ACCOUNT_ID`,
+  `SMARTCAT_API_KEY`, and `SMARTCAT_PROFILE_ID`. See the official
+  [Smartcat API guide](https://developers.smartcat.com/api-guides/).
 
 ### Full local model setup
 
@@ -155,9 +317,9 @@ runtime databases, audio, and benchmark media are excluded from Git.
 
 ## Reviewer Workflow
 
-1. Open the moderator studio and create a lecture. Choose hosted Hugging Face
-   Whisper or local Whisper, source and target languages, translation provider,
-   and whether moderator review is required.
+1. Open the moderator studio and create a lecture. Choose Speechmatics, Cohere,
+   hosted Hugging Face Whisper, or local Whisper; then select the source and
+   target languages, translation provider, and whether review is required.
 2. Start microphone capture or upload a test audio file. The browser must grant
    microphone permission for live capture.
 3. Review the current segment at the top of the studio. Edit source or translation
@@ -196,7 +358,15 @@ before stopping a session that must be retained.
 - **No Quran or Hadith suggestions appear:** run the reference import command and
   verify `REFERENCE_DB_PATH`, `QURAN_SQL_PATH`, and corpus paths in `.env`.
 - **The first local transcription is slow:** the Whisper model may still be
-  downloading or loading. Select a smaller local model for lower-memory machines.
+  downloading or loading. The studio now starts this work when the model is
+  selected; wait for the ready message before a live event.
+- **Cohere Arabic cannot be selected:** install the updated requirements,
+  accept access to the gated model, and configure `HF_TOKEN` or `hf auth login`.
+- **Cohere reports that Librosa cannot decode WebM:** install FFmpeg and restart
+  the API. Browser containers are converted to mono 16 kHz WAV before Cohere
+  loads them; TorchCodec is not required for this path.
+- **Speechmatics cannot be selected:** configure `SPEECHMATICS_API_KEY` on the
+  backend. Use `SPEECHMATICS_LANGUAGE=ar_en` for Arabic-English code switching.
 - **Hosted Whisper cannot be selected:** create an `HF_TOKEN` with Inference
   Providers permission, restart the API, and inspect `huggingface_whisper` in
   `/health`.
@@ -272,9 +442,11 @@ JavaScript or commit `.env`.
 
 | Provider | Environment variables | Where to obtain access |
 | --- | --- | --- |
+| Cohere Arabic local model | `HF_TOKEN`, optional `COHERE_ASR_MODEL`, device and dtype | Accept the [gated model](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026), then create a token with model-read permission |
+| Speechmatics cloud ASR | `SPEECHMATICS_API_KEY`, optional model, language, URL, vocabulary | Create a key in the [Speechmatics portal](https://portal.speechmatics.com/) |
 | Hugging Face Whisper API | `HF_TOKEN`, optional `HF_WHISPER_MODEL`, `HF_ASR_PROVIDER` | [Create a token](https://huggingface.co/settings/tokens) with Inference Providers permission; see the [ASR API guide](https://huggingface.co/docs/inference-providers/tasks/automatic-speech-recognition) |
 | Quran Foundation search fallback | `QF_CLIENT_ID`, `QF_CLIENT_SECRET`, `QF_ENV`, `QF_AUTH_URL`, `QF_API_URL` | [Request API access](https://api-docs.quran.com/request-access/) and follow the [Content API quickstart](https://api-docs.quran.com/docs/quickstart/) |
-| DeepL API Free | `DEEPL_API_KEY`, optional `DEEPL_API_URL` | [DeepL API plans and signup](https://www.deepl.com/pro-api) |
+| DeepL API Free/Pro | `DEEPL_API_KEY`, optional `DEEPL_API_URL` | [DeepL API signup](https://www.deepl.com/pro-api) and [authentication guide](https://developers.deepl.com/docs/getting-started/auth) |
 | Microsoft Translator | `MICROSOFT_TRANSLATOR_KEY`, `MICROSOFT_TRANSLATOR_REGION`, optional endpoint | [Create a Translator resource](https://learn.microsoft.com/azure/ai-services/translator/how-to/create-translator-resource) |
 | Google Cloud Translation | `GOOGLE_TRANSLATE_API_KEY` | [Cloud Translation setup](https://cloud.google.com/translate/docs/setup) |
 | Smartcat | `SMARTCAT_ACCOUNT_ID`, `SMARTCAT_API_KEY`, `SMARTCAT_PROFILE_ID` | [Smartcat API documentation](https://developers.smartcat.com/) |
@@ -361,9 +533,20 @@ PYTHONPATH=backend python scripts/run_benchmarks.py \
   --providers local,nllb,gemma,auto
 ```
 
-To benchmark the hosted ASR path using configured Hugging Face credits, add
-`--asr-provider huggingface`. Reports record the ASR provider and model so local
-and hosted latency can be compared without mixing runs.
+Use `--asr-provider local`, `huggingface`, `cohere`, or `speechmatics`. Reports
+record the ASR provider and model so quality and latency can be compared without
+mixing runs.
+
+Run the recall-first citation gate independently:
+
+```bash
+PYTHONPATH=backend python scripts/benchmark_citation_recall.py \
+  --asr-report benchmarks/results/asr-local.json \
+  --asr-report benchmarks/results/asr-speechmatics.json
+```
+
+The command exits non-zero if positive citation recall is below 100%. Negative
+false positives are reported separately so precision work cannot hide misses.
 
 See [evaluation methodology](docs/evaluation.md),
 [translation model evaluation](docs/translation-model-evaluation.md), and
@@ -385,6 +568,14 @@ important values are:
 | `HF_WHISPER_MODEL` | empty | Optional compatible hosted model override |
 | `HF_ASR_PROVIDER` | `hf-inference` | Hosted ASR provider routed through Hugging Face |
 | `HF_ASR_TIMEOUT_SECONDS` | `120` | Hosted transcription timeout |
+| `COHERE_ASR_MODEL` | `CohereLabs/cohere-transcribe-arabic-07-2026` | Local Arabic-specialized ASR |
+| `COHERE_ASR_DEVICE` | `auto` | Cohere device selection |
+| `SPEECHMATICS_API_KEY` | empty | Speechmatics server-side credential |
+| `SPEECHMATICS_MODEL` | `enhanced` | `enhanced` quality or `standard` speed |
+| `SPEECHMATICS_LANGUAGE` | `ar` | Use `ar_en` for bilingual speech |
+| `ASR_AUTO_PROVIDER_ORDER` | `speechmatics,huggingface,cohere,whisper` | Auto ASR preference |
+| `DEEPL_API_KEY` | empty | DeepL server-side credential; first general Auto translation route |
+| `DEEPL_TIMEOUT_SECONDS` | `20` | DeepL request timeout |
 | `REFERENCE_DB_PATH` | `./data/references.sqlite` | Generated local corpus index |
 | `AUDIO_STORAGE_DIR` | `./data/audio` | Original lecture audio fragments |
 | `MAX_AUDIO_UPLOAD_BYTES` | `524288000` | Per-upload size limit (500 MB) |

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import math
+import statistics
 import sys
 import time
 import wave
@@ -12,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.evaluation import asr_metrics, mean_metrics, reference_metrics, translation_metrics  # noqa: E402
-from app.asr import huggingface_whisper  # noqa: E402
+from app.asr import cohere_arabic, huggingface_whisper, speechmatics  # noqa: E402
 from app.services import references, translator, whisper  # noqa: E402
 
 
@@ -62,17 +64,41 @@ def reuse_translations(reused: dict | None, key: str, providers: list[str]) -> l
     return [by_provider[provider] for provider in providers]
 
 
+def latency_stats(values: list[float]) -> dict:
+    if not values:
+        return {}
+    ordered = sorted(values)
+    return {
+        "samples": len(ordered),
+        "total": sum(ordered),
+        "mean": statistics.fmean(ordered),
+        "p50": statistics.median(ordered),
+        "p95": ordered[max(0, math.ceil(len(ordered) * 0.95) - 1)],
+        "min": ordered[0],
+        "max": ordered[-1],
+    }
+
+
 def summarize(rows: list[dict], providers: list[str]) -> dict:
     summary = {
         "items": len(rows),
         "asr": mean_metrics(rows, "asr_metrics"),
+        "asr_latency_seconds": latency_stats(
+            [row["asr_latency_seconds"] for row in rows]
+        ),
+        "real_time_factor": latency_stats(
+            [row["real_time_factor"] for row in rows]
+        ),
         "asr_corrected": mean_metrics(rows, "corrected_asr_metrics"),
         "references_gold": mean_metrics(rows, "references_gold_metrics"),
         "references_asr": mean_metrics(rows, "references_asr_metrics"),
         "references_corrected": mean_metrics(rows, "references_corrected_metrics"),
         "translation_gold": {},
+        "translation_gold_latency_seconds": {},
         "translation_end_to_end": {},
+        "translation_end_to_end_latency_seconds": {},
         "translation_corrected": {},
+        "translation_corrected_latency_seconds": {},
     }
     for provider in providers:
         gold_metrics = [
@@ -98,29 +124,56 @@ def summarize(rows: list[dict], providers: list[str]) -> dict:
                 name: sum(item[name] for item in gold_metrics) / len(gold_metrics)
                 for name in gold_metrics[0]
             }
+        summary["translation_gold_latency_seconds"][provider] = latency_stats([
+            item["latency_seconds"]
+            for row in rows
+            for item in row["translation_gold"]
+            if item["provider_requested"] == provider
+        ])
         if e2e_metrics:
             summary["translation_end_to_end"][provider] = {
                 name: sum(item[name] for item in e2e_metrics) / len(e2e_metrics)
                 for name in e2e_metrics[0]
             }
+        summary["translation_end_to_end_latency_seconds"][provider] = latency_stats([
+            item["latency_seconds"]
+            for row in rows
+            for item in row["translation_end_to_end"]
+            if item["provider_requested"] == provider
+        ])
         if corrected_metrics:
             summary["translation_corrected"][provider] = {
                 name: sum(item[name] for item in corrected_metrics) / len(corrected_metrics)
                 for name in corrected_metrics[0]
             }
+        summary["translation_corrected_latency_seconds"][provider] = latency_stats([
+            item["latency_seconds"]
+            for row in rows
+            for item in row["translation_corrected"]
+            if item["provider_requested"] == provider
+        ])
     return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="large-v3")
-    parser.add_argument("--asr-provider", choices=["local", "huggingface"], default="local")
+    parser.add_argument(
+        "--asr-provider",
+        choices=["local", "huggingface", "cohere", "speechmatics"],
+        default="local",
+    )
     parser.add_argument("--providers", default="local,nllb,gemma,auto")
     parser.add_argument("--correction", choices=["none", "gemma"], default="none")
     parser.add_argument(
         "--reuse-asr-report",
         type=Path,
         help="Reuse transcript hypotheses from a prior report while testing correction or translation.",
+    )
+    parser.add_argument(
+        "--skip-asr-warmup",
+        action="store_true",
+        help="Include provider/model initialization in the first ASR sample instead of timing it separately.",
     )
     parser.add_argument("--output", type=Path, default=Path("benchmarks/results/latest.json"))
     parser.add_argument("--limit", type=int)
@@ -142,7 +195,13 @@ def main() -> None:
     if args.limit:
         items = items[: args.limit]
     providers = [value.strip() for value in args.providers.split(",") if value.strip()]
-    asr_service = huggingface_whisper if args.asr_provider == "huggingface" else whisper
+    asr_services = {
+        "local": whisper,
+        "huggingface": huggingface_whisper,
+        "cohere": cohere_arabic,
+        "speechmatics": speechmatics,
+    }
+    asr_service = asr_services[args.asr_provider]
     reused_rows = {}
     if args.reuse_asr_report:
         reused_report = json.loads(args.reuse_asr_report.read_text(encoding="utf-8"))
@@ -154,6 +213,16 @@ def main() -> None:
     ]
     if missing:
         raise SystemExit("Missing benchmark media. Run scripts/fetch_benchmark_data.py first.")
+
+    asr_warmup_seconds = None
+    if not args.reuse_asr_report and not args.skip_asr_warmup:
+        started = time.perf_counter()
+        if args.asr_provider == "local":
+            asr_service.load_model(args.model)
+        else:
+            asr_service.warmup(args.model)
+        asr_warmup_seconds = time.perf_counter() - started
+        print(f"ASR warmup ({args.asr_provider}): {asr_warmup_seconds:.3f}s")
 
     histories: dict[str, list[str]] = {}
     rows = []
@@ -279,6 +348,7 @@ def main() -> None:
         "manifest_version": manifest["version"],
         "model": args.model,
         "asr_provider": args.asr_provider,
+        "asr_warmup_seconds": asr_warmup_seconds,
         "correction": args.correction,
         "providers": providers,
         "summary": summarize(rows, providers),

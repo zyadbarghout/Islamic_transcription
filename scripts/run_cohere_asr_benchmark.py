@@ -67,7 +67,7 @@ def main() -> None:
     processor = AutoProcessor.from_pretrained(MODEL_ID)
     model = CohereAsrForConditionalGeneration.from_pretrained(
         MODEL_ID,
-        torch_dtype=dtype,
+        dtype=dtype,
     ).to(device)
     model.eval()
 

@@ -1,6 +1,6 @@
 # Codebase Audit
 
-Audit date: 2026-07-22
+Audit date: 2026-07-26
 
 ## Scope
 
@@ -43,8 +43,9 @@ boundaries, documentation, and browser behavior.
 4. Uploaded audio is stored unencrypted on the local filesystem and has no
    retention/deletion workflow.
 5. WebSocket fan-out works only inside one API process.
-6. Provider calls and model inference do not have production-grade retries,
-   cancellation, metrics, or tracing.
+6. Provider calls and model inference do not yet have production-grade retries,
+   cancellation, durable metrics, or distributed tracing. The current
+   `Server-Timing` and `/api/performance` registry are process-local diagnostics.
 7. Hadith sources include development and automatically segmented records;
    corpus licenses and scholarly review must be finalized for the intended use.
 8. Live quality still needs representative room, microphone, accent, and network
@@ -53,7 +54,7 @@ boundaries, documentation, and browser behavior.
 
 ## Verification
 
-- `49` backend tests passed.
+- `71` backend tests passed.
 - Python modules and helper scripts compile successfully.
 - Shell helper syntax checks passed.
 - Chrome desktop workflow verified: session creation, reviewer queue, edit and

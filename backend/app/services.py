@@ -30,6 +30,8 @@ os.environ.setdefault("ARGOS_CHUNK_TYPE", "MINISBD")
 ARABIC_MARKS = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]")
 NON_WORD = re.compile(r"[^\w\s\u0600-\u06ff]")
 REFERENCE_TOKEN = re.compile(r"[\w\u0600-\u06ff]+")
+TRANSLATION_TOKEN = re.compile(r"[^\W_]+(?:[’'\-][^\W_]+)*", re.UNICODE)
+REFERENCE_FOOTNOTE = re.compile(r"\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]")
 HONORIFICS = (
     "قال الله تعالى",
     "قال رسول الله صلى الله عليه وسلم",
@@ -208,6 +210,8 @@ class TranslationService:
         self.nllb_tokenizer = None
         self.nllb_lock = Lock()
         self.router = TranslationRouter()
+        self.reference_excerpt_cache: dict[tuple[str, ...], str | None] = {}
+        self.reference_excerpt_lock = Lock()
 
     def status(self) -> dict:
         argos_pairs = self._argos_pairs()
@@ -270,11 +274,75 @@ class TranslationService:
                 "reference": reference.reference,
                 "arabic": reference.detected_text or reference.excerpt,
                 "translations": reference.translations,
+                "canonical_arabic_text": reference.canonical_arabic_text or reference.excerpt,
+                "translation_sources": reference.translation_sources,
                 "confidence": reference.confidence,
                 "status": "admin_approved",
+                "reference_match": reference,
             }
             for reference in selected_references
         ]
+        return self._translate_from_matches(
+            text, languages, source_language, provider, privacy_mode, matches
+        )
+
+    def translate_with_detected_references(
+        self,
+        text: str,
+        languages: list[str],
+        detected_references: list[ReferenceMatch],
+        source_language: str = "ar",
+        provider: str = "local",
+        privacy_mode: bool = False,
+    ) -> list[Translation]:
+        """Translate using the citation pass already performed for this segment."""
+        matches = []
+        for reference in detected_references:
+            detected_text = reference.detected_text
+            canonical = reference.canonical_arabic_text or reference.excerpt
+            if not detected_text or not reference.translations:
+                continue
+            is_curated_short_reference = (
+                reference.source_name == "local_reference_corpus"
+                and reference.status == "probable"
+            )
+            if (
+                reference.status not in {"verified", "admin_approved", "auto_applied"}
+                and not is_curated_short_reference
+            ):
+                continue
+            if reference.kind == "hadith" and not is_curated_short_reference:
+                quoted = self._remove_reference_intro(detected_text)
+                canonical_quote = self._remove_reference_intro(canonical)
+                quoted_tokens = set(normalize_arabic(quoted).split())
+                canonical_tokens = set(normalize_arabic(canonical_quote).split())
+                quoted_coverage = len(quoted_tokens & canonical_tokens) / max(
+                    1, len(quoted_tokens)
+                )
+                if len(quoted_tokens) < 4 or quoted_coverage < 0.65:
+                    continue
+            matches.append(
+                {
+                    "kind": reference.kind,
+                    "title": reference.title,
+                    "reference": reference.reference,
+                    "arabic": detected_text,
+                    "translations": reference.translations,
+                    "canonical_arabic_text": canonical,
+                    "confidence": reference.confidence,
+                    "status": reference.status,
+                    "source_name": reference.source_name,
+                    "translation_sources": reference.translation_sources,
+                    "reference_match": reference,
+                }
+            )
+        matches.extend(
+            item
+            for item in references.find_matches(
+                text, include_phrases=True, asr_confidence=0.94
+            )
+            if item["kind"] == "phrase"
+        )
         return self._translate_from_matches(
             text, languages, source_language, provider, privacy_mode, matches
         )
@@ -307,6 +375,192 @@ class TranslationService:
             )
         return translations
 
+    @staticmethod
+    def _remove_reference_intro(text: str) -> str:
+        normalized = normalize_arabic(text)
+        for phrase in (*HONORIFICS, *HADITH_TRIGGERS):
+            normalized = normalized.replace(normalize_arabic(phrase), " ")
+        return " ".join(normalized.split())
+
+    @staticmethod
+    def _aligned_arabic_span(spoken: str, canonical: str) -> tuple[int, int, float] | None:
+        spoken_tokens = normalize_arabic(spoken).split()
+        canonical_tokens = normalize_arabic(canonical).split()
+        basmala_tokens = normalize_arabic("بسم الله الرحمن الرحيم").split()
+        if (
+            canonical_tokens[:len(basmala_tokens)] == basmala_tokens
+            and spoken_tokens[:len(basmala_tokens)] != basmala_tokens
+        ):
+            canonical_tokens = canonical_tokens[len(basmala_tokens):]
+        if not spoken_tokens or not canonical_tokens:
+            return None
+        best: tuple[float, int, int] | None = None
+        minimum = max(1, len(spoken_tokens) - 3)
+        maximum = min(len(canonical_tokens), len(spoken_tokens) + 3)
+        spoken_text = " ".join(spoken_tokens)
+        spoken_set = set(spoken_tokens)
+        for size in range(minimum, maximum + 1):
+            for start in range(0, len(canonical_tokens) - size + 1):
+                candidate_tokens = canonical_tokens[start:start + size]
+                candidate_text = " ".join(candidate_tokens)
+                sequence = fuzz.ratio(spoken_text, candidate_text) / 100
+                overlap = len(spoken_set & set(candidate_tokens)) / max(
+                    1, min(len(spoken_set), len(set(candidate_tokens)))
+                )
+                score = 0.75 * sequence + 0.25 * overlap
+                if best is None or score > best[0]:
+                    best = (score, start, start + size)
+        if best is None or best[0] < 0.55:
+            return None
+        return best[1], best[2], best[0]
+
+    @staticmethod
+    def _clean_verified_excerpt(text: str) -> str:
+        text = REFERENCE_FOOTNOTE.sub("", text)
+        text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+        return " ".join(text.split()).strip(" ,;:-")
+
+    @staticmethod
+    def _translation_words(text: str) -> list[tuple[str, int, int]]:
+        return [
+            (match.group().casefold(), match.start(), match.end())
+            for match in TRANSLATION_TOKEN.finditer(text)
+            if not match.group().isdigit()
+        ]
+
+    def _extract_verified_translation_span(
+        self,
+        draft: str,
+        verified: str,
+        source_start: int,
+        source_end: int,
+        source_length: int,
+    ) -> tuple[str, float] | None:
+        draft_words = self._translation_words(draft)
+        verified_words = self._translation_words(verified)
+        if not draft_words or not verified_words:
+            return None
+        draft_text = " ".join(word for word, _, _ in draft_words)
+        draft_set = {word for word, _, _ in draft_words}
+        minimum = max(1, int(len(draft_words) * 0.60))
+        maximum = min(len(verified_words), int(len(draft_words) * 2.2) + 4)
+        source_midpoint = ((source_start + source_end) / 2) / max(1, source_length)
+        best: tuple[float, float, int, int] | None = None
+        for size in range(minimum, maximum + 1):
+            for start in range(0, len(verified_words) - size + 1):
+                end = start + size
+                candidate_text = " ".join(word for word, _, _ in verified_words[start:end])
+                candidate_set = {word for word, _, _ in verified_words[start:end]}
+                ratio = fuzz.ratio(draft_text, candidate_text) / 100
+                token_set = fuzz.token_set_ratio(draft_text, candidate_text) / 100
+                draft_recall = len(draft_set & candidate_set) / max(1, len(draft_set))
+                length_similarity = min(len(draft_words), size) / max(len(draft_words), size)
+                target_midpoint = ((start + end) / 2) / len(verified_words)
+                position = max(0.0, 1.0 - abs(source_midpoint - target_midpoint))
+                start_char = verified_words[start][1]
+                end_char = verified_words[end - 1][2]
+                left_boundary = start == 0 or verified[start_char - 1] in ".!?;:,—–"
+                right_boundary = end == len(verified_words) or verified[end_char:end_char + 1] in ".!?;:,—–"
+                boundary = (int(left_boundary) + int(right_boundary)) / 2
+                internal_breaks = len(re.findall(r"[.!?;]", verified[start_char:end_char]))
+                text_score = (
+                    0.35 * token_set
+                    + 0.30 * ratio
+                    + 0.20 * draft_recall
+                    + 0.15 * length_similarity
+                )
+                score = (
+                    0.80 * text_score
+                    + 0.08 * position
+                    + 0.12 * boundary
+                    - min(0.16, 0.08 * internal_breaks)
+                )
+                if best is None or score > best[0]:
+                    best = (score, text_score, start, end)
+        if best is None or best[1] < 0.48 or best[0] < 0.53:
+            return None
+        _, score, start, end = best
+        start_char = verified_words[start][1]
+        end_char = verified_words[end - 1][2]
+        next_start = verified_words[end][1] if end < len(verified_words) else len(verified)
+        trailing = verified[end_char:next_start]
+        punctuation = re.match(r"(?:\s*\[\s*\d+\s*\])?\s*[.!?;]", trailing)
+        if punctuation:
+            end_char += punctuation.end()
+        excerpt = verified[start_char:end_char]
+        excerpt = self._clean_verified_excerpt(excerpt)
+        return (excerpt, score) if excerpt else None
+
+    def _verified_reference_excerpt(
+        self,
+        item: dict,
+        target_language: str,
+        source_language: str,
+        provider: str,
+        privacy_mode: bool,
+    ) -> str | None:
+        verified = item.get("translations", {}).get(target_language)
+        spoken = item.get("arabic", "")
+        canonical = item.get("canonical_arabic_text") or spoken
+        if not verified or not spoken or not canonical:
+            return None
+        alignment = self._aligned_arabic_span(spoken, canonical)
+        if not alignment:
+            return None
+        source_start, source_end, source_score = alignment
+        spoken_tokens = normalize_arabic(spoken).split()
+        canonical_tokens = normalize_arabic(canonical).split()
+        basmala_tokens = normalize_arabic("بسم الله الرحمن الرحيم").split()
+        if (
+            canonical_tokens[:len(basmala_tokens)] == basmala_tokens
+            and spoken_tokens[:len(basmala_tokens)] != basmala_tokens
+        ):
+            canonical_tokens = canonical_tokens[len(basmala_tokens):]
+        source_length = len(canonical_tokens)
+        source_coverage = (source_end - source_start) / max(1, source_length)
+        if source_coverage >= 0.82 and source_score >= 0.78:
+            excerpt = self._clean_verified_excerpt(verified)
+        else:
+            cache_key = (
+                item.get("kind", ""),
+                item.get("reference", ""),
+                target_language,
+                normalize_arabic(spoken),
+                verified,
+                provider,
+                str(privacy_mode),
+            )
+            with self.reference_excerpt_lock:
+                cache_hit = cache_key in self.reference_excerpt_cache
+                excerpt = self.reference_excerpt_cache.get(cache_key)
+            if not cache_hit:
+                try:
+                    draft, _ = self._translate_general(
+                        spoken,
+                        source_language,
+                        target_language,
+                        provider,
+                        privacy_mode,
+                    )
+                    extracted = self._extract_verified_translation_span(
+                        draft,
+                        verified,
+                        source_start,
+                        source_end,
+                        source_length,
+                    )
+                    excerpt = extracted[0] if extracted else None
+                except RuntimeError:
+                    excerpt = None
+                with self.reference_excerpt_lock:
+                    self.reference_excerpt_cache[cache_key] = excerpt
+        reference_match = item.get("reference_match")
+        if excerpt and reference_match is not None:
+            reference_match.translation_excerpts[target_language] = excerpt
+            source = reference_match.translation_sources.get(target_language, "verified corpus")
+            reference_match.translation_excerpt_sources[target_language] = f"{source} · aligned excerpt"
+        return excerpt
+
     def _translate_reference_aware(
         self,
         text: str,
@@ -320,20 +574,34 @@ class TranslationService:
             translated, selected = self._translate_general(text, source_language, target_language, provider, privacy_mode)
             return translated, selected, False
 
-        ref_payloads = [
-            {
-                "kind": item["kind"],
-                "reference": item["reference"],
-                "excerpt": item["arabic"],
-                "canonical_arabic_text": item["arabic"],
-                "status": item.get("status", "verified"),
-                "translations": item.get("translations", {}),
-            }
-            for item in matches
-            if item["kind"] in {"quran", "hadith"} and target_language in item.get("translations", {})
-        ]
+        ref_payloads = []
+        for item in matches:
+            if item["kind"] not in {"quran", "hadith"}:
+                continue
+            excerpt = self._verified_reference_excerpt(
+                item,
+                target_language,
+                source_language,
+                provider,
+                privacy_mode,
+            )
+            if not excerpt:
+                continue
+            ref_payloads.append(
+                {
+                    "kind": item["kind"],
+                    "reference": item["reference"],
+                    "excerpt": item["arabic"],
+                    "canonical_arabic_text": item.get("canonical_arabic_text") or item["arabic"],
+                    "status": item.get("status", "verified"),
+                    "translations": {target_language: excerpt},
+                }
+            )
         masked_text, placeholder_map = mask_religious_references(text, ref_payloads)
         if placeholder_map:
+            if masked_text.strip() in placeholder_map:
+                replacement = placeholder_map[masked_text.strip()]["translations"][target_language]
+                return replacement, "canonical_local", True
             translated, selected = self._translate_general(
                 masked_text, source_language, target_language, provider, privacy_mode
             )
@@ -365,11 +633,26 @@ class TranslationService:
         privacy_mode: bool,
     ) -> tuple[str, str, bool]:
         located = []
+        occupied: list[tuple[int, int]] = []
         for reference in references_to_preserve:
             excerpt = reference["excerpt"]
-            start = text.find(excerpt)
-            if start >= 0:
-                located.append((start, start + len(excerpt), reference))
+            starts = [match.start() for match in re.finditer(re.escape(excerpt), text)]
+            start = next(
+                (
+                    candidate
+                    for candidate in starts
+                    if not any(
+                        candidate < used_end and candidate + len(excerpt) > used_start
+                        for used_start, used_end in occupied
+                    )
+                ),
+                -1,
+            )
+            if start < 0:
+                continue
+            end = start + len(excerpt)
+            occupied.append((start, end))
+            located.append((start, end, reference))
         located.sort(key=lambda item: item[0])
 
         parts = []
@@ -423,7 +706,8 @@ class TranslationService:
         if provider == "auto":
             cloud_candidates = [
                 name
-                for name in ("deepl", "microsoft", "google", "libretranslate")
+                for name in self.router.CLOUD_ORDER
+                if name != "local"
                 if name in self.router.providers and self.router.providers[name].available()
             ]
             if privacy_mode:
@@ -608,10 +892,28 @@ class TranslationService:
             normalized_text = normalized_text.replace(normalize_arabic(phrase), " ")
         text_tokens = normalized_text.split()
         candidate_tokens = normalize_arabic(matches[0]["arabic"]).split()
+        canonical_tokens = normalize_arabic(
+            matches[0].get("canonical_arabic_text") or matches[0]["arabic"]
+        ).split()
         # A verified corpus translation may replace the utterance only when the
         # reference is the utterance, not when it is embedded in commentary.
-        if len(text_tokens) <= len(candidate_tokens) + 2:
-            return matches[0]["translations"]
+        if (
+            len(text_tokens) <= len(candidate_tokens) + 2
+            and len(candidate_tokens) / max(1, len(canonical_tokens)) >= 0.82
+        ):
+            cleaned = {
+                language: self._clean_verified_excerpt(translation)
+                for language, translation in matches[0]["translations"].items()
+            }
+            reference_match = matches[0].get("reference_match")
+            if reference_match is not None:
+                reference_match.translation_excerpts.update(cleaned)
+                for language in cleaned:
+                    source = reference_match.translation_sources.get(language, "verified corpus")
+                    reference_match.translation_excerpt_sources[language] = (
+                        f"{source} · full verified translation"
+                    )
+            return cleaned
         return {}
 
     def _argos_pairs(self) -> list[str]:
@@ -702,11 +1004,7 @@ class ReferenceService:
             triggers = QURAN_TRIGGERS
         else:
             quote_triggers = HADITH_TRIGGERS[:7]
-            triggers = (
-                quote_triggers
-                if any(normalize_arabic(trigger) in normalized for trigger in quote_triggers)
-                else HADITH_TRIGGERS
-            )
+            triggers = quote_triggers
         trigger_ends = []
         for trigger in triggers:
             normalized_trigger = normalize_arabic(trigger)
@@ -717,7 +1015,7 @@ class ReferenceService:
             tail = self._remove_triggers(normalized[max(trigger_ends):], kind)
             if kind == "hadith" and " قال " in f" {tail} ":
                 quoted = tail.rsplit(" قال ", 1)[-1].strip()
-                if len(quoted.split()) >= 2:
+                if 2 <= len(quoted.split()) <= 6 and len(tail.split()) <= 20:
                     return quoted
             if len(tail.split()) >= 2:
                 return tail
@@ -766,19 +1064,19 @@ class ReferenceService:
             if kind in {"quran", "hadith"}
             else (0.0, 0.0)
         )
-        if kind in {"quran", "hadith"} and window_similarity >= 0.70:
-            candidate_tokens = normalized_candidate.split()
-            query_length = len(normalized_text.split())
-            best_window = max(
-                (
-                    candidate_tokens[start:start + size]
-                    for size in range(max(2, query_length - 1), min(len(candidate_tokens), query_length + 1) + 1)
-                    for start in range(max(1, len(candidate_tokens) - size + 1))
-                ),
-                key=lambda window: SequenceMatcher(None, normalized_text, " ".join(window)).ratio(),
-                default=candidate_tokens,
-            )
-            normalized_candidate = " ".join(best_window)
+        partial_similarity = (
+            fuzz.partial_ratio(normalized_text, normalized_candidate) / 100
+            if kind in {"quran", "hadith"}
+            else 0.0
+        )
+        if kind in {"quran", "hadith"} and max(window_similarity, partial_similarity) >= 0.65:
+            alignment = fuzz.partial_ratio_alignment(normalized_text, normalized_candidate)
+            if alignment and alignment.dest_end > alignment.dest_start:
+                start = normalized_candidate.rfind(" ", 0, alignment.dest_start) + 1
+                end = normalized_candidate.find(" ", alignment.dest_end)
+                if end < 0:
+                    end = len(normalized_candidate)
+                normalized_candidate = normalized_candidate[start:end].strip()
         query_tokens = normalized_text.split()
         candidate_tokens = normalized_candidate.split()
         text_token_set = set(query_tokens)
@@ -787,6 +1085,7 @@ class ReferenceService:
         token_score = len(text_token_set & candidate_token_set) / max(1, denominator)
         sequence_score = max(
             window_similarity,
+            partial_similarity,
             SequenceMatcher(None, normalized_text, normalized_candidate).ratio(),
         )
         word_order = self._word_order_score(query_tokens, candidate_tokens)
@@ -805,6 +1104,8 @@ class ReferenceService:
             )
             if len(query_tokens) >= 5 and sequence_score >= 0.92:
                 score = max(score, 0.83)
+            if len(query_tokens) >= 8 and partial_similarity >= 0.78:
+                score = max(score, min(0.90, 0.70 + 0.20 * partial_similarity))
             return score
         score = min(
             1.0,
@@ -910,9 +1211,30 @@ class ReferenceService:
         matches = []
         quran_query = self._reference_query(text, "quran")
         hadith_query = self._reference_query(text, "hadith")
+        normalized_text = normalize_arabic(text)
+        has_explicit_quran_trigger = any(
+            normalize_arabic(trigger) in normalized_text
+            for trigger in QURAN_TRIGGERS
+        )
+        has_explicit_hadith_trigger = any(
+            normalize_arabic(trigger) in normalized_text
+            for trigger in HADITH_TRIGGERS[:7]
+        )
+        standalone_greeting = normalized_text in {
+            normalize_arabic("السلام عليكم"),
+            normalize_arabic("السلام عليكم ورحمة الله"),
+            normalize_arabic("السلام عليكم ورحمة الله وبركاته"),
+        }
+        search_quran = explicit_kind != "hadith" and not (
+            (has_explicit_hadith_trigger and not has_explicit_quran_trigger)
+            or (standalone_greeting and explicit_kind != "quran")
+        )
+        search_hadith = explicit_kind != "quran" and not (
+            standalone_greeting and explicit_kind != "hadith"
+        )
         quran_tokens = quran_query.split()
         quran_windows = []
-        for size in (2, 3, 4, 6, 9, 12):
+        for size in (12, 9, 6, 4, 3, 2):
             if len(quran_tokens) <= size:
                 continue
             stride = 1 if size <= 4 else max(1, size // 2)
@@ -926,15 +1248,58 @@ class ReferenceService:
             )
         quran_scores = {}
         quran_candidates = {}
+        retrieval_windows = [
+            window
+            for window in quran_windows
+            if len(window.split()) >= 6
+        ]
+        candidate_pool = (
+            self.local_store.search_quran_windows(
+                [quran_query, *retrieval_windows],
+                limit_per_window=12,
+                total_limit=192,
+            )
+            if search_quran
+            else []
+        )
+        normalized_basmala = normalize_arabic("بسم الله الرحمن الرحيم") + " "
+        candidate_features = {
+            candidate.ayah_key: (
+                normalize_arabic(candidate.text_uthmani).removeprefix(normalized_basmala)
+            )
+            for candidate in candidate_pool
+        }
+
+        def candidates_for_window(window: str, limit: int = 6):
+            normalized_window = normalize_arabic(window)
+            window_tokens = set(normalized_window.split())
+            ranked = []
+            for candidate in candidate_pool:
+                comparison_candidate = candidate_features[candidate.ayah_key]
+                candidate_tokens = set(comparison_candidate.split())
+                overlap = len(window_tokens & candidate_tokens) / max(
+                    1, min(len(window_tokens), len(candidate_tokens))
+                )
+                exact = normalized_window in comparison_candidate
+                fuzzy = fuzz.partial_ratio(normalized_window, comparison_candidate) / 100
+                if exact or overlap >= 0.30 or fuzzy >= 0.72:
+                    ranked.append(((exact, max(overlap, fuzzy)), candidate))
+            ranked.sort(key=lambda item: item[0], reverse=True)
+            return [candidate for _, candidate in ranked[:limit]]
+
         candidate_windows = [
-            (quran_query, self.local_store.search_quran(quran_query, limit=8))
+            (quran_query, candidates_for_window(quran_query, limit=16))
         ]
         candidate_windows.extend(
-            (window, self.local_store.search_quran_phrase(window, limit=4))
+            (window, candidates_for_window(window))
             for window in dict.fromkeys(quran_windows)
         )
         for window, candidates in candidate_windows:
-            candidate_count = len(candidates)
+            normalized_window_for_count = normalize_arabic(window)
+            candidate_count = sum(
+                normalized_window_for_count in normalize_arabic(candidate.text_uthmani)
+                for candidate in candidates
+            )
             for ayah in candidates:
                 normalized_window = normalize_arabic(window)
                 normalized_ayah = normalize_arabic(ayah.text_uthmani)
@@ -967,7 +1332,12 @@ class ReferenceService:
                     and coverage >= 0.50
                     and score >= 0.75
                 )
-                reliable = exact_phrase or short_fuzzy or (
+                recall_candidate = (
+                    window_length >= 5
+                    and coverage >= 0.55
+                    and score >= 0.76
+                )
+                reliable = exact_phrase or short_fuzzy or recall_candidate or (
                     overlap >= 5
                     and coverage >= 0.70
                     and score >= 0.82
@@ -996,14 +1366,6 @@ class ReferenceService:
                     translations=self.local_store.quran_translations(ayah.ayah_key),
                     translation_sources=self.local_store.quran_translation_sources(ayah.ayah_key),
                 ))
-        has_explicit_quran_trigger = any(
-            normalize_arabic(trigger) in normalize_arabic(text)
-            for trigger in QURAN_TRIGGERS
-        )
-        has_explicit_hadith_trigger = any(
-            normalize_arabic(trigger) in normalize_arabic(text)
-            for trigger in HADITH_TRIGGERS[:7]
-        )
         quran_matches = [item for item in matches if item.kind == "quran"]
         if not has_explicit_quran_trigger:
             matches = [
@@ -1016,11 +1378,35 @@ class ReferenceService:
                 )
                 / max(
                     1,
-                    len(set(normalize_arabic(item.canonical_arabic_text or item.excerpt).split())),
+                    min(
+                        len(set(quran_query.split())),
+                        len(set(normalize_arabic(item.canonical_arabic_text or item.excerpt).split())),
+                    ),
                 )
-                >= 0.50
+                >= 0.35
             ]
             quran_matches = [item for item in matches if item.kind == "quran"]
+            repeated_phrases: dict[str, list[ReferenceMatch]] = defaultdict(list)
+            for item in quran_matches:
+                canonical = normalize_arabic(item.canonical_arabic_text or item.excerpt)
+                canonical = canonical.removeprefix(normalized_basmala)
+                repeated_phrases[canonical].append(item)
+            ambiguous_keys = {
+                (item.kind, item.reference)
+                for group in repeated_phrases.values()
+                if len(group) >= 3
+                and max(item.confidence for item in group) < 0.85
+                and max(item.confidence for item in group)
+                - min(item.confidence for item in group) < 0.01
+                for item in group
+            }
+            if ambiguous_keys:
+                matches = [
+                    item
+                    for item in matches
+                    if (item.kind, item.reference) not in ambiguous_keys
+                ]
+                quran_matches = [item for item in matches if item.kind == "quran"]
         if quran_matches:
             top_quran_confidence = max(item.confidence for item in quran_matches)
             if top_quran_confidence >= 0.999 and len(quran_tokens) <= 7:
@@ -1046,7 +1432,9 @@ class ReferenceService:
             strong_quran_match or (has_explicit_quran_trigger and matches)
         ):
             return sorted(matches, key=lambda item: item.confidence, reverse=True)[:24]
-        hadith_candidates = self.local_store.search_hadith(hadith_query, limit=8)
+        if not search_hadith:
+            return sorted(matches, key=lambda item: item.confidence, reverse=True)[:24]
+        hadith_candidates = self.local_store.search_hadith(hadith_query, limit=24)
         hadith_scores = [
             (hadith, self.score(hadith_query, hadith.arabic_text, "hadith", asr_confidence))
             for hadith in hadith_candidates
@@ -1063,10 +1451,16 @@ class ReferenceService:
                 query_tokens = set(hadith_query.split())
                 candidate_tokens = set(normalized_hadith.split())
                 candidate_coverage = len(query_tokens & candidate_tokens) / max(1, len(candidate_tokens))
+                partial_similarity = fuzz.partial_ratio(hadith_query, normalized_hadith) / 100
                 direct_quotation = (
                     query_is_canonical_excerpt
                     and len(hadith_query.split()) >= 6
                     and (candidate_coverage >= 0.65 or score - next_score >= 0.03)
+                )
+                fuzzy_quotation = (
+                    len(hadith_query.split()) >= 5
+                    and partial_similarity >= 0.78
+                    and score >= 0.78
                 )
                 hinted_quotation = (
                     explicit_kind == "hadith"
@@ -1074,7 +1468,9 @@ class ReferenceService:
                     and len(hadith_query.split()) >= 4
                     and score - next_score >= 0.05
                 )
-                if not has_explicit_hadith_trigger and not (exact or direct_quotation or hinted_quotation):
+                if not has_explicit_hadith_trigger and not (
+                    exact or direct_quotation or fuzzy_quotation or hinted_quotation
+                ):
                     continue
                 if hadith.source_name == "LK Hadith Corpus (Bukhari gold)" and (exact or query_is_canonical_excerpt):
                     status = "verified"
@@ -1274,9 +1670,14 @@ class ReferenceService:
                 translations=item.get("translations", {}),
             )
             for item in self.find_matches(text, asr_confidence=asr_confidence)
+            if explicit_kind is None or item["kind"] == explicit_kind
         ]
         database = self._detect_local_database(text, asr_confidence, explicit_kind)
-        external = self._search_quran_foundation(text, asr_confidence) + self._search_hadith_external(text)
+        external = []
+        if explicit_kind != "hadith":
+            external.extend(self._search_quran_foundation(text, asr_confidence))
+        if explicit_kind != "quran":
+            external.extend(self._search_hadith_external(text))
         seen = set()
         combined = []
         for item in database + external + local:

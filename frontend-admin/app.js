@@ -35,6 +35,14 @@ const PROVIDER_UNAVAILABLE_MESSAGES = {
   smartcat: "Configure the Smartcat account, API key, and translation profile first",
   nllb: "Install the local NLLB model dependencies first",
 };
+const ASR_NAMES = {
+  auto: "Auto transcription",
+  speechmatics: "Speechmatics Arabic",
+  huggingface: "Hugging Face Whisper",
+  cohere: "Cohere Arabic 2B",
+  whisper: "Local Whisper",
+  gemma: "Local Whisper with Gemma suggestion",
+};
 let lecture = null;
 let segments = [];
 let selected = null;
@@ -292,6 +300,7 @@ function renderDetail() {
     const accepted = r.suggestion_accepted || ["admin_approved", "auto_applied"].includes(r.status);
     const trustedTranslation = hasTrustedReferenceTranslations(r);
     const canonical = r.canonical_arabic_text || r.excerpt;
+    const verifiedExcerpts = Object.entries(r.translation_excerpts || {});
     return `<div class="reference reference-${escapeHtml(r.kind)}">
       <span class="reference-type">${r.kind === "quran" ? "QURAN VERSE" : "HADITH"} · ${accepted ? "accepted" : "suggestion"}</span>
       <strong>${escapeHtml(r.title)} · ${escapeHtml(r.reference)}</strong>
@@ -301,6 +310,7 @@ function renderDetail() {
       </div>
       <small>${Math.round(r.confidence*100)}% match · ${escapeHtml(r.status)} · Source: ${escapeHtml(r.source_name || "local")}</small>
       <small class="reference-trust-note ${trustedTranslation ? "verified" : "unverified"}">${trustedTranslation ? `Verified translation · ${escapeHtml(Object.values(r.translation_sources || {}).join(", "))}` : "Citation can be reviewer-approved; verified translation unavailable"}</small>
+      ${verifiedExcerpts.length ? `<small class="reference-trust-note verified">Aligned verified excerpt: ${verifiedExcerpts.map(([language, value]) => `${escapeHtml(language.toUpperCase())}: ${escapeHtml(value)}`).join(" · ")}</small>` : ""}
     </div>`;
   }).join("");
   const hasCitationSuggestions = selected.references.some(r => r.start_char !== null && r.end_char !== null);
@@ -502,12 +512,18 @@ function syncSessionControls() {
   $("live-correction-provider").value = lecture.transcript_correction_provider || "none";
   $("live-translation-provider").value = lecture.translation_provider;
   $("live-privacy-mode").checked = lecture.privacy_mode;
-  const hostedAsr = lecture.transcription_provider === "huggingface";
+  const hostedAsr = ["huggingface", "speechmatics"].includes(lecture.transcription_provider);
+  const fixedModel = ["cohere", "speechmatics"].includes(lecture.transcription_provider);
   for (const option of $("live-whisper-model").options) {
     option.disabled = hostedAsr && ["medium", "small"].includes(option.value);
   }
+  $("live-whisper-model").disabled = fixedModel;
   $("asr-route-status").textContent = hostedAsr
     ? "Hosted API · audio fragments leave this device"
+    : lecture.transcription_provider === "auto"
+      ? "Chooses the first configured provider in ASR_AUTO_PROVIDER_ORDER"
+      : lecture.transcription_provider === "cohere"
+        ? "Local Arabic-specialized model · audio stays on this device"
     : lecture.transcription_provider === "gemma"
       ? "Local Whisper with a local correction suggestion"
       : "Local processing · audio stays on this device";
@@ -524,11 +540,9 @@ function syncSessionControls() {
   const translationNames = {auto:"Auto",local:"Argos",microsoft:"Microsoft Translator",google:"Google Translate",deepl:"DeepL",libretranslate:"LibreTranslate",smartcat:"Smartcat",nllb:"Meta NLLB-200",hunyuan:"Hunyuan-MT",gemma:"Gemma"};
   const correction = lecture.transcript_correction_provider === "gemma" ? " · Gemma text correction" : "";
   const privacy = lecture.privacy_mode ? " · privacy mode" : "";
-  const transcriptionName = lecture.transcription_provider === "huggingface"
-    ? `Hugging Face Whisper ${lecture.whisper_model}`
-    : lecture.transcription_provider === "gemma"
-      ? "Local Whisper with Gemma suggestion"
-      : `Local Whisper ${lecture.whisper_model}`;
+  const transcriptionName = ["whisper", "huggingface", "gemma"].includes(lecture.transcription_provider)
+    ? `${ASR_NAMES[lecture.transcription_provider]} ${lecture.whisper_model}`
+    : ASR_NAMES[lecture.transcription_provider];
   $("lecture-meta").textContent = `${lecture.speaker} · ${LANGUAGES[lecture.source_language]?.[0]} → ${lecture.languages.map(code => LANGUAGES[code]?.[0] || code).join(", ")} · ${transcriptionName}${correction} · ${translationNames[lecture.translation_provider]}${privacy} · ${lecture.moderator_enabled ? "Moderator review" : "Automatic publishing"}`;
   $("audience-link").href = `/audience?lecture=${lecture.id}`;
   $("download-export").href = `/api/lectures/${lecture.id}/export`;
@@ -539,6 +553,23 @@ function syncSessionControls() {
 async function updateSession(patch) {
   lecture = await request(`/lectures/${lecture.id}`, {method: "PATCH", body: JSON.stringify(patch)});
   syncSessionControls();
+}
+
+async function preloadSelectedAsr() {
+  if (!lecture) return;
+  const form = new FormData();
+  form.append("provider", lecture.transcription_provider);
+  form.append("model", lecture.whisper_model);
+  form.append("lecture_id", lecture.id);
+  $("audio-status").textContent = `Preparing ${ASR_NAMES[lecture.transcription_provider]} now…`;
+  try {
+    const response = await fetch(`${api}/asr/warmup`, {method: "POST", body: form});
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.detail || "Model preparation failed");
+    $("audio-status").textContent = `${ASR_NAMES[payload.provider] || payload.provider} ready · ${(payload.duration_ms / 1000).toFixed(1)}s warmup.`;
+  } catch (error) {
+    $("audio-status").textContent = `Preparation failed: ${error.message}`;
+  }
 }
 
 async function refreshAudioInputs(requestPermission = false) {
@@ -644,8 +675,14 @@ function resetWaveform() {
 
 async function uploadAudio(blob, offsetSeconds = 0) {
   if (!blob.size || blob.size < 1000) return;
+  const container = blob.type.split(";")[0];
+  const extension = {
+    "audio/webm": "webm",
+    "audio/ogg": "ogg",
+    "audio/mp4": "m4a",
+  }[container] || "webm";
   const form = new FormData();
-  form.append("audio", blob, `audio-${Date.now()}.webm`);
+  form.append("audio", blob, `audio-${Date.now()}.${extension}`);
   form.append("offset_seconds", String(offsetSeconds));
   $("audio-status").textContent = "Transcribing the latest audio…";
   const response = await fetch(`${api}/lectures/${lecture.id}/audio/transcribe`, {method: "POST", body: form});
@@ -659,7 +696,11 @@ async function uploadAudio(blob, offsetSeconds = 0) {
     }
   }
   const created = await response.json();
-  $("audio-status").textContent = created.length ? `Created ${created.length} timestamped segment${created.length === 1 ? "" : "s"}.` : "No speech detected. Still listening…";
+  const timing = response.headers.get("Server-Timing") || "";
+  const total = Number(timing.match(/total;dur=([\d.]+)/)?.[1] || 0);
+  const provider = response.headers.get("X-ASR-Provider");
+  const performanceText = total ? ` in ${(total / 1000).toFixed(2)}s${provider ? ` via ${ASR_NAMES[provider] || provider}` : ""}` : "";
+  $("audio-status").textContent = created.length ? `Created ${created.length} timestamped segment${created.length === 1 ? "" : "s"}${performanceText}.` : `No speech detected${performanceText}. Still listening…`;
   $("waveform-status").textContent = created.length
     ? `Transcribed ${created.length} fragment${created.length === 1 ? "" : "s"}; listening continues.`
     : "No clear speech found in that fragment; listening continues.";
@@ -672,13 +713,19 @@ function startCapture() {
   activeCaptureStartedAt = captureStartedAt;
   captureHasSpeech = false;
   manualCutRequested = false;
-  const preferredType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm";
-  const recorder = new MediaRecorder(audioStream, {mimeType: preferredType, audioBitsPerSecond: 128000});
+  const preferredType = [
+    "audio/webm;codecs=opus",
+    "audio/ogg;codecs=opus",
+    "audio/mp4;codecs=mp4a.40.2",
+    "audio/mp4",
+  ].find(type => MediaRecorder.isTypeSupported(type));
+  const recorderOptions = {audioBitsPerSecond: 128000, ...(preferredType ? {mimeType: preferredType} : {})};
+  const recorder = new MediaRecorder(audioStream, recorderOptions);
   mediaRecorder = recorder;
   recorder.ondataavailable = event => {if (event.data.size) chunks.push(event.data);};
   recorder.onstop = () => {
     const shouldUpload = manualCutRequested || captureHasSpeech;
-    const blob = new Blob(chunks, {type: "audio/webm"});
+    const blob = new Blob(chunks, {type: recorder.mimeType || preferredType || "application/octet-stream"});
     const offset = Math.max(0, (captureStartedAt - listeningStartedAt) / 1000);
     if (listening) startCapture();
     if (shouldUpload && blob.size > 1000) {
@@ -771,11 +818,6 @@ async function toggleListening() {
     syncSegmentationControls();
     startCapture();
     startVoiceActivityDetection();
-    if (lecture.transcription_provider !== "huggingface") {
-      const warmup = new FormData();
-      warmup.append("model", lecture.whisper_model);
-      fetch(`${api}/whisper/warmup`, {method: "POST", body: warmup}).catch(() => {});
-    }
   } catch (error) {
     $("audio-status").textContent = error.name === "NotAllowedError"
       ? "Microphone permission denied. Allow microphone access in the browser, then try again."
@@ -807,11 +849,13 @@ $("lecture-form").onsubmit = async (event) => {
   $("setup").classList.add("hidden"); $("studio").classList.remove("hidden");
   $("lecture-title").textContent=lecture.title;
   history.replaceState({}, "", `/?lecture=${lecture.id}`);
-  syncSessionControls(); connect(); await refreshAudioInputs(false);
+  syncSessionControls(); connect(); preloadSelectedAsr(); await refreshAudioInputs(false);
 };
 
 function syncSetupAsrControls() {
-  const hosted = $("transcription-provider").value === "huggingface";
+  const provider = $("transcription-provider").value;
+  const hosted = ["huggingface", "speechmatics"].includes(provider);
+  $("whisper-model").disabled = ["cohere", "speechmatics"].includes(provider);
   for (const option of $("whisper-model").options) {
     option.disabled = hosted && ["medium", "small"].includes(option.value);
   }
@@ -847,33 +891,47 @@ $("reference-threshold").oninput = event => {
 $("live-source-language").onchange = event => updateSession({source_language: event.target.value});
 $("live-target-language").onchange = event => updateSession({languages: [event.target.value]});
 $("live-privacy-mode").onchange = async event => {
-  if (event.target.checked && lecture.transcription_provider === "huggingface") {
+  if (event.target.checked && ["huggingface", "speechmatics"].includes(lecture.transcription_provider)) {
     event.target.checked = false;
     toast("Choose Local Whisper before enabling Privacy mode");
     return;
   }
   await updateSession({privacy_mode: event.target.checked});
 };
-$("live-whisper-model").onchange = event => {
-  updateSession({whisper_model: event.target.value});
-  $("audio-status").textContent = `Whisper ${event.target.value} selected. The first chunk may take longer while it loads.`;
+$("live-whisper-model").onchange = async event => {
+  await updateSession({whisper_model: event.target.value});
+  preloadSelectedAsr();
 };
 $("live-transcription-provider").onchange = async event => {
-  if (event.target.value === "huggingface") {
+  const requestedProvider = event.target.value;
+  if (["huggingface", "speechmatics"].includes(requestedProvider)) {
     if (lecture.privacy_mode) {
       event.target.value = lecture.transcription_provider;
       toast("Turn off Privacy mode before using hosted transcription");
       return;
     }
     const health = await fetch("/health").then(response => response.json());
-    if (!health.huggingface_whisper.available) {
+    const providerAvailable = requestedProvider === "huggingface"
+      ? health.huggingface_whisper.available
+      : health.speechmatics.available;
+    if (!providerAvailable) {
       event.target.value = lecture.transcription_provider;
-      toast("Configure an HF token with Inference Providers permission first");
+      toast(requestedProvider === "huggingface"
+        ? "Configure an HF token with Inference Providers permission first"
+        : "Configure SPEECHMATICS_API_KEY first");
       return;
     }
-    if (["medium", "small"].includes(lecture.whisper_model)) {
+    if (requestedProvider === "huggingface" && ["medium", "small"].includes(lecture.whisper_model)) {
       await updateSession({transcription_provider: "huggingface", whisper_model: "large-v3"});
       $("audio-status").textContent = "Hugging Face Whisper Large v3 selected. Audio fragments will be processed remotely.";
+      return;
+    }
+  }
+  if (requestedProvider === "cohere") {
+    const health = await fetch("/health").then(response => response.json());
+    if (!health.cohere_arabic.configured) {
+      event.target.value = lecture.transcription_provider;
+      toast(health.cohere_arabic.reason || "Cohere Arabic is not configured");
       return;
     }
   }
@@ -885,10 +943,8 @@ $("live-transcription-provider").onchange = async event => {
       return;
     }
   }
-  await updateSession({transcription_provider: event.target.value});
-  $("audio-status").textContent = event.target.value === "huggingface"
-    ? "Hugging Face Whisper selected. Audio fragments will be processed remotely."
-    : "Local Whisper selected. The first chunk may take longer while the model loads.";
+  await updateSession({transcription_provider: requestedProvider});
+  preloadSelectedAsr();
 };
 $("live-correction-provider").onchange = async event => {
   if (event.target.value === "gemma") {

@@ -6,15 +6,30 @@ from zipfile import ZipFile
 import pytest
 from fastapi.testclient import TestClient
 
-from app.asr import huggingface_whisper
+from app.asr import cohere_arabic, huggingface_whisper, speechmatics
 from app.evaluation import asr_metrics, reference_metrics, translation_metrics
 from app.main import app, build_correction_context
 from app.references import LocalReferenceStore
 from app.schemas import ReferenceMatch
 from app.services import asr_router, gemma_audio, normalize_arabic, references, store, translator, whisper
+from app.translation.masking import replace_placeholders
 
 
 client = TestClient(app)
+
+
+def test_verified_placeholder_does_not_duplicate_cloud_punctuation():
+    replaced = replace_placeholders(
+        "God said [QURAN_REF_2_255], and continued.",
+        {
+            "[QURAN_REF_2_255]": {
+                "translations": {"en": "Neither drowsiness overtakes Him nor sleep."}
+            }
+        },
+        "en",
+    )
+
+    assert replaced == "God said Neither drowsiness overtakes Him nor sleep. and continued."
 
 
 def test_live_review_flow():
@@ -58,7 +73,7 @@ def test_no_moderator_publishes_immediately():
 
 def test_common_greeting_is_not_mislabeled_as_hadith():
     greeting = "السلام عليكم ورحمة الله وبركاته"
-    assert not any(match.kind == "hadith" for match in references.detect(greeting))
+    assert references.detect(greeting) == []
 
     lecture = client.post(
         "/api/lectures",
@@ -174,10 +189,15 @@ def test_audio_transcription_creates_segment(monkeypatch):
         files={"audio": ("sample.webm", b"fake-audio-content", "audio/webm")},
     )
     assert response.status_code == 200
+    assert "transcription;dur=" in response.headers["server-timing"]
+    assert response.headers["x-asr-provider"] == "whisper"
     assert response.json()[0]["arabic_text"] == "السلام عليكم"
     assert response.json()[0]["status"] == "published"
     assert response.json()[0]["translations"][0]["text"].rstrip(".") == "Peace be upon you"
     assert response.json()[0]["start_seconds"] == 1.2
+    performance = client.get("/api/performance").json()
+    assert performance["transcribe:whisper"]["samples"] >= 1
+    assert performance["transcribe:whisper"]["stages_ms"]["transcription"]["avg"] >= 0
 
     export = client.get(f"/api/lectures/{lecture['id']}/export")
     assert export.status_code == 200
@@ -248,6 +268,58 @@ def test_huggingface_audio_transcription_routes_to_hosted_service(monkeypatch):
     assert response.json()[0]["asr_model"] == "huggingface:openai/whisper-large-v3"
 
 
+def test_auto_transcription_falls_back_when_speechmatics_request_fails(monkeypatch):
+    monkeypatch.setenv(
+        "ASR_AUTO_PROVIDER_ORDER",
+        "speechmatics,huggingface,cohere,whisper",
+    )
+    monkeypatch.setattr(speechmatics, "status", lambda: {"available": True})
+    monkeypatch.setattr(huggingface_whisper, "status", lambda: {"available": False})
+    monkeypatch.setattr(cohere_arabic, "status", lambda: {"configured": False})
+    monkeypatch.setattr(whisper, "status", lambda: {"available": True})
+    monkeypatch.setattr(
+        speechmatics,
+        "transcribe",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("temporary cloud failure")),
+    )
+    monkeypatch.setattr(
+        whisper,
+        "transcribe",
+        lambda *args: {
+            "text": "السلام عليكم",
+            "language": "ar",
+            "confidence": 0.91,
+            "segments": [
+                {
+                    "text": "السلام عليكم",
+                    "start": 0.0,
+                    "end": 1.0,
+                    "confidence": 0.91,
+                }
+            ],
+        },
+    )
+    lecture = client.post(
+        "/api/lectures",
+        json={
+            "title": "Automatic ASR Fallback",
+            "speaker": "Imam Omar",
+            "languages": ["en"],
+            "moderator_enabled": False,
+            "transcription_provider": "auto",
+        },
+    ).json()
+
+    response = client.post(
+        f"/api/lectures/{lecture['id']}/audio/transcribe",
+        files={"audio": ("sample.wav", b"fake-audio-content", "audio/wav")},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["x-asr-provider"] == "whisper"
+    assert response.json()[0]["arabic_text"] == "السلام عليكم"
+
+
 def test_privacy_mode_rejects_huggingface_audio_transcription(monkeypatch):
     response = client.post(
         "/api/lectures",
@@ -305,6 +377,141 @@ def test_audio_transcription_uses_recent_lecture_context(monkeypatch):
     )
     assert response.status_code == 200
     assert "قال الله تعالى" in received["prompt"]
+
+
+def test_selected_local_model_can_be_warmed_before_listening(monkeypatch):
+    loaded = []
+    monkeypatch.setattr(whisper, "load_model", lambda model: loaded.append(model))
+
+    response = client.post(
+        "/api/asr/warmup",
+        data={"provider": "whisper", "model": "small"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["loaded"] is True
+    assert loaded == ["small"]
+
+
+def test_segment_creation_runs_reference_detection_once(monkeypatch):
+    lecture = client.post(
+        "/api/lectures",
+        json={"title": "Single Citation Pass", "speaker": "Imam Omar", "languages": ["en"]},
+    ).json()
+    calls = 0
+    original = references.detect
+
+    def counted_detect(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(references, "detect", counted_detect)
+    response = client.post(
+        f"/api/lectures/{lecture['id']}/segments",
+        json={"arabic_text": "قال الله تعالى إن مع العسر يسرا"},
+    )
+
+    assert response.status_code == 201
+    assert calls == 1
+
+
+def test_quran_detection_uses_one_indexed_candidate_lookup(monkeypatch):
+    calls = 0
+    original = references.local_store.search_quran_windows
+
+    def counted_search(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(references.local_store, "search_quran_windows", counted_search)
+    monkeypatch.setattr(
+        references.local_store,
+        "search_quran_phrase",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("sliding windows must not open separate SQLite searches")
+        ),
+    )
+    text = (
+        "قال تعالى شهد الله أنه لا إله إلا هو والملائكة وأولو العلم "
+        "ثم قال إنما يخشى الله من عباده العلماء"
+    )
+
+    found = {match.reference for match in references.detect(text) if match.kind == "quran"}
+
+    assert {"3:18", "35:28"} <= found
+    assert calls == 1
+
+
+def test_recall_first_detection_finds_three_partial_quran_quotes():
+    text = (
+        "ربنا فاغفر لنا ذنوبنا وكفر عنا سيئاتنا وتوفنا مع الأبرار "
+        "ربنا آتنا في الدنيا حسنة وفي الآخرة حسنة وقنا عذاب النار "
+        "رب اجعل هذا بلدا آمنا وارزق أهله من الثمرات من آمن منهم بالله واليوم الآخر"
+    )
+
+    found = {match.reference for match in references.detect(text) if match.kind == "quran"}
+
+    assert {"3:193", "2:201", "2:126"} <= found
+
+
+@pytest.mark.parametrize(
+    ("text", "reference"),
+    [
+        ("لا تأخذه سنة ولا نوم", "2:255"),
+        ("لا يكلف الله نفسا إلا وسعها", "2:286"),
+        ("ومن يتق الله يجعل له مخرجا", "65:2"),
+    ],
+)
+def test_recall_first_detection_finds_short_quotes_from_long_verses(text, reference):
+    found = {match.reference for match in references.detect(text) if match.kind == "quran"}
+
+    assert reference in found
+
+
+def test_recall_first_detection_finds_long_hadith_excerpt_without_source_marker():
+    text = (
+        "وقال له اقرأ فقال عليه الصلاة والسلام ما أنا بقارئ فأخذه فغطه حتى بلغ منه الجهد "
+        "ثم أرسله فقال له اقرأ فقال ما أنا بقارئ فأخذه فغطه حتى بلغ منه الجهد "
+        "ثم أرسله فقال اقرأ قال ما أنا بقارئ"
+    )
+
+    found = {match.reference for match in references.detect(text) if match.kind == "hadith"}
+
+    assert {"Bukhari 3", "Sahih al-Bukhari 3"} & found
+
+
+def test_publish_best_reuses_complete_canonical_translation(monkeypatch):
+    lecture = client.post(
+        "/api/lectures",
+        json={"title": "Fast Citation Publish", "speaker": "Imam Omar", "languages": ["en"]},
+    ).json()
+    segment = client.post(
+        f"/api/lectures/{lecture['id']}/segments",
+        json={"arabic_text": "قال الله تعالى إن مع العسر يسرا"},
+    ).json()
+    canonical = next(
+        reference["translations"]["en"]
+        for reference in segment["references"]
+        if reference["source_name"] == "Tanzil"
+    )
+    assert canonical in segment["translations"][0]["text"]
+    monkeypatch.setattr(
+        translator,
+        "translate_with_references",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("a complete canonical translation must not run twice")
+        ),
+    )
+
+    response = client.post(
+        f"/api/lectures/{lecture['id']}/segments/{segment['id']}/references/publish-best"
+    )
+
+    assert response.status_code == 200
+    assert "translation;dur=" in response.headers["server-timing"]
+    assert canonical in response.json()["translations"][0]["text"]
 
 
 def test_google_provider_requires_server_key(monkeypatch):
@@ -690,7 +897,7 @@ def test_reviewer_publishes_best_non_overlapping_citations_for_multiple_verses(m
     assert all(item["status"] == "admin_approved" for item in updated["references"])
     for item in updated["references"]:
         if item["kind"] == "quran":
-            assert item["translations"]["en"] in updated["translations"][0]["text"]
+            assert item["translation_excerpts"]["en"] in updated["translations"][0]["text"]
 
 
 def test_detection_keeps_four_short_consecutive_verses():
@@ -763,12 +970,27 @@ def test_local_gemma_translation_uses_local_generator(monkeypatch):
 
 
 def test_auto_translation_prefers_microsoft_when_configured(monkeypatch):
+    monkeypatch.setattr(translator.router.providers["deepl"], "available", lambda: False)
     provider = translator.router.providers["microsoft"]
     monkeypatch.setattr(provider, "available", lambda: True)
     monkeypatch.setattr(provider, "translate", lambda request: f"MS: {request.text}")
     result = translator.translate("هذا اختبار", ["en"], "ar", "auto")
     assert result[0].text == "MS: هذا اختبار"
     assert result[0].provider == "microsoft"
+
+
+def test_auto_translation_prefers_deepl_when_multiple_clouds_are_available(monkeypatch):
+    deepl = translator.router.providers["deepl"]
+    microsoft = translator.router.providers["microsoft"]
+    monkeypatch.setattr(deepl, "available", lambda: True)
+    monkeypatch.setattr(deepl, "translate", lambda request: f"DEEPL: {request.text}")
+    monkeypatch.setattr(microsoft, "available", lambda: True)
+    monkeypatch.setattr(microsoft, "translate", lambda request: f"MS: {request.text}")
+
+    result = translator.translate("هذا اختبار", ["en"], "ar", "auto")
+
+    assert result[0].text == "DEEPL: هذا اختبار"
+    assert result[0].provider == "deepl"
 
 
 def test_privacy_mode_routes_auto_translation_to_local_nllb(monkeypatch):
@@ -812,6 +1034,84 @@ def test_translation_masks_exact_verified_religious_reference(monkeypatch):
     assert references.local_store.quran_translations("94:6")["en"] in result[0].text
     assert "MT:" in result[0].text
     assert result[0].used_placeholders is True
+
+
+def test_partial_quran_quote_uses_only_aligned_verified_translation(monkeypatch):
+    spoken = "لا تأخذه سنة ولا نوم"
+    canonical = (
+        "اللَّهُ لَا إِلَهَ إِلَّا هُوَ الْحَيُّ الْقَيُّومُ لَا تَأْخُذُهُ سِنَةٌ وَلَا نَوْمٌ "
+        "لَهُ مَا فِي السَّمَاوَاتِ وَمَا فِي الْأَرْضِ"
+    )
+    verified = (
+        "Allāh - there is no deity except Him, the Ever-Living, the Self-Sustaining. "
+        "Neither drowsiness overtakes Him nor sleep. To Him belongs whatever is in the heavens "
+        "and whatever is on the earth."
+    )
+    reference = ReferenceMatch(
+        kind="quran",
+        title="Qur'an",
+        reference="2:255",
+        confidence=0.99,
+        excerpt=canonical,
+        canonical_arabic_text=canonical,
+        detected_text=spoken,
+        start_char=0,
+        end_char=len(spoken),
+        source_name="Tanzil",
+        translation_sources={"en": "QuranEnc.com · test"},
+        translations={"en": verified},
+    )
+    translator.reference_excerpt_cache.clear()
+
+    def translate_phrase(text, source, target, provider, privacy):
+        assert text == spoken
+        return "Neither sleep nor wakefulness can take it away", "deepl"
+
+    monkeypatch.setattr(translator, "_translate_general", translate_phrase)
+
+    result = translator.translate_with_reference(
+        spoken, ["en"], reference, "ar", "deepl", False
+    )[0]
+
+    assert result.text == "Neither drowsiness overtakes Him nor sleep."
+    assert result.text != verified
+    assert result.provider == "canonical_local"
+    assert result.used_placeholders is True
+    assert reference.translation_excerpts["en"] == result.text
+    assert reference.translation_excerpt_sources["en"].endswith("aligned excerpt")
+
+
+def test_full_quran_quote_keeps_complete_verified_translation(monkeypatch):
+    canonical = "إن مع العسر يسرا"
+    verified = "Indeed, with hardship comes ease.[98]"
+    reference = ReferenceMatch(
+        kind="quran",
+        title="Qur'an",
+        reference="94:6",
+        confidence=1.0,
+        excerpt=canonical,
+        canonical_arabic_text=canonical,
+        detected_text=canonical,
+        start_char=0,
+        end_char=len(canonical),
+        source_name="Tanzil",
+        translation_sources={"en": "QuranEnc.com · test"},
+        translations={"en": verified},
+    )
+    monkeypatch.setattr(
+        translator,
+        "_translate_general",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("complete verified verses do not need machine alignment")
+        ),
+    )
+
+    result = translator.translate_with_reference(canonical, ["en"], reference)[0]
+
+    assert result.text == "Indeed, with hardship comes ease."
+    assert reference.translation_excerpts["en"] == result.text
+    assert reference.translation_excerpt_sources["en"].endswith("full verified translation")
+    assert result.provider == "canonical_local"
 
 
 def test_gemma_assisted_transcription_keeps_suggestion_separate(monkeypatch):
