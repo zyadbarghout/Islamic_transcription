@@ -1220,7 +1220,15 @@ async def audio_socket(
                     live_runtime.relay.publish(gap_event.model_dump(mode="json"))
                 )
             try:
-                accepted_seq = await stream.push(seq, pcm)
+                accepted_seq = await stream.push(
+                    seq,
+                    pcm,
+                    packet_start_sample=(
+                        max(0, round(timestamp_ms * 16))
+                        if flags & 4
+                        else None
+                    ),
+                )
             except RuntimeError as exc:
                 await websocket.send_json(
                     {

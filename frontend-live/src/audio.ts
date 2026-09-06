@@ -390,12 +390,18 @@ async function startNodeAudioCapture({
       }
     }
     const pcm = new Uint8Array(message.data.pcm);
-    capturedSamples += pcm.byteLength / 2;
+    const packetSamples = pcm.byteLength / 2;
+    const packetStartSample = sampleOrigin + capturedSamples;
+    capturedSamples += packetSamples;
     const envelope = new ArrayBuffer(13 + pcm.byteLength);
     const view = new DataView(envelope);
     view.setUint32(0, seq, true);
-    view.setFloat64(4, performance.now(), true);
-    view.setUint8(12, gapPending ? 2 : 0);
+    // Bit 2 declares that this timestamp is the absolute session-audio clock,
+    // rather than the historical page performance clock. The server can then
+    // preserve real reconnect gaps instead of compressing them out of ASR and
+    // subtitle timing.
+    view.setFloat64(4, packetStartSample / 16, true);
+    view.setUint8(12, (gapPending ? 2 : 0) | 4);
     gapPending = false;
     new Uint8Array(envelope, 13).set(pcm);
     pending.set(seq, envelope);
@@ -404,7 +410,10 @@ async function startNodeAudioCapture({
       if (oldest !== undefined) pending.delete(oldest);
       gapPending = true;
       const firstRetained = pending.values().next().value as ArrayBuffer | undefined;
-      if (firstRetained) new DataView(firstRetained).setUint8(12, 2);
+      if (firstRetained) {
+        const retainedView = new DataView(firstRetained);
+        retainedView.setUint8(12, retainedView.getUint8(12) | 2);
+      }
       onStatus("Audio gap · the reconnect buffer overflowed");
     }
     if (socket.readyState === WebSocket.OPEN) socket.send(envelope);

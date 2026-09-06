@@ -343,6 +343,8 @@ class AsrSelectionPolicy:
         use_cohere = (
             not critical_loss
             and not sacred_regression
+            and not excessive_expansion
+            and not opening_anchor_conflict
             and (not substantial_omission or sacred_override)
             and advantage >= threshold
         )

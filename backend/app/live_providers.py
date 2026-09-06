@@ -23,9 +23,11 @@ from uuid import uuid4
 import httpx
 from websockets.asyncio.client import connect as websocket_connect
 
+from .asr_selection import AsrSelectionPolicy
 from .live_models import (
     AsrCandidate,
     EngineHypothesis,
+    LiveSegment,
     LiveSession,
     StableAsrToken,
     TargetLocale,
@@ -2596,6 +2598,7 @@ class AdaptiveLocalSpeechSession:
         self.recovery_client = recovery_client
         self.secondary_recovery_client = secondary_recovery_client
         self.callbacks = callbacks
+        self.asr_selector = AsrSelectionPolicy()
         self.semantic_completion_probe = semantic_completion_probe
         self.semantic_continuation_probe = semantic_continuation_probe
         self.buffer = bytearray()
@@ -2689,11 +2692,11 @@ class AdaptiveLocalSpeechSession:
             float(os.getenv("VAD_STREAM_STALL_SECONDS", "2.5")),
         )
         self.semantic_soft_tokens = max(
-            24, int(os.getenv("SEMANTIC_SOFT_TOKENS", "36"))
+            24, int(os.getenv("SEMANTIC_SOFT_TOKENS", "32"))
         )
         self.semantic_max_tokens = max(
             self.semantic_soft_tokens + 12,
-            int(os.getenv("SEMANTIC_MAX_TOKENS", "64")),
+            int(os.getenv("SEMANTIC_MAX_TOKENS", "52")),
         )
         self.emergency_buffer_seconds = max(
             30.0,
@@ -4288,13 +4291,28 @@ class AdaptiveLocalSpeechSession:
                 for failure in failures
             ]
         uncertainty: list[str] = []
+        candidate_decision = None
         if isinstance(whisper, EngineHypothesis) and isinstance(
             cohere, EngineHypothesis
         ):
-            uncertainty = self._asr_disagreement_reasons(
-                whisper.text,
-                cohere.text,
+            baseline = LiveSegment(
+                session_id=self.session.id,
+                arabic_text=whisper.text,
+                asr_provider=whisper.provider,
+                start_seconds=whisper.start_seconds,
+                end_seconds=max(whisper.end_seconds, 0.1),
             )
+            candidate_decision = self.asr_selector.choose_candidate(
+                baseline,
+                cohere.text,
+                risk_score=0.6,
+            )
+            selected = cohere if candidate_decision.use_cohere else whisper
+            if candidate_decision.hold:
+                uncertainty = self._asr_disagreement_reasons(
+                    whisper.text,
+                    cohere.text,
+                ) or ["asr_engine_disagreement"]
         candidates = [
             AsrCandidate(
                 provider=result.provider,

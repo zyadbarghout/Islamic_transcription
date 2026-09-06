@@ -33,8 +33,28 @@ _DEPENDENT_WORDS = {
     "لان",
     "لكن",
     "ما",
+    "فان",
+    "وان",
     "متى",
     "من",
+    "كل",
+    "وكل",
+    "فكل",
+    "اذا",
+    "اذ",
+    "لو",
+    "لما",
+    "قبل",
+    "بعد",
+    "بين",
+    "دون",
+    "غير",
+    "مثل",
+    "جاعل",
+    "ذو",
+    "ذي",
+    "ذات",
+    "اولي",
     "ولا",
     "يا",
     "الامام",
@@ -161,6 +181,8 @@ _LIKELY_CONTINUATION_PATTERNS = (
     re.compile(r"نحمده(?:\s+ونستعينه)(?:\s+ونستغفره)?$"),
     re.compile(r"ونعوذ\s+بالله$"),
     re.compile(r"من\s+يهده\s+الله\s+فلا\s+مضل\s+له$"),
+    re.compile(r"وكل\s+محدثه\s+بدعه$"),
+    re.compile(r"وكل\s+بدعه\s+ضلاله$"),
     # Common Quran openings that are syntactically well-formed prefixes but
     # normally continue into a predicate, qualification, or paired command.
     re.compile(r"يا\s+ايها\s+الذين\s+امنوا\s+اتقوا\s+الله$"),
@@ -577,10 +599,10 @@ def score_boundary(
         )
 
     kind: BoundaryKind = "natural"
-    if token_count >= 36 and score >= 0.64:
+    if token_count >= 32 and score >= 0.64:
         kind = "soft"
         reasons.append("long_unit_best_break")
-    elif token_count >= 64:
+    elif token_count >= 52:
         kind = "soft"
         score = max(score, 0.56)
         reasons.append("long_unit_best_available_break")

@@ -22,6 +22,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi.concurrency import run_in_threadpool
 
+from .audio_coverage import AudioCoverageLedger
 from .asr_selection import AsrSelectionPolicy, trim_previous_verification_overlap
 from .caption_outputs import CaptionOutputs, source_key
 from .caption_boundaries import choose_caption_boundaries
@@ -505,13 +506,17 @@ class LivePipeline:
         self._latest_speech_started: dict[UUID, float] = {}
         self._latest_speech_ended: dict[UUID, float] = {}
         self._sessions_with_audio_gap: set[UUID] = set()
+        # Sample ranges are the authority for whether submitted model audio
+        # actually covers a caption. This is content-free and survives capture
+        # reconnects while every PCM owner remains transient and bounded.
+        self._audio_coverage: dict[UUID, AudioCoverageLedger] = {}
         self._last_partial_event_at: dict[tuple[UUID, str], float] = {}
         self.semantic_soft_tokens = max(
-            24, int(os.getenv("SEMANTIC_SOFT_TOKENS", "36"))
+            24, int(os.getenv("SEMANTIC_SOFT_TOKENS", "32"))
         )
         self.semantic_max_tokens = max(
             self.semantic_soft_tokens + 12,
-            int(os.getenv("SEMANTIC_MAX_TOKENS", "64")),
+            int(os.getenv("SEMANTIC_MAX_TOKENS", "52")),
         )
         self.semantic_natural_min_tokens = max(
             10, int(os.getenv("SEMANTIC_NATURAL_MIN_TOKENS", "16"))
@@ -801,6 +806,18 @@ class LivePipeline:
     def mark_audio_gap(self, session_id: UUID) -> None:
         self._sessions_with_audio_gap.add(session_id)
 
+    def audio_coverage_ledger(
+        self,
+        session_id: UUID,
+        *,
+        origin_sample: int = 0,
+    ) -> AudioCoverageLedger:
+        ledger = self._audio_coverage.get(session_id)
+        if ledger is None:
+            ledger = AudioCoverageLedger(origin_sample)
+            self._audio_coverage[session_id] = ledger
+        return ledger
+
     def _detect_references_bounded(
         self,
         text: str,
@@ -814,7 +831,18 @@ class LivePipeline:
             return detector(text, confidence)
         corpus_path = getattr(references.local_store, "db_path", None)
         corpus_version = corpus_path.stat().st_mtime_ns if corpus_path and corpus_path.exists() else 0
-        key = (text, corpus_version, deadline_seconds < 0.1)
+        # Results contain source-text character offsets, so the exact source
+        # remains part of the key.  The other inputs also affect acceptance
+        # and must not accidentally reuse a result produced under a looser
+        # confidence/budget policy.
+        key = (
+            text,
+            corpus_version,
+            round(max(0.0, min(1.0, confidence)), 2),
+            "critical" if deadline_seconds < 0.1 else "standard",
+            bool(allow_internal_gap_recovery),
+            internal_gap_after_token,
+        )
         with self._reference_cache_lock:
             cached = self._reference_cache.get(key)
         if cached is not None:
@@ -2093,6 +2121,7 @@ class LivePipeline:
         self._latest_speech_started.pop(session_id, None)
         self._latest_speech_ended.pop(session_id, None)
         self._sessions_with_audio_gap.discard(session_id)
+        self._audio_coverage.pop(session_id, None)
         for key in [key for key in self._last_partial_event_at if key[0] == session_id]:
             self._last_partial_event_at.pop(key, None)
         segment_ids = {segment.id for segment in self.store.segments(session_id)}
@@ -4609,14 +4638,14 @@ class LivePipeline:
         )
         audio = self._semantic_audio.pop(segment.id, None)
         audio_start = self._semantic_audio_start_seconds.pop(segment.id, None)
-        if (
-            segment.stage_timings_ms.get("cohere_checkpoint_count", 0)
-            and segment.verification_status != "timed_out"
-        ):
+        if segment.stage_timings_ms.get("cohere_checkpoint_count", 0):
             if audio is not None:
                 self._erase_audio(audio)
-            # Reuse the verified subparts. Re-decoding the whole semantic unit
-            # here caused the late second rewrite the reviewer could not inspect.
+            # Reuse the independently verified checkpoint text, including its
+            # explicit timed-out state. Re-decoding the complete semantic unit
+            # would repeat already verified audio, delay translation, and cause
+            # exactly the late last-millisecond rewrite the reviewer cannot
+            # safely inspect. A missed checkpoint remains visibly unverified.
             self._publish_verification(segment, similarity=None, changed=False)
             return segment, False
         if audio is None:
@@ -7536,6 +7565,7 @@ class LiveAudioStream:
         seq: int
         pcm: bytearray
         start_sample: int
+        gap_before_samples: int = 0
         dropped: bool = False
 
     def __init__(
@@ -7556,6 +7586,13 @@ class LiveAudioStream:
         self.connection_generation = 0
         self.timeline_origin_seconds = max(0.0, timeline_origin_seconds)
         self._engine_time_offset = self.timeline_origin_seconds
+        self._timeline_cursor_sample = round(self.timeline_origin_seconds * 16_000)
+        self._pending_gap_samples = 0
+        self._nominal_packet_samples = 1_600
+        self.coverage = self.pipeline.audio_coverage_ledger(
+            self.session.id,
+            origin_sample=self._timeline_cursor_sample,
+        )
         self.engine = None
         self.ring: deque[LiveAudioStream.Packet] = deque()
         self._ring_bytes = 0
@@ -7572,7 +7609,7 @@ class LiveAudioStream:
         self._accepting = True
         self._retired = False
         self.last_seq: int | None = None
-        self._reorder: dict[int, bytearray] = {}
+        self._reorder: dict[int, tuple[bytearray, int | None]] = {}
         self._packet_lock = asyncio.Lock()
         self._gap_task: asyncio.Task | None = None
         self.reorder_window_packets = 20
@@ -7587,6 +7624,9 @@ class LiveAudioStream:
         self._recovery_requested = False
         self._recovery_attempts = 0
         self._recovery_using_backup = False
+        self._primary_probe_task: asyncio.Task | None = None
+        self._primary_retry_after = 0.0
+        self._prefer_primary_once = False
 
     @property
     def buffered_seconds(self) -> float:
@@ -7608,13 +7648,12 @@ class LiveAudioStream:
             "last_committed_seq": self._committed_seq,
             "capture_generation": self.capture_generation,
             "timeline_end_seconds": self.timeline_end_seconds,
+            **self.coverage.summary().as_dict(),
         }
 
     @property
     def timeline_end_seconds(self) -> float:
-        return self.timeline_origin_seconds + (
-            self._accepted_bytes / self.bytes_per_second
-        )
+        return self._timeline_cursor_sample / 16_000
 
     async def start(self) -> None:
         callbacks = SpeechSessionCallbacks(
@@ -7639,7 +7678,13 @@ class LiveAudioStream:
         if getattr(self.engine, "final_client", None) is not None:
             await self._recovered("cohere_finalizer", force=True)
 
-    async def push(self, seq: int, pcm: bytes) -> int:
+    async def push(
+        self,
+        seq: int,
+        pcm: bytes,
+        *,
+        packet_start_sample: int | None = None,
+    ) -> int:
         """Accept a sequenced packet and return the cumulative accepted seq."""
         if not self._accepting:
             raise RuntimeError("Capture has been replaced or stopped")
@@ -7651,7 +7696,10 @@ class LiveAudioStream:
                 return self.last_seq
             expected = seq if self.last_seq is None else self.last_seq + 1
             if seq > expected:
-                self._reorder.setdefault(seq, bytearray(pcm))
+                self._reorder.setdefault(
+                    seq,
+                    (bytearray(pcm), packet_start_sample),
+                )
                 if seq - expected > self.reorder_window_packets:
                     self._commit_real_gap_locked(expected)
                 elif self._gap_task is None or self._gap_task.done():
@@ -7659,25 +7707,84 @@ class LiveAudioStream:
                         self._resolve_reorder_gap(expected)
                     )
                 return self.last_seq if self.last_seq is not None else -1
-            self._accept_packet_locked(seq, pcm)
+            self._accept_packet_locked(
+                seq,
+                pcm,
+                packet_start_sample=packet_start_sample,
+            )
             self._drain_reorder_locked()
             return self.last_seq if self.last_seq is not None else -1
 
-    def _accept_packet_locked(self, seq: int, pcm: bytes | bytearray) -> None:
+    def _accept_packet_locked(
+        self,
+        seq: int,
+        pcm: bytes | bytearray,
+        *,
+        packet_start_sample: int | None = None,
+    ) -> None:
         self.last_seq = seq
+        packet_samples = len(pcm) // 2
+        self._nominal_packet_samples = max(1, packet_samples)
+        sequential_start = self._timeline_cursor_sample
+        pending_gap_samples = self._pending_gap_samples
+        minimum_start = sequential_start + pending_gap_samples
+        claimed_start = packet_start_sample
+        if claimed_start is not None:
+            # A versioned browser timestamp is a session-audio sample offset.
+            # Ignore a stale or implausibly distant value rather than allowing
+            # a reconnect to move the server clock backwards or exhaust RAM.
+            if (
+                claimed_start < sequential_start - self._nominal_packet_samples
+                or claimed_start > sequential_start + 30 * 16_000
+            ):
+                claimed_start = None
+        actual_start = max(
+            minimum_start,
+            claimed_start if claimed_start is not None else minimum_start,
+        )
+        gap_before_samples = max(0, actual_start - sequential_start)
+        if gap_before_samples:
+            self.coverage.gap(sequential_start, actual_start)
+            self.pipeline.mark_audio_gap(self.session.id)
+            # A sequence gap is already reported by `_commit_real_gap_locked`.
+            # A capture-clock discontinuity can occur while sequence numbers
+            # remain contiguous, however, and must never be silent.
+            timestamp_gap_samples = max(0, actual_start - minimum_start)
+            if timestamp_gap_samples:
+                event = self.broker.publish(
+                    self.session.id,
+                    "audio.gap",
+                    {
+                        "reason": "capture_clock_discontinuity",
+                        "start_seconds": minimum_start / 16_000,
+                        "end_seconds": actual_start / 16_000,
+                        "missing_samples": timestamp_gap_samples,
+                    },
+                    audience_visible=True,
+                )
+                asyncio.create_task(
+                    self.pipeline.relay.publish(event.model_dump(mode="json"))
+                )
         packet = self.Packet(
             seq=seq,
             pcm=bytearray(pcm),
-            start_sample=(
-                round(self.timeline_origin_seconds * 16_000) + self._accepted_bytes // 2
-            ),
+            start_sample=actual_start,
+            gap_before_samples=gap_before_samples,
         )
+        self._pending_gap_samples = 0
+        self._timeline_cursor_sample = actual_start + packet_samples
         self._accepted_bytes += len(packet.pcm)
+        self.coverage.accept(packet.start_sample, self._timeline_cursor_sample)
+        retained_pcm = (
+            bytes(gap_before_samples * 2) + bytes(packet.pcm)
+            if gap_before_samples
+            else bytes(packet.pcm)
+        )
         self.pipeline.retain_stream_audio(
             self.session.id,
             self.capture_generation,
-            bytes(packet.pcm),
-            origin_seconds=self.timeline_origin_seconds,
+            retained_pcm,
+            origin_seconds=(packet.start_sample - gap_before_samples) / 16_000,
         )
         self.ring.append(packet)
         self._ring_bytes += len(packet.pcm)
@@ -7696,6 +7803,10 @@ class LiveAudioStream:
             if not dropped_packet.dropped and not already_consumed:
                 dropped_packet.dropped = True
                 self._queued_bytes = max(0, self._queued_bytes - dropped_bytes)
+                self.coverage.gap(
+                    dropped_packet.start_sample,
+                    dropped_packet.start_sample + dropped_bytes // 2,
+                )
                 self._report_overflow(dropped_bytes)
             self._erase(dropped_packet.pcm)
         try:
@@ -7706,14 +7817,22 @@ class LiveAudioStream:
             if self.ring and self.ring[-1] is packet:
                 self.ring.pop()
             self._ring_bytes = max(0, self._ring_bytes - len(packet.pcm))
+            self.coverage.gap(
+                packet.start_sample,
+                packet.start_sample + len(packet.pcm) // 2,
+            )
             self._erase(packet.pcm)
             self._report_overflow(len(pcm))
 
     def _drain_reorder_locked(self) -> None:
         while self.last_seq is not None and self.last_seq + 1 in self._reorder:
             seq = self.last_seq + 1
-            pcm = self._reorder.pop(seq)
-            self._accept_packet_locked(seq, pcm)
+            pcm, packet_start_sample = self._reorder.pop(seq)
+            self._accept_packet_locked(
+                seq,
+                pcm,
+                packet_start_sample=packet_start_sample,
+            )
             self._erase(pcm)
         if not self._reorder and self._gap_task is not None:
             if self._gap_task is not asyncio.current_task():
@@ -7737,6 +7856,11 @@ class LiveAudioStream:
         if not self._reorder:
             return
         received = min(self._reorder)
+        missing_packets = max(0, received - expected)
+        self._pending_gap_samples = max(
+            self._pending_gap_samples,
+            missing_packets * self._nominal_packet_samples,
+        )
         event = self.broker.publish(
             self.session.id,
             "audio.gap",
@@ -7755,7 +7879,11 @@ class LiveAudioStream:
         if self._gap_task is not None:
             self._gap_task.cancel()
             self._gap_task = None
-        for pcm in self._reorder.values():
+        if self._primary_probe_task is not None:
+            self._primary_probe_task.cancel()
+            await asyncio.gather(self._primary_probe_task, return_exceptions=True)
+            self._primary_probe_task = None
+        for pcm, _packet_start_sample in self._reorder.values():
             self._erase(pcm)
         self._reorder.clear()
         if drain and self._worker is not None:
@@ -7812,8 +7940,18 @@ class LiveAudioStream:
                     else:
                         await asyncio.sleep(min(3.0, 0.5 * self._recovery_attempts))
                     continue  # replay already includes this retained packet
-                await self.engine.push(bytes(packet.pcm), packet.seq)
+                engine_pcm = (
+                    bytes(packet.gap_before_samples * 2) + bytes(packet.pcm)
+                    if packet.gap_before_samples
+                    else bytes(packet.pcm)
+                )
+                await self.engine.push(engine_pcm, packet.seq)
+                self.coverage.submit(
+                    packet.start_sample,
+                    packet.start_sample + len(packet.pcm) // 2,
+                )
                 self._record_committed(packet.seq, len(packet.pcm))
+                self._schedule_primary_probe_if_needed()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -7852,12 +7990,23 @@ class LiveAudioStream:
             # Repeated Nemotron recovery failures must not strand a live
             # venue. The installed local recovery adapter can carry capture
             # while Cohere continues verifying the audio checkpoints.
-            use_backup = self._recovery_using_backup or self._recovery_attempts >= 3
+            primary_retry = self._prefer_primary_once
+            self._prefer_primary_once = False
+            use_backup = (
+                False
+                if primary_retry
+                else self._recovery_using_backup or self._recovery_attempts >= 3
+            )
             recovery_session = self.session.model_copy(update={"asr_engine": "whisperkit"}) if use_backup else self.session
             replacement = await self.factory.create(recovery_session, callbacks)
             self.engine = replacement
             retained = [
-                (packet.seq, bytes(packet.pcm), packet.start_sample)
+                (
+                    packet.seq,
+                    bytes(packet.pcm),
+                    packet.start_sample,
+                    packet.gap_before_samples,
+                )
                 for packet in self.ring
                 if not packet.dropped
                 and packet.pcm
@@ -7865,7 +8014,9 @@ class LiveAudioStream:
                 and packet.seq <= replay_through
             ]
             if retained:
-                self._engine_time_offset = retained[0][2] / 16_000
+                self._engine_time_offset = (
+                    retained[0][2] - retained[0][3]
+                ) / 16_000
                 # A cancelled checkpoint may already have consumed the
                 # continuous verification copy. Rebuild that copy from the
                 # same retained packet interval, with its absolute origin.
@@ -7876,8 +8027,21 @@ class LiveAudioStream:
                 for accepted in self.ring:
                     if accepted.dropped or not accepted.pcm:
                         continue
-                    self.pipeline.retain_stream_audio(self.session.id, self.capture_generation, bytes(accepted.pcm),
-                        origin_seconds=self._engine_time_offset)
+                    replay_audio = (
+                        bytes(accepted.gap_before_samples * 2)
+                        + bytes(accepted.pcm)
+                        if accepted.gap_before_samples
+                        else bytes(accepted.pcm)
+                    )
+                    self.pipeline.retain_stream_audio(
+                        self.session.id,
+                        self.capture_generation,
+                        replay_audio,
+                        origin_seconds=(
+                            accepted.start_sample - accepted.gap_before_samples
+                        )
+                        / 16_000,
+                    )
                 draft = self.pipeline.store.live_draft(self.session.id)
                 if draft is not None:
                     # Keep completed words; live hypotheses from the aborted
@@ -7887,23 +8051,82 @@ class LiveAudioStream:
                     }), expected_revision=draft.revision)
             else:
                 self._engine_time_offset = self.timeline_end_seconds
-            for seq, pcm, _start_sample in retained:
-                await replacement.push(pcm, seq)
+            for seq, pcm, start_sample, gap_before_samples in retained:
+                replay_pcm = (
+                    bytes(gap_before_samples * 2) + pcm
+                    if gap_before_samples
+                    else pcm
+                )
+                await replacement.push(replay_pcm, seq)
+                self.coverage.submit(
+                    start_sample,
+                    start_sample + len(pcm) // 2,
+                )
                 self._record_committed(seq, len(pcm))
             await self._recovered("speech_engine")
             await self._recovered("local_asr", force=True)
             await self._recovered("local_asr_stream", force=True)
             if use_backup:
                 self._recovery_using_backup = True
+                self._primary_retry_after = time.monotonic() + 45.0
                 self.broker.publish(self.session.id, "pipeline.recovered", {
                     "component": "speech_engine", "message": "Local backup transcription active",
                 }, audience_visible=True)
+            else:
+                returned_from_backup = self._recovery_using_backup
+                self._recovery_using_backup = False
+                if returned_from_backup:
+                    self.broker.publish(
+                        self.session.id,
+                        "pipeline.recovered",
+                        {
+                            "component": "speech_engine",
+                            "message": "Fast transcription restored",
+                        },
+                        audience_visible=True,
+                    )
             self._recovery_attempts = 0
             return True
         except Exception as exc:
             self.engine = None
             await self._degraded(f"speech_engine:restart:{type(exc).__name__}")
             return False
+
+    def _schedule_primary_probe_if_needed(self) -> None:
+        """Probe Nemotron after a stable backup interval without blocking audio."""
+
+        if (
+            not self._recovery_using_backup
+            or self._retired
+            or time.monotonic() < self._primary_retry_after
+            or (
+                self._primary_probe_task is not None
+                and not self._primary_probe_task.done()
+            )
+        ):
+            return
+
+        async def probe() -> None:
+            try:
+                status = await self.factory.nemotron_client.status()
+                if (
+                    status.get("available")
+                    and not self._retired
+                    and self._recovery_using_backup
+                ):
+                    # The worker performs the actual cutover at the next packet,
+                    # preserving the same replay and generation fences as every
+                    # other engine replacement.
+                    self._prefer_primary_once = True
+                    self._recovery_requested = True
+                else:
+                    self._primary_retry_after = time.monotonic() + 45.0
+            except Exception:
+                self._primary_retry_after = time.monotonic() + 45.0
+            finally:
+                self._primary_probe_task = None
+
+        self._primary_probe_task = asyncio.create_task(probe())
 
     def _record_committed(self, seq: int, byte_count: int) -> None:
         """Account each accepted packet once, including successful replay."""
@@ -7974,6 +8197,30 @@ class LiveAudioStream:
             )
             return
         if hypothesis.final:
+            interval_start = max(
+                self.coverage.origin_sample,
+                round(hypothesis.start_seconds * 16_000),
+            )
+            interval_end = min(
+                self.coverage.timeline_end_sample,
+                round(hypothesis.end_seconds * 16_000),
+            )
+            accepted_coverage = self.coverage.coverage_ratio(
+                interval_start,
+                interval_end,
+            )
+            existing_coverage = hypothesis.audio_coverage_ratio
+            hypothesis.audio_coverage_ratio = (
+                min(existing_coverage, accepted_coverage)
+                if existing_coverage is not None
+                else accepted_coverage
+            )
+            if accepted_coverage < 0.98:
+                hypothesis.uncertainty_reasons = list(
+                    dict.fromkeys(
+                        [*hypothesis.uncertainty_reasons, "asr_audio_gap"]
+                    )
+                )
             hypothesis = await self.pipeline.verify_acoustic_checkpoint(self.session.id, hypothesis)
             await self.pipeline.final(
                 self.session.id,
@@ -7981,12 +8228,6 @@ class LiveAudioStream:
                 wait_for_continuation=True,
             )
             self._overflow_reported = False
-            completed_sample = round(hypothesis.end_seconds * 16_000)
-            while (self.ring and self._committed_seq is not None and self.ring[0].seq <= self._committed_seq
-                   and self.ring[0].start_sample + len(self.ring[0].pcm) // 2 <= completed_sample):
-                packet = self.ring.popleft()
-                self._ring_bytes -= len(packet.pcm)
-                self._erase(packet.pcm)
         else:
             await self.pipeline.partial(self.session.id, hypothesis)
 
@@ -8083,10 +8324,18 @@ class LiveAudioStream:
                 "status": (
                     "resolving_boundary" if handoff_pending else "receiving_audio"
                 ),
+                "coverage": self.coverage.summary().as_dict(),
             },
         )
 
     async def _audio_finalized(self, through_seq: int | None) -> None:
+        for packet in self.ring:
+            if through_seq is not None and packet.seq > through_seq:
+                break
+            self.coverage.finalize(
+                packet.start_sample,
+                packet.start_sample + len(packet.pcm) // 2,
+            )
         self._clear_ring(through_seq)
         self._overflow_reported = False
 
