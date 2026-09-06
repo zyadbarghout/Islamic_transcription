@@ -18,7 +18,28 @@ import {
   LIVE_CAPTION_TAB_ID,
   resolveReviewSelection,
 } from "../src/reviewQueue";
-import type { LiveSegment } from "../src/types";
+import {
+  applySourcePresentationEvent,
+  presentedSegment,
+  type SegmentSourcePresentations,
+} from "../src/segmentPresentation";
+import type { LiveEvent, LiveSegment } from "../src/types";
+
+function segmentEvent(
+  type: string,
+  segment: LiveSegment,
+  payload: Record<string, unknown> = {},
+): LiveEvent {
+  return {
+    type,
+    session_id: segment.session_id,
+    seq: segment.revision,
+    segment_id: segment.id,
+    revision: segment.revision,
+    occurred_at: segment.updated_at,
+    payload: { ...payload, segment },
+  };
+}
 
 async function endActiveSessions(request: APIRequestContext) {
   const previous = await request.get("/api/v2/sessions");
@@ -52,6 +73,81 @@ async function expectNoTextOverflow(page: import("@playwright/test").Page) {
   expect(overflow.page).toBeLessThanOrEqual(1);
   expect(overflow.controls).toEqual([]);
 }
+
+test("active Arabic never blanks or remounts while enrichment advances", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(35_000);
+  await endActiveSessions(request);
+  const response = await request.post("/api/v2/sessions", {
+    data: {
+      title: "Stable source presentation",
+      speaker: "Imam Test",
+      mode: "local_only",
+      source_locale: "ar-SA",
+      target_locale: "en",
+      target_locales: ["en"],
+      input_profile: "microphone",
+      review_policy: "review_all",
+      phrase_hints: [],
+    },
+  });
+  const session = (await response.json()) as { id: string };
+  await page.goto("/");
+  await page.evaluate(() => {
+    const state = {
+      blanks: 0,
+      remounts: 0,
+      node: null as Element | null,
+    };
+    (window as unknown as { __captionStability: typeof state })
+      .__captionStability = state;
+    const inspect = () => {
+      const node = document.querySelector(".active-review .segment-arabic");
+      if (!node) return;
+      if (state.node && state.node !== node) state.remounts += 1;
+      state.node = node;
+      if (!(node.textContent ?? "").trim()) state.blanks += 1;
+    };
+    new MutationObserver(() => requestAnimationFrame(inspect)).observe(
+      document.body,
+      { childList: true, characterData: true, subtree: true },
+    );
+  });
+
+  const injected = await request.post(
+    `/api/v2/sessions/${session.id}/segments`,
+    {
+      data: {
+        text: "قال الله تعالى إن مع العسر يسرا",
+        confidence: 0.9,
+      },
+    },
+  );
+  expect(injected.ok()).toBeTruthy();
+  const created = (await injected.json()) as { id: string };
+  await expect(page.locator(".active-review .segment-arabic")).toContainText(
+    "قال الله",
+    { timeout: 15_000 },
+  );
+  await expect
+    .poll(async () => {
+      const current = await request.get(`/api/v2/segments/${created.id}`);
+      return ((await current.json()) as { stage: string }).stage;
+    }, { timeout: 15_000 })
+    .toMatch(/^(auto_pending|queued|review_required)$/);
+  await page.waitForTimeout(100);
+  const stability = await page.evaluate(
+    () =>
+      (window as unknown as {
+        __captionStability: { blanks: number; remounts: number };
+      }).__captionStability,
+  );
+  expect(stability.blanks).toBe(0);
+  expect(stability.remounts).toBe(0);
+  await request.post(`/api/v2/sessions/${session.id}/end`);
+});
 
 test("review tabs use speech order and incoming captions never steal focus", () => {
   const laterCreatedFirst = {
@@ -94,6 +190,180 @@ test("review tabs use speech order and incoming captions never steal focus", () 
       true,
     ),
   ).toBe(LIVE_CAPTION_TAB_ID);
+});
+
+test("an atomic semantic commit leaves only the suffix in Live", () => {
+  const initial = liveTranscriptReducer(emptyLiveTranscript, {
+    type: "syncDraft",
+    draft: {
+      id: "draft-one",
+      session_id: "session-one",
+      revision: 7,
+      token_cursor: 0,
+      text: "الحمد لله رب العالمين ما يفتح الله للناس من رحمة",
+      finalized_text: "الحمد لله رب العالمين ما يفتح الله للناس من رحمة",
+      active_utterances: {},
+      active_revisions: {},
+      stable_tokens: [],
+      asr_provider: "nemotron:test",
+      asr_candidates: [],
+      asr_uncertainty_reasons: [],
+      confidence: null,
+      start_seconds: 0,
+      end_seconds: 4,
+      stage_timings_ms: {},
+      created_at: "2026-08-14T10:00:00Z",
+      updated_at: "2026-08-14T10:00:01Z",
+    },
+    revision: 7,
+    tokenCursor: 0,
+  });
+  const committed = liveTranscriptReducer(initial, {
+    type: "syncDraft",
+    draft: {
+      id: "draft-two",
+      session_id: "session-one",
+      revision: 8,
+      token_cursor: 4,
+      text: "ما يفتح الله للناس من رحمة",
+      finalized_text: "ما يفتح الله للناس من رحمة",
+      active_utterances: {},
+      active_revisions: {},
+      stable_tokens: [],
+      asr_provider: "nemotron:test",
+      asr_candidates: [],
+      asr_uncertainty_reasons: [],
+      confidence: null,
+      start_seconds: 1.5,
+      end_seconds: 4,
+      stage_timings_ms: {},
+      created_at: "2026-08-14T10:00:00Z",
+      updated_at: "2026-08-14T10:00:02Z",
+    },
+    revision: 8,
+    tokenCursor: 4,
+  });
+  expect(reconciledLiveStableText(committed)).toBe(
+    "ما يفتح الله للناس من رحمة",
+  );
+
+  const staleReplay = liveTranscriptReducer(committed, {
+    type: "syncDraft",
+    draft: null,
+    revision: 7,
+    tokenCursor: 0,
+  });
+  expect(staleReplay).toBe(committed);
+});
+
+test("caption presentation exposes one verified source update", () => {
+  const base = {
+    id: "source-commit",
+    session_id: "session",
+    revision: 2,
+    stage: "final",
+    bundle_status: "preparing",
+    arabic_text: "قال الله ان الصبر",
+    translations: {},
+    asr_provider: "nemotron:test",
+    translation_providers: {},
+    translation_errors: {},
+    translation_drafts: {},
+    translation_warnings: {},
+    asr_candidates: [],
+    asr_uncertainty_reasons: [],
+    verification_status: "pending",
+    source_status: "provisional",
+    confidence: null,
+    start_seconds: 0,
+    end_seconds: 2,
+    references: [],
+    review_reasons: [],
+    published: false,
+    text_runs: [{ kind: "speech", text: "قال الله ان الصبر" }],
+    translation_runs: {},
+    stage_timings_ms: {},
+    translation_latencies_ms: {},
+    created_at: "2026-08-14T10:00:00Z",
+    updated_at: "2026-08-14T10:00:01Z",
+  } as LiveSegment;
+  let presentations: SegmentSourcePresentations = {};
+  presentations = applySourcePresentationEvent(
+    presentations,
+    segmentEvent("semantic.unit_ready", base),
+  );
+  expect(presentedSegment(base, presentations[base.id]).arabic_text).toBe(
+    "قال الله ان الصبر",
+  );
+
+  const cohere = {
+    ...base,
+    revision: 4,
+    arabic_text: "قال الله إن الصبر",
+    verification_status: "replaced",
+  } as LiveSegment;
+  presentations = applySourcePresentationEvent(
+    presentations,
+    segmentEvent("asr.verification_ready", cohere),
+  );
+  expect(presentedSegment(cohere, presentations[base.id]).arabic_text).toBe(
+    "قال الله ان الصبر",
+  );
+
+  const ready = {
+    ...cohere,
+    revision: 5,
+    source_status: "ready",
+    source_ready_at: "2026-08-14T10:00:02Z",
+    arabic_text: "قال الله إِنَّ الصَّبْرَ",
+    references: [
+      {
+        id: "quran:test",
+        kind: "quran",
+        reference: "Quran test",
+        title: "Quran test",
+        confidence: 1,
+        status: "verified",
+        source_name: "Tanzil",
+        canonical_translations: {},
+        canonical_translation_replacements: {},
+        canonical_translation_sources: {},
+        exact: true,
+        accepted: true,
+        display_verified: true,
+        decision: "auto_verified",
+        alternate_references: [],
+      },
+    ],
+    text_runs: [
+      { kind: "speech", text: "قال الله " },
+      {
+        kind: "quran",
+        text: "إِنَّ الصَّبْرَ",
+        reference_id: "quran:test",
+      },
+    ],
+  } as LiveSegment;
+  presentations = applySourcePresentationEvent(
+    presentations,
+    segmentEvent("segment.source_ready", ready),
+  );
+  const committed = presentedSegment(ready, presentations[base.id]);
+  expect(committed.arabic_text).toBe("قال الله إِنَّ الصَّبْرَ");
+  expect(committed.text_runs.some((run) => run.kind === "quran")).toBe(true);
+
+  const translating = {
+    ...ready,
+    revision: 6,
+    stage: "translating",
+  } as LiveSegment;
+  presentations = applySourcePresentationEvent(
+    presentations,
+    segmentEvent("translation.started", translating),
+  );
+  expect(
+    presentedSegment(translating, presentations[base.id]).arabic_text,
+  ).toBe("قال الله إِنَّ الصَّبْرَ");
 });
 
 async function selectEditorText(
@@ -175,6 +445,38 @@ test("ASR comparison keeps rejected engine output out of edit suggestions", () =
       },
     ]),
   ).toEqual([]);
+  expect(
+    asrWordAlternatives(
+      "فاستغفروه إنه موسيقى انه هو",
+      [
+        {
+          provider: "nemotron",
+          text: "فاستغفروه إنه موسيقى انه هو",
+          latency_ms: 50,
+          selected: true,
+        },
+        {
+          provider: "cohere_arabic",
+          text: "فاستغفروه إنه هو الغفور الرحيم",
+          latency_ms: 100,
+          selected: false,
+        },
+      ],
+      true,
+    ),
+  ).toEqual([
+    {
+      start: 14,
+      end: 27,
+      current: "موسيقى انه هو",
+      choices: [
+        {
+          provider: "cohere_arabic",
+          replacement: "هو الغفور الرحيم",
+        },
+      ],
+    },
+  ]);
 });
 
 test("rejected ASR wording cannot overwrite the verified transcript", async ({
@@ -315,6 +617,52 @@ test("interface switches fully between English, Arabic, and German without overf
   await expectNoTextOverflow(page);
 });
 
+test("moderator can prepare a real-time online video source", async ({
+  page,
+  request,
+}) => {
+  await endActiveSessions(request);
+  let resolvedUrl = "";
+  await page.route("**/api/v2/media-sources", async (route) => {
+    const payload = route.request().postDataJSON() as { url: string };
+    resolvedUrl = payload.url;
+    await route.fulfill({
+      contentType: "application/json",
+      status: 201,
+      body: JSON.stringify({
+        id: "7bbcc4fd-6868-4a27-a380-f8e765c4317b",
+        title: "Test sermon video",
+        duration_seconds: 601,
+        uploader: "Mosque channel",
+        webpage_url: payload.url,
+        extractor: "Youtube",
+        content_url:
+          "/api/v2/media-sources/7bbcc4fd-6868-4a27-a380-f8e765c4317b/content",
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Capture source").selectOption("video_url");
+  await page.getByRole("textbox", { name: /^Video URL/ }).fill(
+    "https://www.youtube.com/watch?v=test-sermon",
+  );
+  await page.getByRole("button", { name: "Prepare session" }).click();
+
+  await expect(
+    page.locator(".video-test-player").getByRole("heading", {
+      name: "Test sermon video",
+    }),
+  ).toBeVisible({ timeout: 15_000 });
+  await expect(
+    page.getByText("Choose a starting point, then press Go live"),
+  ).toBeVisible();
+  expect(resolvedUrl).toBe(
+    "https://www.youtube.com/watch?v=test-sermon",
+  );
+  await endActiveSessions(request);
+});
+
 test("moderator exception workflow publishes to a mobile audience", async ({
   page,
   request,
@@ -440,6 +788,12 @@ test("accepted Quran citation and reviewed source are visible to the audience", 
     )
     .toBe("ready");
 
+  // Reference enrichment can add metadata after the bundle first becomes
+  // reviewable. Publish the revision that is authoritative at action time,
+  // just as the moderator client does after a revision conflict.
+  const latestResponse = await request.get(`/api/v2/segments/${injected.id}`);
+  expect(latestResponse.ok()).toBeTruthy();
+  segment = await latestResponse.json();
   const publishResponse = await request.post(
     `/api/v2/segments/${injected.id}/publish`,
     { data: { expected_revision: segment!.revision } },
@@ -655,9 +1009,15 @@ test("reviewer sees partial Hadith wording beside reviewed corpus excerpts", asy
   await expect(
     page.getByRole("heading", { name: "Hadith review" }),
   ).toBeVisible({ timeout: 15_000 });
+  // Corpus row identifiers are retained in the backend provenance but the
+  // production chip intentionally presents collection/number citations only.
+  const reviewedDisplayReference = reviewedReference
+    .split(" · ")
+    .filter((part) => !part.startsWith("HadeethEnc "))
+    .join(" · ");
   const reviewedChips = page
     .locator(".reference-chip--hadith")
-    .filter({ hasText: reviewedReference });
+    .filter({ hasText: reviewedDisplayReference });
   if ((await reviewedChips.count()) === 0) {
     // The reviewer UI intentionally shows the strongest source first and
     // keeps alternate matches behind one compact disclosure.
@@ -666,7 +1026,7 @@ test("reviewer sees partial Hadith wording beside reviewed corpus excerpts", asy
   await expect(reviewedChips.first()).toBeVisible();
   await reviewedChips.first().click();
   const sourceDialog = page.getByRole("dialog", {
-    name: reviewedReference,
+    name: reviewedDisplayReference,
   });
   await expect(sourceDialog.getByText("Spoken portion")).toBeVisible();
   await expect(
@@ -695,6 +1055,7 @@ test("automatic publication gives the reviewer a visible hold window", async ({
       target_locales: ["en"],
       input_profile: "microphone",
       review_policy: "fast_safe_auto",
+      auto_publish_delay_seconds: 20,
       phrase_hints: [],
     },
   });
@@ -734,11 +1095,11 @@ test("automatic publication gives the reviewer a visible hold window", async ({
   const arabicEditor = active.getByRole("textbox", { name: "Arabic" });
   await expect(arabicEditor).toBeVisible();
 
-  // Focusing or navigating never holds a caption. The first actual keystroke
-  // pauses it temporarily, and saving starts a fresh automatic countdown.
+  // Focus acquires the temporary edit lease before a zero-delay publication
+  // can race the first keystroke. Saving starts a fresh automatic countdown.
   await arabicEditor.focus();
   let response = await request.get(`/api/v2/segments/${segment.id}`);
-  expect(((await response.json()) as { stage: string }).stage).toBe("auto_pending");
+  expect(((await response.json()) as { stage: string }).stage).toBe("review_required");
   await arabicEditor.fill("إِنَّ مَعَ الْعُسْرِ يُسْرًا حقا");
   await expect
     .poll(async () => {
@@ -1060,15 +1421,22 @@ test("audience switches between simultaneous English and German captions", async
       { timeout: 15_000 },
     )
     .toBe("review_required");
-  const translated = await request.patch(`/api/v2/segments/${injected.id}`, {
-    data: {
-      expected_revision: segment!.revision,
-      translations: {
-        en: "Peace and the mercy of Allah be upon you.",
-        de: "Friede und Allahs Barmherzigkeit seien mit euch.",
+  let translated;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const current = await request.get(`/api/v2/segments/${injected.id}`);
+    const currentSegment = (await current.json()) as { revision: number };
+    translated = await request.patch(`/api/v2/segments/${injected.id}`, {
+      data: {
+        expected_revision: currentSegment.revision,
+        translations: {
+          en: "Peace and the mercy of Allah be upon you.",
+          de: "Friede und Allahs Barmherzigkeit seien mit euch.",
+        },
       },
-    },
-  });
+    });
+    if (translated.status() !== 409) break;
+  }
+  if (!translated) throw new Error("Translation update was not attempted");
   expect(translated.ok()).toBeTruthy();
 
   await page.goto("/");
@@ -1348,11 +1716,12 @@ test("live transcript reducer never removes stable text or a newer utterance", (
     type: "semanticReady",
     segmentId: "semantic-1",
   });
-  // Semantic completion must not make the live field flash empty. The old
-  // unit remains as a visual bridge until newer stable speech is rendered.
-  expect(state.pendingText).toBe("الحمد لله رب العالمين");
-  expect(state.pendingCommitted).toBe(true);
+  // Completed text transfers to its caption tab exactly once. Newer speech
+  // remains live, but the completed unit is no longer duplicated here.
+  expect(state.pendingText).toBe("");
+  expect(state.pendingSegmentId).toBeNull();
   expect(state.utterances[0].stable).toBe("ثم قال");
+  expect(reconciledLiveStableText(state)).toBe("ثم قال");
 
   state = liveTranscriptReducer(state, {
     type: "partial",
@@ -1361,8 +1730,60 @@ test("live transcript reducer never removes stable text or a newer utterance", (
     stableText: "ثم قال النبي",
   });
   expect(state.pendingText).toBe("");
-  expect(state.pendingCommitted).toBe(false);
   expect(reconciledLiveStableText(state)).toBe("ثم قال النبي");
+});
+
+test("repeated raw hypotheses advance past a pinned native stable frontier", () => {
+  let state = liveTranscriptReducer(emptyLiveTranscript, {
+    type: "partial",
+    utteranceId: "handoff",
+    text: "قال الله سبحانه وتعالى إن",
+    stableText: "قال الله",
+  });
+  state = liveTranscriptReducer(state, {
+    type: "partial",
+    utteranceId: "handoff",
+    text: "قال الله سبحانه وتعالى إن الله",
+    // Reproduce the native handoff bug: the supplied stable field remains
+    // pinned even though two consecutive raw snapshots agree beyond it.
+    stableText: "قال الله",
+  });
+
+  expect(reconciledLiveStableText(state)).toBe(
+    "قال الله سبحانه وتعالى إن",
+  );
+});
+
+test("semantic transfer clears only its completed text from the live tab", () => {
+  let state = liveTranscriptReducer(emptyLiveTranscript, {
+    type: "final",
+    utteranceId: "completed",
+    semanticPending: true,
+    segment: {
+      id: "semantic-completed",
+      arabic_text: "هذا كلام مكتمل",
+    } as LiveSegment,
+  });
+  state = liveTranscriptReducer(state, {
+    type: "partial",
+    utteranceId: "current-live",
+    text: "وهذا كلام جديد مستمر",
+    stableText: "وهذا كلام جديد",
+  });
+
+  expect(reconciledLiveStableText(state)).toBe(
+    "هذا كلام مكتمل وهذا كلام جديد",
+  );
+
+  state = liveTranscriptReducer(state, {
+    type: "semanticReady",
+    segmentId: "semantic-completed",
+  });
+
+  expect(reconciledLiveStableText(state)).toBe("وهذا كلام جديد");
+  expect(state.utterances.map((utterance) => utterance.id)).toEqual([
+    "current-live",
+  ]);
 });
 
 test("live transcript visually completes a handoff word without duplicating it", () => {
@@ -1385,6 +1806,35 @@ test("live transcript visually completes a handoff word without duplicating it",
   expect(reconciledLiveStableText(state)).toBe(
     "أحمده سبحانه وأشكره وأستعينه وأستغفره",
   );
+});
+
+test("live transcript withholds a forced handoff word-piece", () => {
+  let state = liveTranscriptReducer(emptyLiveTranscript, {
+    type: "final",
+    utteranceId: "forced-edge",
+    semanticPending: true,
+    displayStableText: "أحمده سبحانه",
+    edgeTailPending: true,
+    segment: {
+      id: "semantic-edge",
+      arabic_text: "أحمده سبحانه وأست",
+    } as LiveSegment,
+  });
+
+  expect(reconciledLiveStableText(state)).toBe("أحمده سبحانه");
+  expect(state.edgeTailPending).toBe(true);
+
+  state = liveTranscriptReducer(state, {
+    type: "partial",
+    utteranceId: "overlap-manager",
+    text: "وأستعينه وأستغفره",
+    stableText: "وأستعينه وأستغفره",
+  });
+
+  expect(reconciledLiveStableText(state)).toBe(
+    "أحمده سبحانه وأستعينه وأستغفره",
+  );
+  expect(state.edgeTailPending).toBe(false);
 });
 
 test("audience cue presentation preserves every locale", () => {

@@ -1,11 +1,14 @@
 import { FormEvent, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { api, connectEvents, type EventConnection } from "./api";
+import { OutputsPanel } from "./OutputsPanel";
+import { upsertOutput } from "./captionOutputState";
 import {
   CaptureInUseError,
   listAudioInputs,
   startAudioCapture,
   startInputMonitor,
+  startVideoElementCapture,
   type AudioTelemetry,
   type LiveAudioCapture,
 } from "./audio";
@@ -27,6 +30,13 @@ import {
   resolveReviewSelection,
 } from "./reviewQueue";
 import {
+  applySourcePresentationEvent,
+  hydrateSourcePresentations,
+  presentedSegment,
+  sourcePresentationFromSegment,
+  type SegmentSourcePresentations,
+} from "./segmentPresentation";
+import {
   Icon,
   StudioDrawer,
   StudioHeader,
@@ -34,11 +44,14 @@ import {
 } from "./StudioShell";
 import type {
   AsrEngine,
+  CaptionOutput,
+  CaptureSource,
   InputProfile,
   LiveEvent,
   LiveMode,
   LiveSegment,
   LiveSession,
+  MediaSourceInfo,
   Readiness,
   ReviewPolicy,
   TargetLocale,
@@ -59,8 +72,11 @@ interface SetupState {
   input_profile: InputProfile;
   review_policy: ReviewPolicy;
   auto_publish_delay_seconds: number;
+  caption_delivery: "early" | "verified";
   target_locales: TargetLocale[];
   phrase_hints: string;
+  capture_source: CaptureSource;
+  video_url: string;
 }
 
 const initialSetup: SetupState = {
@@ -70,18 +86,23 @@ const initialSetup: SetupState = {
   asr_engine: "adaptive",
   input_profile: "line",
   review_policy: "fast_safe_auto",
-  auto_publish_delay_seconds: 5,
+  auto_publish_delay_seconds: 0,
+  caption_delivery: "early",
   target_locales: ["en", "de"],
   phrase_hints: "",
+  capture_source: "device",
+  video_url: "",
 };
 
 interface UnifiedArabicFlowProps {
   listening: boolean;
+  resolvingBoundary: boolean;
   transcript: LiveTranscriptState;
 }
 
 function UnifiedArabicFlow({
   listening,
+  resolvingBoundary,
   transcript,
 }: UnifiedArabicFlowProps) {
   const { t } = useI18n();
@@ -113,6 +134,11 @@ function UnifiedArabicFlow({
               <small>{t("Start capture when the speaker is ready.")}</small>
             </span>
           ))}
+        {listening && resolvingBoundary && (
+          <small className="unified-arabic-flow__progress" dir="auto">
+            {t("Listening continuously · checking the next words")}
+          </small>
+        )}
       </div>
     </div>
   );
@@ -187,6 +213,16 @@ function upsert(segments: LiveSegment[], incoming: LiveSegment): LiveSegment[] {
   return next;
 }
 
+function formatMediaDuration(totalSeconds: number): string {
+  const rounded = Math.max(0, Math.round(totalSeconds));
+  const hours = Math.floor(rounded / 3600);
+  const minutes = Math.floor((rounded % 3600) / 60);
+  const seconds = rounded % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
+    : `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
 export function ModeratorApp() {
   const { language: uiLanguage, t } = useI18n();
   const [authEnabled, setAuthEnabled] = useState(false);
@@ -197,6 +233,9 @@ export function ModeratorApp() {
   const [session, setSession] = useState<LiveSession | null>(null);
   const [sessionModelsReady, setSessionModelsReady] = useState(false);
   const [segments, setSegments] = useState<LiveSegment[]>([]);
+  const [outputs, setOutputs] = useState<CaptionOutput[]>([]);
+  const [sourcePresentations, setSourcePresentations] =
+    useState<SegmentSourcePresentations>({});
   const [liveTranscript, dispatchLiveTranscript] = useReducer(
     liveTranscriptReducer,
     emptyLiveTranscript,
@@ -207,6 +246,7 @@ export function ModeratorApp() {
   >({});
   const [connected, setConnected] = useState(false);
   const [listening, setListening] = useState(false);
+  const [resolvingBoundary, setResolvingBoundary] = useState(false);
   const [testingInput, setTestingInput] = useState(false);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [deviceId, setDeviceId] = useState("");
@@ -229,14 +269,22 @@ export function ModeratorApp() {
     Record<string, number>
   >({});
   const [error, setError] = useState("");
+  const [flaggedAt, setFlaggedAt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [captureConflict, setCaptureConflict] = useState<{
     owner: string;
   } | null>(null);
   const [endedUndoUntil, setEndedUndoUntil] = useState<number | null>(null);
+  const [mediaSource, setMediaSource] = useState<MediaSourceInfo | null>(null);
+  const [mediaPlayerGeneration, setMediaPlayerGeneration] = useState(0);
+  const [mediaResumeAt, setMediaResumeAt] = useState(0);
+  const [mediaPosition, setMediaPosition] = useState(0);
+  const [mediaFailed, setMediaFailed] = useState(false);
+  const [checkpointState, setCheckpointState] = useState("");
   const eventConnection = useRef<EventConnection | null>(null);
   const capture = useRef<LiveAudioCapture | null>(null);
   const inputMonitor = useRef<LiveAudioCapture | null>(null);
+  const videoElement = useRef<HTMLVideoElement | null>(null);
   const captureId = useRef(crypto.randomUUID());
   const captureLabel = useRef(
     /iPhone|iPad|Android|Mobile/i.test(navigator.userAgent)
@@ -264,12 +312,25 @@ export function ModeratorApp() {
     [segments],
   );
   const liveTabAvailable = Boolean(session && session.status !== "ended");
+  const presentedPendingQueue = useMemo(
+    () =>
+      pendingQueue.map((segment) =>
+        presentedSegment(segment, sourcePresentations[segment.id]),
+      ),
+    [pendingQueue, sourcePresentations],
+  );
   const liveTabSelected = selectedSegmentId === LIVE_CAPTION_TAB_ID;
   const selectedPending = liveTabSelected
     ? null
     : pendingQueue.find((segment) => segment.id === selectedSegmentId) ??
       pendingQueue[0] ??
       null;
+  const selectedPresentedPending = selectedPending
+    ? presentedSegment(
+        selectedPending,
+        sourcePresentations[selectedPending.id],
+      )
+    : null;
   const audienceUrl = useMemo(() => {
     if (!session?.audience_token) return "";
     const url = new URL(
@@ -318,12 +379,27 @@ export function ModeratorApp() {
     setSegments((current) =>
       current.filter((item) => item.id !== segmentId),
     );
+    setSourcePresentations((current) => {
+      const next = { ...current };
+      delete next[segmentId];
+      return next;
+    });
+  }
+
+  function applyModeratorSegment(incoming: LiveSegment) {
+    setSegments((current) => upsert(current, incoming));
+    setSourcePresentations((current) => ({
+      ...current,
+      [incoming.id]: sourcePresentationFromSegment(incoming),
+    }));
   }
 
   useEffect(() => {
     async function restoreSession() {
       const sessions = await api<LiveSession[]>("/api/v2/sessions");
-      const candidate = sessions.find((item) => item.status !== "ended");
+      const candidate = sessions.find(
+        (item) => !["ending", "ended"].includes(item.status),
+      );
       if (!candidate) return;
       const [restored, restoredSegments] = await Promise.all([
         api<LiveSession>(`/api/v2/sessions/${candidate.id}`),
@@ -332,6 +408,7 @@ export function ModeratorApp() {
       setSession(restored);
       setSessionModelsReady(false);
       setSegments(restoredSegments);
+      setSourcePresentations(hydrateSourcePresentations(restoredSegments));
       setActiveView("studio");
       setPipelineState(
         restored.status === "live" ? "Ready to resume capture" : "Ready to go live",
@@ -339,20 +416,18 @@ export function ModeratorApp() {
       attachEvents(restored);
     }
 
-    void Promise.all([
-      api<{ authentication_enabled: boolean }>("/api/v2/auth/status"),
-      api<Readiness>("/api/v2/health/ready"),
-    ])
-      .then(async ([auth, ready]) => {
-        setAuthEnabled(auth.authentication_enabled);
+    // Session restoration must not wait for model/reference diagnostics. A
+    // slow readiness probe previously left an existing live room hidden on
+    // the setup page even though its captions were already in SQLite.
+    void api<Readiness>("/api/v2/health/ready")
+      .then((ready) => {
         setReadiness(ready);
-        setSetup((current) => ({
-          ...current,
-          // Balanced mode owns the explicit WhisperKit recovery path when the
-          // Nemotron sidecar is still warming or unavailable. Do not silently
-          // select a hidden legacy engine in the operator UI.
-          asr_engine: "adaptive",
-        }));
+        setSetup((current) => ({ ...current, asr_engine: "adaptive" }));
+      })
+      .catch(() => undefined);
+    void api<{ authentication_enabled: boolean }>("/api/v2/auth/status")
+      .then(async (auth) => {
+        setAuthEnabled(auth.authentication_enabled);
         if (!auth.authentication_enabled) {
           setAuthenticated(true);
           await restoreSession();
@@ -516,12 +591,63 @@ export function ModeratorApp() {
   }, [listening, pendingQueue, selectedPending?.id, session]);
 
   function handleEvent(event: LiveEvent) {
+    if (event.payload.output) {
+      const output = event.payload.output;
+      setOutputs((current) => upsertOutput(current, output));
+      return;
+    }
+    if (event.type === "stream.snapshot") {
+      setOutputs(event.payload.outputs ?? []);
+      const snapshotSession = event.payload.session;
+      const snapshotSegments = event.payload.segments;
+      if (snapshotSession) {
+        setSession((current) => ({
+          ...snapshotSession,
+          audience_token: current?.audience_token ?? snapshotSession.audience_token,
+        }));
+      }
+      if (snapshotSegments) {
+        setSegments(snapshotSegments);
+        setSourcePresentations(hydrateSourcePresentations(snapshotSegments));
+      }
+      dispatchLiveTranscript({
+        type: "syncDraft",
+        draft: event.payload.live_draft ?? null,
+        revision: Number(
+          event.payload.live_draft?.revision ??
+            event.payload.draft_revision ??
+            0,
+        ),
+        tokenCursor: Number(
+          event.payload.live_draft?.token_cursor ??
+            event.payload.token_cursor ??
+            0,
+        ),
+      });
+      return;
+    }
+    if (event.type === "asr.checkpoint_verifying") {
+      setCheckpointState("Checking recent speech");
+      return;
+    }
+    if (event.type === "asr.checkpoint_verified") {
+      setCheckpointState(event.payload.status === "timed_out"
+        ? "Verification unavailable — live text retained"
+        : event.payload.status === "review_required" ? "Recent speech needs review" : "Recent speech verified");
+      return;
+    }
     if (event.type === "segments.discarded") {
       const discarded = Array.isArray(event.payload.segment_ids)
         ? event.payload.segment_ids.map(String)
         : [];
+      setOutputs((current) => current.filter((output) => !discarded.includes(output.segment_id)));
       setSegments((current) =>
         current.filter((segment) => !discarded.includes(segment.id)),
+      );
+      setSourcePresentations((current) =>
+        Object.fromEntries(
+          Object.entries(current).filter(([id]) => !discarded.includes(id)),
+        ),
       );
       setSelectedSegmentId((current) => {
         if (!current || !discarded.includes(current)) return current;
@@ -531,13 +657,31 @@ export function ModeratorApp() {
       return;
     }
     if (event.type === "asr.partial") {
-      dispatchLiveTranscript({
-        type: "partial",
-        utteranceId: String(event.payload.utterance_id || "legacy-active"),
-        text: String(event.payload.text ?? ""),
-        stableText: String(event.payload.stable_text ?? ""),
-      });
+      setResolvingBoundary(false);
+      if ("live_draft" in event.payload) {
+        dispatchLiveTranscript({
+          type: "syncDraft",
+          draft: event.payload.live_draft ?? null,
+          revision: Number(event.payload.draft_revision ?? 0),
+          tokenCursor: Number(event.payload.token_cursor ?? 0),
+        });
+      } else {
+        dispatchLiveTranscript({
+          type: "partial",
+          utteranceId: String(event.payload.utterance_id || "legacy-active"),
+          text: String(event.payload.text ?? ""),
+          stableText: String(event.payload.stable_text ?? ""),
+        });
+      }
       setPipelineState("Transcribing");
+      return;
+    }
+    if (event.type === "asr.progress") {
+      const resolving = event.payload.status === "resolving_boundary";
+      setResolvingBoundary(resolving);
+      if (resolving) {
+        setPipelineState("Listening continuously · checking the next words");
+      }
       return;
     }
     if (event.type === "pipeline.degraded" || event.type === "audio.gap") {
@@ -558,19 +702,48 @@ export function ModeratorApp() {
       setPipelineState(`Degraded · ${reason}`);
     } else if (event.type === "pipeline.recovered") {
       const component = String(event.payload.component ?? "");
+      const remainingReasons = Array.isArray(event.payload.remaining_reasons)
+        ? event.payload.remaining_reasons.map(String)
+        : null;
       setPipelineIssues((current) => {
+        if (remainingReasons) {
+          const remainingComponents = new Set(
+            remainingReasons.map((reason) => reason.split(":", 1)[0]),
+          );
+          return Object.fromEntries(
+            Object.entries(current).filter(
+              ([key, issue]) => issue.persistent || remainingComponents.has(key),
+            ),
+          );
+        }
         const next = { ...current };
         delete next[component];
+        for (const key of Object.keys(next)) {
+          if (key.startsWith(`${component}_`)) delete next[key];
+        }
         return next;
       });
       setPipelineState("Live · recovered");
     } else if (event.type === "asr.final") {
-      if (event.payload.segment) {
+      setResolvingBoundary(false);
+      if ("live_draft" in event.payload) {
+        dispatchLiveTranscript({
+          type: "syncDraft",
+          draft: event.payload.live_draft ?? null,
+          revision: Number(event.payload.draft_revision ?? 0),
+          tokenCursor: Number(event.payload.token_cursor ?? 0),
+        });
+      } else if (event.payload.segment) {
         dispatchLiveTranscript({
           type: "final",
           utteranceId: String(event.payload.utterance_id || "legacy-active"),
           segment: event.payload.segment,
           semanticPending: Boolean(event.payload.semantic_pending),
+          displayStableText: String(
+            event.payload.display_stable_text ??
+              event.payload.segment.arabic_text,
+          ),
+          edgeTailPending: Boolean(event.payload.edge_tail_pending),
         });
       }
       setPipelineState(
@@ -582,9 +755,30 @@ export function ModeratorApp() {
       event.type === "semantic.ready" ||
       event.type === "semantic.unit_ready"
     ) {
-      dispatchLiveTranscript({
-        type: "semanticReady",
-        segmentId: event.payload.segment?.id ?? event.segment_id ?? null,
+      if ("live_draft" in event.payload) {
+        dispatchLiveTranscript({
+          type: "syncDraft",
+          draft: event.payload.live_draft ?? null,
+          revision: Number(event.payload.draft_revision ?? 0),
+          tokenCursor: Number(
+            event.payload.live_draft?.token_cursor ??
+              event.payload.token_cursor ??
+              0,
+          ),
+        });
+      } else {
+        dispatchLiveTranscript({
+          type: "semanticReady",
+          segmentId: event.payload.segment?.id ?? event.segment_id ?? null,
+        });
+      }
+      // A completed semantic unit becomes a review tab immediately. If the
+      // operator was watching Live, move to the chronological review queue;
+      // never steal focus from an older caption already being reviewed.
+      setSelectedSegmentId((current) => {
+        if (current !== LIVE_CAPTION_TAB_ID) return current;
+        reviewerChoseTab.current = false;
+        return null;
       });
       setPipelineState("Preparing caption");
     } else if (
@@ -626,7 +820,7 @@ export function ModeratorApp() {
         return null;
       });
     } else if (
-      event.type === "session.publication_settings_changed" &&
+      ["session.publication_settings_changed", "session.output_settings_changed"].includes(event.type) &&
       event.payload.session
     ) {
       const updatedSession = event.payload.session as LiveSession;
@@ -638,7 +832,13 @@ export function ModeratorApp() {
     }
     const incoming = event.payload.segment;
     if (incoming) {
-      if (event.type === "segment.revised") {
+      setSourcePresentations((current) =>
+        applySourcePresentationEvent(current, event),
+      );
+      if (
+        event.type === "segment.revised" &&
+        event.payload.origin === "moderator"
+      ) {
         setModeratorRevisions((current) => ({
           ...current,
           [incoming.id]: Math.max(
@@ -647,15 +847,10 @@ export function ModeratorApp() {
           ),
         }));
       }
-      const provisionalSemanticUnit =
-        (event.type === "semantic.ready" ||
-          event.type === "semantic.unit_ready") &&
-        incoming.verification_status === "pending";
-      // In Verified mode the semantic event contains the fast Nemotron draft.
-      // Keep it in the continuous live field until Cohere resolves it instead
-      // of opening a review tab that visibly rewrites itself moments later.
-      // The verification event carries the first authoritative review text.
-      if (!provisionalSemanticUnit) {
+      // Open the completed caption immediately, even while Verified mode is
+      // still refining it. Keeping that draft in Live made the same Arabic
+      // appear in two tabs and obscured which words still belonged to speech.
+      if (incoming.stage !== "assembling") {
         setSegments((current) => upsert(current, incoming));
       }
       if (!incoming.published && incoming.stage === "review_required") {
@@ -775,6 +970,13 @@ export function ModeratorApp() {
       await inputMonitor.current?.stop();
       inputMonitor.current = null;
       setTestingInput(false);
+      let resolvedMedia: MediaSourceInfo | null = null;
+      if (setup.capture_source === "video_url") {
+        resolvedMedia = await api<MediaSourceInfo>("/api/v2/media-sources", {
+          method: "POST",
+          body: JSON.stringify({ url: setup.video_url.trim() }),
+        });
+      }
       const created = await api<LiveSession>("/api/v2/sessions", {
         method: "POST",
         body: JSON.stringify({
@@ -788,6 +990,7 @@ export function ModeratorApp() {
           input_profile: setup.input_profile,
           review_policy: setup.review_policy,
           auto_publish_delay_seconds: setup.auto_publish_delay_seconds,
+          caption_delivery: setup.caption_delivery,
           phrase_hints: setup.phrase_hints
             .split(/[،,]/)
             .map((phrase) => phrase.trim())
@@ -795,8 +998,14 @@ export function ModeratorApp() {
         }),
       });
       setSession(created);
+      setMediaSource(resolvedMedia);
+      setMediaFailed(false);
+      setMediaResumeAt(0);
+      setMediaPosition(0);
+      setMediaPlayerGeneration((current) => current + 1);
       setSessionModelsReady(false);
       setSegments([]);
+      setSourcePresentations({});
       setActiveView("studio");
       setSelectedSegmentId(null);
       reviewerChoseTab.current = false;
@@ -822,20 +1031,45 @@ export function ModeratorApp() {
         { method: "POST" },
       );
       setSession((current) => current ? { ...started, audience_token: current.audience_token } : started);
-      capture.current = await startAudioCapture(
-        session.id,
-        deviceId,
-        session.input_profile,
-        setTelemetry,
-        captureStatus,
-        {
-          id: captureId.current,
-          label: captureLabel.current,
-          takeover,
-        },
-      );
-      void listAudioInputs(false).then(setDevices).catch(() => undefined);
+      if (mediaSource) {
+        const player = videoElement.current;
+        if (!player) throw new Error("The video player is not ready");
+        capture.current = await startVideoElementCapture(
+          session.id,
+          player,
+          setTelemetry,
+          captureStatus,
+          {
+            id: captureId.current,
+            label: `Video: ${mediaSource.title}`.slice(0, 80),
+            takeover,
+          },
+        );
+        try {
+          await player.play();
+        } catch (caught) {
+          await capture.current.stop();
+          capture.current = null;
+          setMediaPlayerGeneration((current) => current + 1);
+          throw caught;
+        }
+      } else {
+        capture.current = await startAudioCapture(
+          session.id,
+          deviceId,
+          session.input_profile,
+          setTelemetry,
+          captureStatus,
+          {
+            id: captureId.current,
+            label: captureLabel.current,
+            takeover,
+          },
+        );
+        void listAudioInputs(false).then(setDevices).catch(() => undefined);
+      }
       setListening(true);
+      setResolvingBoundary(false);
       setCaptureConflict(null);
       setPipelineIssues((current) =>
         Object.fromEntries(
@@ -855,16 +1089,62 @@ export function ModeratorApp() {
     }
   }
 
+  async function reloadVideo() {
+    if (!mediaSource || listening) return;
+    setBusy(true);
+    setError("");
+    try {
+      const next = await api<MediaSourceInfo>("/api/v2/media-sources", {
+        method: "POST", body: JSON.stringify({ url: mediaSource.webpage_url }),
+      });
+      setMediaResumeAt(mediaPosition);
+      setMediaSource(next);
+      setMediaFailed(false);
+      setMediaPlayerGeneration((current) => current + 1);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "The video could not play. Reload the video link and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function toggleListening() {
     if (!session) return;
     if (listening) {
+      const resumeAt = videoElement.current?.currentTime;
+      videoElement.current?.pause();
       await capture.current?.stop();
       capture.current = null;
+      if (typeof resumeAt === "number" && Number.isFinite(resumeAt)) {
+        setMediaResumeAt(resumeAt);
+        setMediaPosition(resumeAt);
+        setMediaPlayerGeneration((current) => current + 1);
+      }
       setListening(false);
+      setResolvingBoundary(false);
       setPipelineState("Paused");
       return;
     }
     await beginListening(false);
+  }
+
+  async function handleVideoEnded() {
+    if (!listening || !capture.current) return;
+    setBusy(true);
+    try {
+      await capture.current.stop();
+      capture.current = null;
+      setListening(false);
+      setResolvingBoundary(false);
+      setMediaResumeAt(0);
+      setMediaPosition(0);
+      setMediaPlayerGeneration((current) => current + 1);
+      setPipelineState("Video finished");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not finish video capture");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function endSession() {
@@ -878,9 +1158,11 @@ export function ModeratorApp() {
     }
     setBusy(true);
     try {
+      videoElement.current?.pause();
       await capture.current?.stop();
       capture.current = null;
       setListening(false);
+      setResolvingBoundary(false);
       const ended = await api<LiveSession>(
         `/api/v2/sessions/${session.id}/end`,
         { method: "POST" },
@@ -934,9 +1216,15 @@ export function ModeratorApp() {
     setBusy(true);
     try {
       await api(`/api/v2/sessions/${session.id}`, { method: "DELETE" });
+      if (mediaSource) {
+        await api(`/api/v2/media-sources/${mediaSource.id}`, {
+          method: "DELETE",
+        }).catch(() => undefined);
+      }
       eventConnection.current?.close();
       setSession(null);
       setSegments([]);
+      setSourcePresentations({});
       dispatchLiveTranscript({ type: "reset" });
       setActiveView("studio");
       setSelectedSegmentId(null);
@@ -944,6 +1232,7 @@ export function ModeratorApp() {
       setPipelineState("Preflight");
       setPipelineIssues({});
       setCaptureConflict(null);
+      setMediaSource(null);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not delete session");
     } finally {
@@ -964,6 +1253,10 @@ export function ModeratorApp() {
         },
       );
       setSegments((current) => upsert(current, created));
+      setSourcePresentations((current) => ({
+        ...current,
+        [created.id]: sourcePresentationFromSegment(created),
+      }));
       setFallbackText("");
       setActiveView("studio");
     } catch (caught) {
@@ -1015,7 +1308,9 @@ export function ModeratorApp() {
         : hasReviewReady
           ? t("Ready for review")
           : listening
-            ? t("Listening")
+            ? resolvingBoundary
+              ? t("Listening continuously · checking the next words")
+              : t("Listening")
             : translateRuntimeText(pipelineState, t)
       : t("Reconnecting")
     : readiness?.ready
@@ -1064,21 +1359,28 @@ export function ModeratorApp() {
             />
           </div>
         </div>
-        <label className="toolbar-input">
-          <span>{t("Audio input")}</span>
-          <select
-            value={deviceId}
-            onChange={(event) => setDeviceId(event.target.value)}
-          >
-            <option value="">{t("System default")}</option>
-            {devices.map((device, index) => (
-              <option value={device.deviceId} key={device.deviceId}>
-                {device.label ||
-                  t("Audio input {{number}}", { number: index + 1 })}
-              </option>
-            ))}
-          </select>
-        </label>
+        {mediaSource ? (
+          <div className="toolbar-media-source">
+            <span>{t("Test video")}</span>
+            <strong title={mediaSource.title}>{mediaSource.title}</strong>
+          </div>
+        ) : (
+          <label className="toolbar-input">
+            <span>{t("Audio input")}</span>
+            <select
+              value={deviceId}
+              onChange={(event) => setDeviceId(event.target.value)}
+            >
+              <option value="">{t("System default")}</option>
+              {devices.map((device, index) => (
+                <option value={device.deviceId} key={device.deviceId}>
+                  {device.label ||
+                    t("Audio input {{number}}", { number: index + 1 })}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         {session.review_policy === "fast_safe_auto" && (
           <label className="toolbar-delay">
             <span>{t("Review window")}</span>
@@ -1113,6 +1415,30 @@ export function ModeratorApp() {
           </label>
         )}
         <div className="toolbar-actions">
+          {listening && (
+            <button className="button button--quiet" type="button" disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                setError("");
+                try {
+                  await api(`/api/v2/sessions/${session.id}/recover`, { method: "POST" });
+                  setPipelineState("Restarting transcription");
+                } catch (caught) {
+                  setError(caught instanceof Error ? caught.message : "Could not restart transcription");
+                } finally { setBusy(false); }
+              }}>
+              {t("Restart transcription")}
+            </button>
+          )}
+          <button className="button button--quiet" type="button" aria-pressed={Boolean(session.output_paused)}
+            onClick={() => void api<LiveSession>(`/api/v2/sessions/${session.id}/outputs`, { method: "PATCH", body: JSON.stringify({ paused: !session.output_paused }) }).then(setSession).catch((caught) => setError(String(caught)))}>
+            {t(session.output_paused ? "Resume output" : "Pause output")}
+          </button>
+          <button className="button button--quiet moment-flag" type="button" aria-label={t("Flag this moment")} title={t(flaggedAt ? "Moment flagged" : "Flag this moment")}
+            onClick={() => {
+              void api(`/api/v2/sessions/${session.id}/flags`, { method: "POST", body: JSON.stringify({ segment_id: selectedSegmentId && selectedSegmentId !== LIVE_CAPTION_TAB_ID ? selectedSegmentId : undefined }) })
+                .then(() => setFlaggedAt(Date.now())).catch((caught) => setError(String(caught)));
+            }}><Icon name={flaggedAt ? "check" : "review"} /></button>
           <button
             className={`button button--live ${
               listening ? "is-live" : ""
@@ -1243,32 +1569,68 @@ export function ModeratorApp() {
                   />
                 </label>
                 <label>
-                  {t("Audio profile")}
+                  {t("Capture source")}
                   <select
-                    value={setup.input_profile}
+                    value={setup.capture_source}
                     onChange={(event) =>
-                      setSetup({ ...setup, input_profile: event.target.value as InputProfile })
+                      setSetup({
+                        ...setup,
+                        capture_source: event.target.value as CaptureSource,
+                      })
                     }
                   >
-                    <option value="line">{t("Mixer / line feed")}</option>
-                    <option value="microphone">{t("Room microphone")}</option>
+                    <option value="device">{t("Microphone or mixer")}</option>
+                    <option value="video_url">{t("Online video URL")}</option>
                   </select>
                 </label>
-                <label>
-                  {t("Audio input")}
-                  <select
-                    value={deviceId}
-                    onChange={(event) => setDeviceId(event.target.value)}
-                    disabled={testingInput}
-                  >
-                    <option value="">{t("System default")}</option>
-                    {devices.map((device, index) => (
-                      <option value={device.deviceId} key={device.deviceId}>
-                        {device.label || t("Audio input {{number}}", { number: index + 1 })}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {setup.capture_source === "device" ? (
+                  <>
+                    <label>
+                      {t("Audio profile")}
+                      <select
+                        value={setup.input_profile}
+                        onChange={(event) =>
+                          setSetup({ ...setup, input_profile: event.target.value as InputProfile })
+                        }
+                      >
+                        <option value="line">{t("Mixer / line feed")}</option>
+                        <option value="microphone">{t("Room microphone")}</option>
+                      </select>
+                    </label>
+                    <label>
+                      {t("Audio input")}
+                      <select
+                        value={deviceId}
+                        onChange={(event) => setDeviceId(event.target.value)}
+                        disabled={testingInput}
+                      >
+                        <option value="">{t("System default")}</option>
+                        {devices.map((device, index) => (
+                          <option value={device.deviceId} key={device.deviceId}>
+                            {device.label || t("Audio input {{number}}", { number: index + 1 })}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                ) : (
+                  <label className="span-full video-url-field">
+                    {t("Video URL")}
+                    <input
+                      dir="ltr"
+                      placeholder="https://www.youtube.com/watch?v=…"
+                      required
+                      type="url"
+                      value={setup.video_url}
+                      onChange={(event) =>
+                        setSetup({ ...setup, video_url: event.target.value })
+                      }
+                    />
+                    <small>
+                      {t("The video plays here in real time and uses the complete live caption pipeline.")}
+                    </small>
+                  </label>
+                )}
                 <label
                   className={`publication-policy-field ${
                     setup.review_policy === "review_all" ? "span-full" : ""
@@ -1343,6 +1705,7 @@ export function ModeratorApp() {
                 </fieldset>
               </div>
 
+              {setup.capture_source === "device" ? (
               <div className="signal-check">
                 <div>
                   <span>{t("Input signal")}</span>
@@ -1366,6 +1729,15 @@ export function ModeratorApp() {
                   {t("Refresh inputs")}
                 </button>
               </div>
+              ) : (
+                <div className="video-source-note">
+                  <Icon name="play" />
+                  <div>
+                    <strong>{t("Real-time test playback")}</strong>
+                    <span>{t("Nothing is downloaded or saved; playback audio is streamed through live capture.")}</span>
+                  </div>
+                </div>
+              )}
 
               {advancedEnabled && (
                 <section className="advanced-panel">
@@ -1377,6 +1749,12 @@ export function ModeratorApp() {
                     </div>
                   </header>
                   <div className="production-form-grid">
+                    <label>{t("Caption delivery")}
+                      <select value={setup.caption_delivery} onChange={(event) => setSetup({ ...setup, caption_delivery: event.target.value as "early" | "verified" })}>
+                        <option value="early">{t("Early, with verified correction")}</option>
+                        <option value="verified">{t("Wait for verification")}</option>
+                      </select>
+                    </label>
                     <label>
                       {t("Transcription mode")}
                       <select
@@ -1511,6 +1889,90 @@ export function ModeratorApp() {
 
             {error && <p className="global-error" dir="auto">{translateRuntimeText(error, t)}</p>}
 
+            {mediaSource && session.status !== "ended" && (
+              <section className={`video-test-player ${listening ? "is-live" : ""}`}>
+                <header>
+                  <div>
+                    <p className="eyebrow">{t("Test video")}</p>
+                    <h2>{mediaSource.title}</h2>
+                    <span>
+                      {[mediaSource.uploader, mediaSource.duration_seconds
+                        ? formatMediaDuration(mediaSource.duration_seconds)
+                        : null]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </div>
+                  <div className="video-test-player__status" role="status">
+                    <i />
+                    {listening
+                      ? t("Playing through the live pipeline")
+                      : t("Choose a starting point, then press Go live")}
+                  </div>
+                </header>
+                <video
+                  data-source-id={mediaSource?.id}
+                  key={`${mediaSource.id}-${mediaPlayerGeneration}`}
+                  onEnded={() => void handleVideoEnded()}
+                  onLoadedMetadata={(event) => {
+                    setMediaFailed(false);
+                    const player = event.currentTarget;
+                    player.currentTime = Math.min(
+                      mediaResumeAt,
+                      Number.isFinite(player.duration) ? player.duration : mediaResumeAt,
+                    );
+                    setMediaPosition(player.currentTime);
+                  }}
+                  onTimeUpdate={(event) =>
+                    setMediaPosition(event.currentTarget.currentTime)
+                  }
+                  onError={() => {
+                    setMediaFailed(true);
+                    setError("The video could not play. Reload the video link and try again.");
+                  }}
+                  playsInline
+                  preload="metadata"
+                  ref={videoElement}
+                  src={mediaSource.content_url}
+                />
+                {mediaFailed && !listening && (
+                  <button type="button" disabled={busy} onClick={() => void reloadVideo()}>
+                    {t("Reload video")}
+                  </button>
+                )}
+                <div className="video-test-player__scrubber">
+                  <input
+                    aria-label={t("Video position")}
+                    disabled={listening}
+                    max={Math.max(1, mediaSource.duration_seconds ?? 1)}
+                    min={0}
+                    onChange={(event) => {
+                      const position = event.currentTarget.valueAsNumber;
+                      setMediaPosition(position);
+                      setMediaResumeAt(position);
+                      if (videoElement.current) {
+                        videoElement.current.currentTime = position;
+                      }
+                    }}
+                    step={0.1}
+                    type="range"
+                    value={Math.min(
+                      mediaPosition,
+                      mediaSource.duration_seconds ?? mediaPosition,
+                    )}
+                  />
+                  <output>
+                    {formatMediaDuration(mediaPosition)} / {formatMediaDuration(
+                      mediaSource.duration_seconds ?? 0,
+                    )}
+                  </output>
+                </div>
+                {listening && (
+                  <small>{t("Pause from the live toolbar before seeking in the video.")}</small>
+                )}
+              </section>
+            )}
+
             {session.status === "ended" && (
               <section className="production-completion">
                 <span className="completion-mark"><Icon name="check" /></span>
@@ -1555,10 +2017,10 @@ export function ModeratorApp() {
                   includeLive={liveTabAvailable}
                   listening={listening}
                   onSelect={selectCaptionTab}
-                  segments={pendingQueue}
+                  segments={presentedPendingQueue}
                   selectedId={selectedSegmentId}
                 />
-                {selectedPending ? (
+                {selectedPending && selectedPresentedPending ? (
                   <div className="review-layout">
                     <div className="active-review">
                       <SegmentCard
@@ -1575,15 +2037,15 @@ export function ModeratorApp() {
                         latestModeratorRevision={
                           moderatorRevisions[selectedPending.id]
                         }
-                        onChange={(incoming) =>
-                          setSegments((current) => upsert(current, incoming))
-                        }
+                        onChange={applyModeratorSegment}
                         onDiscard={removeCaptionFromReview}
                         queuePosition={
                           pendingQueue.findIndex((item) => item.id === selectedPending.id) + 1
                         }
-                        segment={selectedPending}
+                        segment={selectedPresentedPending}
                         targetLocales={session.target_locales}
+                        earlyOutput={session.caption_delivery === "early"}
+                        outputs={outputs.filter((output) => output.segment_id === selectedPending.id)}
                       />
                     </div>
                   </div>
@@ -1593,9 +2055,11 @@ export function ModeratorApp() {
                       <section className="review-field review-field--arabic">
                         <header>
                           <span>{t("Arabic")}</span>
+                          {checkpointState && listening && <small role="status">{t(checkpointState)}</small>}
                         </header>
                         <UnifiedArabicFlow
                           listening={listening}
+                          resolvingBoundary={resolvingBoundary}
                           transcript={liveTranscript}
                         />
                       </section>
@@ -1670,14 +2134,14 @@ export function ModeratorApp() {
                       latestModeratorRevision={
                         moderatorRevisions[segment.id]
                       }
-                      onChange={(incoming) => setSegments((current) => upsert(current, incoming))}
+                      onChange={applyModeratorSegment}
                       onDiscard={(segmentId) =>
-                        setSegments((current) =>
-                          current.filter((item) => item.id !== segmentId),
-                        )
+                        removeCaptionFromReview(segmentId)
                       }
                       segment={segment}
                       targetLocales={session.target_locales}
+                      earlyOutput={session.caption_delivery === "early"}
+                      outputs={outputs.filter((output) => output.segment_id === segment.id)}
                     />
                   ))}
                   {published.length === 0 && (
@@ -1736,10 +2200,11 @@ export function ModeratorApp() {
         <StudioDrawer
           description={t("Share captions and connect another moderator device.")}
           onClose={() => setAudienceDrawerOpen(false)}
-          title={t("Audience & phone access")}
+          title={t("Outputs")}
         >
           {session ? (
             <>
+              <OutputsPanel session={session} currentSeconds={() => capture.current?.sessionSeconds?.() ?? session.audio_sample_cursor / 16000} />
               <section className="drawer-preview">
                 <header>
                   <strong>{t("Audience preview")}</strong>

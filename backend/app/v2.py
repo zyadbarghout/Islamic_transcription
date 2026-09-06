@@ -21,7 +21,9 @@ from fastapi import (
 from fastapi.responses import Response as FastAPIResponse
 
 from .live_auth import live_auth
-from .live_exports import export_zip, transcript_text
+from .live_exports import export_zip, transcript_text, subtitle_text
+from .caption_outputs import MediaClockAnchor
+from pydantic import BaseModel, Field
 from .live_models import (
     EngineHypothesis,
     LiveSegment,
@@ -46,9 +48,103 @@ from .live_models import (
 )
 from .live_service import CaptureConflict, live_runtime, venue_tls_ca_path
 from .live_store import RevisionConflict
+from .media_sources import MediaSourceInfo, MediaSourceRequest, media_sources
 
 
 router = APIRouter(prefix="/api/v2", tags=["live-v2"])
+
+
+class OutputSettingsPatch(BaseModel):
+    paused: bool
+
+
+class TrialFlag(BaseModel):
+    segment_id: UUID | None = None
+    note: str = Field(default="", max_length=500)
+
+
+@router.post("/sessions/{session_id}/output-token", dependencies=[Depends(live_auth.require_admin)])
+def output_token(session_id: UUID, revoke_previous: bool = False):
+    session = _session_or_404(session_id)
+    if revoke_previous:
+        session = live_runtime.store.revoke_output_tokens(session_id)
+    return {"token": live_auth.issue_output(session_id, session.output_token_version)}
+
+
+@router.patch("/sessions/{session_id}/outputs", dependencies=[Depends(live_auth.require_admin)])
+async def pause_outputs(session_id: UUID, body: OutputSettingsPatch):
+    session = _session_or_404(session_id)
+    if session.status in {"ending", "ended"}:
+        raise HTTPException(409, "The session has ended")
+    async with live_runtime.pipeline._publication_locks[session_id]:
+        session = live_runtime.store.set_output_paused(session_id, body.paused)
+        live_runtime.store.audit(session_id, "outputs.paused" if body.paused else "outputs.resumed", "moderator", {})
+        if not body.paused:
+            live_runtime.pipeline.outputs.flush(session_id)
+            await live_runtime.pipeline._flush_publication_queue_locked(session_id)
+    live_runtime.broker.publish(session_id, "session.output_settings_changed", {"session": session.model_dump(mode="json")}, audience_visible=True)
+    return session
+
+
+@router.get("/sessions/{session_id}/outputs")
+def output_snapshot(session_id: UUID, token: str = Query()):
+    session = _session_or_404(session_id)
+    if not (live_auth.output_allowed(token, session_id, session.output_token_version) or live_auth.audience_allowed(token, session_id)):
+        raise HTTPException(401, "Invalid or expired output link")
+    return {"session": _public_output_session(session), "outputs": live_runtime.pipeline.outputs.published(session_id)}
+
+
+def _public_output_session(session: LiveSession) -> dict:
+    # Output links cannot reveal operator hints, configuration, or other tokens.
+    return session.model_dump(mode="json", include={
+        "id", "title", "speaker", "status", "source_locale", "target_locale",
+        "target_locales", "caption_delivery", "output_paused",
+    })
+
+
+@router.get("/sessions/{session_id}/sync", dependencies=[Depends(live_auth.require_admin)])
+def sync_markers(session_id: UUID):
+    _session_or_404(session_id)
+    return live_runtime.pipeline.outputs.anchors(session_id)
+
+
+@router.post("/sessions/{session_id}/sync", dependencies=[Depends(live_auth.require_admin)])
+def add_sync_marker(session_id: UUID, body: MediaClockAnchor):
+    _session_or_404(session_id)
+    return live_runtime.pipeline.outputs.add_anchor(session_id, body)
+
+
+@router.post("/sessions/{session_id}/flags", dependencies=[Depends(live_auth.require_admin)])
+def flag_moment(session_id: UUID, body: TrialFlag):
+    session = _session_or_404(session_id)
+    timings = {}
+    if body.segment_id:
+        segment = _segment_or_404(body.segment_id)
+        if segment.session_id != session_id:
+            raise HTTPException(404, "Caption is not in this session")
+        timings = segment.stage_timings_ms
+    live_runtime.store.audit(session_id, "trial.flagged", "moderator", {
+        "segment_id": str(body.segment_id) if body.segment_id else None,
+        "sample_cursor": session.audio_sample_cursor, "timings": timings, "note": body.note,
+    })
+    return {"recorded": True}
+
+
+@router.get("/sessions/{session_id}/subtitles", dependencies=[Depends(live_auth.require_admin)])
+def export_subtitles(session_id: UUID, locale: str = Query(default="en", pattern="^(ar|en|de)$"),
+                     format: str = Query(default="srt", pattern="^(srt|vtt)$"),
+                     clock: str = Query(default="session", pattern="^(session|media)$"),
+                     source_id: str = "recording", offset_seconds: float = Query(default=0, ge=-86400, le=86400)):
+    _session_or_404(session_id)
+    anchors = [a for a in live_runtime.pipeline.outputs.anchors(session_id) if a.source_id == source_id] if clock == "media" else []
+    if clock == "media" and not anchors:
+        raise HTTPException(422, "Add a recording sync marker first")
+    try:
+        content = subtitle_text(live_runtime.store.segments(session_id), locale, format, anchors=anchors, offset_seconds=offset_seconds)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return FastAPIResponse(content, media_type="text/vtt" if format == "vtt" else "application/x-subrip",
+                           headers={"Content-Disposition": f'attachment; filename="captions-{locale}.{format}"', "Cache-Control": "no-store"})
 
 
 def _session_or_404(session_id: UUID) -> LiveSession:
@@ -180,6 +276,47 @@ def auth_status() -> dict:
     return {"authentication_enabled": live_auth.enabled}
 
 
+@router.post(
+    "/media-sources",
+    response_model=MediaSourceInfo,
+    status_code=201,
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def resolve_media_source(body: MediaSourceRequest) -> MediaSourceInfo:
+    try:
+        return await media_sources.resolve(str(body.url))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.get(
+    "/media-sources/{source_id}/content",
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def media_source_content(source_id: UUID, request: Request):
+    return await media_sources.proxy(source_id, request)
+
+
+@router.head(
+    "/media-sources/{source_id}/content",
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def media_source_content_head(source_id: UUID, request: Request):
+    return await media_sources.proxy(source_id, request)
+
+
+@router.delete(
+    "/media-sources/{source_id}",
+    status_code=204,
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def delete_media_source(source_id: UUID) -> FastAPIResponse:
+    await media_sources.delete(source_id)
+    return FastAPIResponse(status_code=204)
+
+
 @router.get(
     "/sessions",
     response_model=list[LiveSession],
@@ -277,10 +414,13 @@ async def update_publication_settings(
     body: SessionPublicationPatch,
 ) -> LiveSession:
     _session_or_404(session_id)
-    return await live_runtime.pipeline.update_publication_delay(
-        session_id,
-        body.auto_publish_delay_seconds,
-    )
+    try:
+        return await live_runtime.pipeline.update_publication_delay(
+            session_id,
+            body.auto_publish_delay_seconds,
+        )
+    except RevisionConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post(
@@ -289,11 +429,18 @@ async def update_publication_settings(
     dependencies=[Depends(live_auth.require_admin)],
 )
 async def end_session(session_id: UUID) -> LiveSession:
-    _session_or_404(session_id)
+    previous = _session_or_404(session_id)
+    if previous.status == "ended":
+        return previous
+    try:
+        await live_runtime.begin_ending(session_id)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
     await live_runtime.stop_session_audio(session_id)
-    await live_runtime.pipeline.drain(session_id)
-    session = live_runtime.store.set_session_status(session_id, "ended")
-    await live_runtime.release_session_models(session)
+    await live_runtime.pipeline.drain(session_id, timeout=35)
+    ending_session = live_runtime.store.session(session_id)
+    await live_runtime.release_session_models(ending_session)
+    session = await live_runtime.finish_ending(session_id)
     event = live_runtime.broker.publish(
         session_id,
         "session.ended",
@@ -343,7 +490,7 @@ def session_metrics(session_id: UUID) -> dict:
 )
 def export_session_zip(session_id: UUID) -> FastAPIResponse:
     session = _session_or_404(session_id)
-    payload = export_zip(session, live_runtime.store.segments(session_id))
+    payload = export_zip(session, live_runtime.store.segments(session_id), anchors=live_runtime.pipeline.outputs.anchors(session_id))
     return FastAPIResponse(
         payload,
         media_type="application/zip",
@@ -376,13 +523,16 @@ def export_session_text(session_id: UUID) -> FastAPIResponse:
     status_code=204,
     dependencies=[Depends(live_auth.require_admin)],
 )
-def delete_session(session_id: UUID) -> FastAPIResponse:
+async def delete_session(session_id: UUID) -> FastAPIResponse:
     session = _session_or_404(session_id)
     if session_id in live_runtime._active_audio:
         raise HTTPException(409, "Stop audio capture before deleting the session")
     if session.status != "ended":
         raise HTTPException(409, "End the session before deleting it")
-    live_runtime.store.delete_session(session_id)
+    try:
+        await live_runtime.delete_ended_session(session_id)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return FastAPIResponse(status_code=204)
 
 
@@ -398,7 +548,9 @@ async def inject_final_transcript(
     confidence: float | None = Body(default=None, embed=True, ge=0, le=1),
 ) -> LiveSegment:
     """Operational fallback for a typed/pasted transcript; does not accept audio."""
-    _session_or_404(session_id)
+    session = _session_or_404(session_id)
+    if session.status in {"ending", "ended"}:
+        raise HTTPException(409, "This session is ending or has ended")
     return await live_runtime.pipeline.final(
         session_id,
         EngineHypothesis(
@@ -542,6 +694,7 @@ async def suggest_segment_replacements(
             body.start_char,
             body.end_char,
             previous_context,
+            include_model=body.include_model,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -746,17 +899,19 @@ async def accept_reference(
 async def event_socket(
     websocket: WebSocket,
     session_id: UUID,
-    role: str = Query(default="audience", pattern="^(moderator|audience)$"),
+    role: str = Query(default="audience", pattern="^(moderator|audience|output)$"),
     after_seq: int = Query(default=0, ge=0),
     token: str | None = Query(default=None),
 ) -> None:
     try:
-        live_runtime.store.session(session_id)
+        socket_session = live_runtime.store.session(session_id)
     except KeyError:
         await websocket.close(code=4404)
         return
     if role == "moderator":
         allowed = live_auth.websocket_admin(websocket)
+    elif role == "output":
+        allowed = live_auth.output_allowed(token, session_id, socket_session.output_token_version)
     else:
         allowed = live_auth.audience_allowed(token, session_id)
     if not allowed:
@@ -765,17 +920,108 @@ async def event_socket(
     await websocket.accept()
     subscription = live_runtime.broker.subscribe(session_id, role)
     delivered_seq = after_seq
+    observed_drops = 0
     disconnect_task: asyncio.Task | None = None
     event_task: asyncio.Task | None = None
-    try:
-        replay = live_runtime.store.events_after(
-            session_id, after_seq, audience_only=role == "audience"
+    output_types = {"caption.published", "caption.updated", "segments.discarded", "session.ended", "session.output_settings_changed"}
+
+    def wire_event(event):
+        data = event.model_dump(mode="json")
+        if role != "moderator" and isinstance(data["payload"].get("session"), dict):
+            allowed = set(_public_output_session(socket_session))
+            data["payload"]["session"] = {key: value for key, value in data["payload"]["session"].items() if key in allowed}
+        return data
+
+    async def replay_through(watermark: int) -> None:
+        nonlocal delivered_seq
+        while delivered_seq < watermark:
+            page = live_runtime.store.events_after(
+                session_id,
+                delivered_seq,
+                audience_only=role != "moderator",
+                through_seq=watermark,
+                limit=500,
+            )
+            if not page:
+                # Moderator-only events legitimately leave holes in an
+                # audience cursor. Advance to the watermark without inventing
+                # contiguous public sequence numbers.
+                delivered_seq = watermark
+                return
+            for event in page:
+                if event.seq <= delivered_seq:
+                    continue
+                if role != "output" or event.type in output_types:
+                    await websocket.send_json(wire_event(event))
+                delivered_seq = event.seq
+            if len(page) < 500:
+                delivered_seq = max(delivered_seq, watermark)
+                return
+
+    async def send_snapshot(watermark: int) -> None:
+        nonlocal delivered_seq
+        session = live_runtime.store.session(session_id)
+        segments = live_runtime.store.segments(
+            session_id,
+            published_only=role != "moderator",
         )
-        for event in replay:
-            await websocket.send_json(event.model_dump(mode="json"))
-            delivered_seq = max(delivered_seq, event.seq)
+        await websocket.send_json(
+            {
+                "type": "stream.snapshot",
+                "session_id": str(session_id),
+                "seq": watermark,
+                "segment_id": None,
+                "revision": None,
+                "occurred_at": datetime.now(timezone.utc).isoformat(),
+                "payload": {
+                    "session": session.model_dump(mode="json") if role == "moderator" else _public_output_session(session),
+                    "segments": [
+                        segment.model_dump(mode="json") for segment in segments
+                    ] if role != "output" else [],
+                    "outputs": [output.model_dump(mode="json") for output in live_runtime.pipeline.outputs.published(session_id)],
+                    "live_draft": (
+                        live_runtime.pipeline._draft_payload(
+                            live_runtime.store.live_draft(session_id)
+                        )
+                        if role == "moderator"
+                        else None
+                    ),
+                    "reset_seq": watermark,
+                },
+            }
+        )
+        delivered_seq = watermark
+
+    try:
+        retained_min, replay_watermark = live_runtime.store.event_window(session_id)
+        if retained_min is not None and after_seq < retained_min - 1:
+            await send_snapshot(replay_watermark)
+        else:
+            await replay_through(replay_watermark)
+            if after_seq == 0:
+                await send_snapshot(replay_watermark)
         disconnect_task = asyncio.create_task(websocket.receive())
         while True:
+            if role == "output" and not live_auth.output_allowed(token, session_id, live_runtime.store.session(session_id).output_token_version):
+                await websocket.close(code=4401)
+                break
+            if subscription.dropped_events > observed_drops:
+                observed_drops = subscription.dropped_events
+                _minimum, catchup_watermark = live_runtime.store.event_window(
+                    session_id
+                )
+                await websocket.send_json(
+                    {
+                        "type": "stream.resync",
+                        "session_id": str(session_id),
+                        "seq": delivered_seq,
+                        "segment_id": None,
+                        "revision": None,
+                        "occurred_at": datetime.now(timezone.utc).isoformat(),
+                        "payload": {"through_seq": catchup_watermark},
+                    }
+                )
+                await replay_through(catchup_watermark)
             event_task = asyncio.create_task(subscription.queue.get())
             done, _pending = await asyncio.wait(
                 {disconnect_task, event_task},
@@ -787,8 +1033,28 @@ async def event_socket(
                 break
             if event_task in done:
                 event = event_task.result()
-                await websocket.send_json(event.model_dump(mode="json"))
-                delivered_seq = max(delivered_seq, event.seq)
+                if subscription.dropped_events > observed_drops:
+                    observed_drops = subscription.dropped_events
+                    _minimum, catchup_watermark = live_runtime.store.event_window(
+                        session_id
+                    )
+                    await websocket.send_json(
+                        {
+                            "type": "stream.resync",
+                            "session_id": str(session_id),
+                            "seq": delivered_seq,
+                            "segment_id": None,
+                            "revision": None,
+                            "occurred_at": datetime.now(timezone.utc).isoformat(),
+                            "payload": {"through_seq": catchup_watermark},
+                        }
+                    )
+                    await replay_through(catchup_watermark)
+                    continue
+                if event.seq > delivered_seq:
+                    if role != "output" or event.type in output_types:
+                        await websocket.send_json(wire_event(event))
+                    delivered_seq = event.seq
             else:
                 event_task.cancel()
                 await websocket.send_json(
@@ -811,6 +1077,17 @@ async def event_socket(
         live_runtime.broker.unsubscribe(subscription)
 
 
+@router.post("/sessions/{session_id}/recover", status_code=202, dependencies=[Depends(live_auth.require_admin)])
+async def recover_capture(session_id: UUID):
+    try:
+        await live_runtime.recover_capture(session_id)
+        return {"recovering": True}
+    except KeyError as exc:
+        raise HTTPException(404, "Session not found") from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @router.websocket("/sessions/{session_id}/audio")
 async def audio_socket(
     websocket: WebSocket,
@@ -827,7 +1104,7 @@ async def audio_socket(
     except KeyError:
         await websocket.close(code=4404)
         return
-    if session.status == "ended":
+    if session.status in {"ending", "ended"}:
         await websocket.close(code=4409)
         return
     await websocket.accept()
@@ -853,6 +1130,7 @@ async def audio_socket(
         await websocket.send_json({"type": "error", "detail": str(exc)})
         await websocket.close(code=4409)
         return
+    connection_generation = getattr(stream, "connection_generation", 0)
     await websocket.send_json(
         {
             "type": "capture.ready",
@@ -863,6 +1141,7 @@ async def audio_socket(
             "occurred_at": datetime.now(timezone.utc).isoformat(),
             "payload": {
                 "owner": owner,
+                "audio_sample_cursor": round(stream.timeline_end_seconds * 16000),
                 "last_accepted_audio_seq": (
                     stream.last_seq if stream.last_seq is not None else -1
                 ),
@@ -883,6 +1162,7 @@ async def audio_socket(
                     session_id,
                     capture_id,
                     stopped=True,
+                    connection_generation=connection_generation,
                 )
                 stream_closed = True
                 await websocket.send_json(
@@ -899,7 +1179,12 @@ async def audio_socket(
                 break
             if packet is None:
                 continue
-            if not live_runtime.owns_audio(session_id, capture_id, stream):
+            if not live_runtime.owns_audio(
+                session_id,
+                capture_id,
+                stream,
+                connection_generation,
+            ):
                 await websocket.send_json(
                     {
                         "type": "error",
@@ -948,6 +1233,11 @@ async def audio_socket(
                 break
             if accepted_seq is None:
                 accepted_seq = seq
+            if seq % 50 == 0 and hasattr(stream, "timeline_end_seconds"):
+                live_runtime.store.set_audio_sample_cursor(
+                    session_id,
+                    round(stream.timeline_end_seconds * 16_000),
+                )
             if seq % 5 == 0 or flags & 1 or accepted_seq != seq:
                 await websocket.send_json(
                     {
@@ -972,4 +1262,5 @@ async def audio_socket(
                 session_id,
                 capture_id,
                 stopped=False,
+                connection_generation=connection_generation,
             )

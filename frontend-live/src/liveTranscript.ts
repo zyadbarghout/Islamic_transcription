@@ -1,4 +1,4 @@
-import type { LiveSegment } from "./types";
+import type { LiveDraft, LiveSegment } from "./types";
 
 export interface LiveUtteranceText {
   id: string;
@@ -9,15 +9,11 @@ export interface LiveUtteranceText {
 }
 
 export interface LiveTranscriptState {
+  draftRevision: number;
+  tokenCursor: number;
   pendingSegmentId: string | null;
   pendingText: string;
-  /**
-   * The semantic unit has left the live pipeline, but remains as a visual
-   * bridge until the next stable utterance is actually available.  This
-   * prevents the live field from flashing empty between semantic finalization
-   * and the next manager's partial event.
-   */
-  pendingCommitted: boolean;
+  edgeTailPending: boolean;
   utterances: LiveUtteranceText[];
   nextOrder: number;
 }
@@ -34,14 +30,24 @@ export type LiveTranscriptAction =
       utteranceId: string | null;
       segment: LiveSegment;
       semanticPending: boolean;
+      displayStableText?: string;
+      edgeTailPending?: boolean;
     }
   | { type: "semanticReady"; segmentId: string | null }
+  | {
+      type: "syncDraft";
+      draft: LiveDraft | null;
+      revision: number;
+      tokenCursor: number;
+    }
   | { type: "reset" };
 
 export const emptyLiveTranscript: LiveTranscriptState = {
+  draftRevision: 0,
+  tokenCursor: 0,
   pendingSegmentId: null,
   pendingText: "",
-  pendingCommitted: false,
+  edgeTailPending: false,
   utterances: [],
   nextOrder: 0,
 };
@@ -115,6 +121,18 @@ function commonWordPrefix(left: string, right: string): string {
   return a.slice(0, count).join(" ");
 }
 
+function preferConfirmedStable(supplied: string, inferred: string): string {
+  const suppliedWords = clean(supplied).split(" ").filter(Boolean);
+  const inferredWords = clean(inferred).split(" ").filter(Boolean);
+  if (!suppliedWords.length) return inferredWords.join(" ");
+  if (inferredWords.length <= suppliedWords.length) return suppliedWords.join(" ");
+  const preservesSupplied = suppliedWords.every(
+    (word, index) =>
+      normalizedArabicWord(word) === normalizedArabicWord(inferredWords[index] ?? ""),
+  );
+  return preservesSupplied ? inferredWords.join(" ") : suppliedWords.join(" ");
+}
+
 function monotonicStable(previous: string, candidate: string): string {
   const oldValue = clean(previous);
   const newValue = clean(candidate);
@@ -142,11 +160,29 @@ export function liveTranscriptReducer(
   action: LiveTranscriptAction,
 ): LiveTranscriptState {
   if (action.type === "reset") return emptyLiveTranscript;
+  if (action.type === "syncDraft") {
+    if (action.revision < state.draftRevision) return state;
+    return {
+      ...state,
+      draftRevision: action.revision,
+      tokenCursor: action.tokenCursor,
+      pendingSegmentId: action.draft?.id ?? null,
+      pendingText: clean(action.draft?.text ?? ""),
+      edgeTailPending: false,
+      utterances: [],
+    };
+  }
   if (action.type === "semanticReady") {
     if (!action.segmentId || action.segmentId !== state.pendingSegmentId) return state;
-    // Do not clear the completed words before a replacement live utterance is
-    // visible. The next partial/final atomically retires this visual bridge.
-    return { ...state, pendingCommitted: true };
+    // A semantic unit has one visual owner. Once it becomes a caption tab it
+    // must leave the live buffer in the same render; any newer utterance stays
+    // here and continues independently.
+    return {
+      ...state,
+      pendingSegmentId: null,
+      pendingText: "",
+      edgeTailPending: false,
+    };
   }
   if (action.type === "final") {
     const utterances = action.utteranceId
@@ -156,20 +192,21 @@ export function liveTranscriptReducer(
       ...state,
       utterances,
       pendingSegmentId: action.semanticPending ? action.segment.id : null,
-      pendingText: action.semanticPending ? action.segment.arabic_text : "",
-      pendingCommitted: false,
+      pendingText: action.semanticPending
+        ? clean(action.displayStableText ?? action.segment.arabic_text)
+        : "",
+      edgeTailPending: Boolean(action.semanticPending && action.edgeTailPending),
     };
   }
 
   const text = clean(action.text);
   if (!text) return state;
-  const retireCommittedPending = state.pendingCommitted;
   const index = state.utterances.findIndex((item) => item.id === action.utteranceId);
   const previous = index >= 0 ? state.utterances[index] : undefined;
   const inferredStable = previous ? commonWordPrefix(previous.full, text) : "";
   const stable = monotonicStable(
     previous?.stable ?? "",
-    clean(action.stableText) || inferredStable,
+    preferConfirmedStable(action.stableText, inferredStable),
   );
   const incoming: LiveUtteranceText = {
     id: action.utteranceId,
@@ -184,9 +221,7 @@ export function liveTranscriptReducer(
   utterances.sort((left, right) => left.order - right.order);
   return {
     ...state,
-    pendingSegmentId: retireCommittedPending ? null : state.pendingSegmentId,
-    pendingText: retireCommittedPending ? "" : state.pendingText,
-    pendingCommitted: false,
+    edgeTailPending: false,
     utterances,
     nextOrder: previous ? state.nextOrder : state.nextOrder + 1,
   };

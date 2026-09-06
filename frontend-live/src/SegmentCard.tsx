@@ -1,9 +1,17 @@
-import { useEffect, useId, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { api } from "./api";
 import { translateRuntimeText, useI18n } from "./i18n";
 import { ReferenceSourceDrawer, TypedCaption } from "./SacredText";
 import type {
   CaptionTextRun,
+  CaptionOutput,
   LiveReference,
   LiveSegment,
   ReferenceSearchResponse,
@@ -17,6 +25,8 @@ import type {
 interface SegmentCardProps {
   segment: LiveSegment;
   targetLocales?: TargetLocale[];
+  earlyOutput?: boolean;
+  outputs?: CaptionOutput[];
   canPublish?: boolean;
   queuePosition?: number;
   advanced?: boolean;
@@ -81,6 +91,7 @@ const sourceLabels: Record<TextSuggestion["source"], string> = {
   venue_hint: "Venue hint",
   terminology: "Terminology",
   reference_candidate: "Reference candidate",
+  asr_candidate: "Alternative transcription",
   quran_vocabulary: "Quran vocabulary",
   local_context: "Local context",
 };
@@ -384,13 +395,17 @@ function normalizedArabicToken(token: TokenSpan): string {
 export function asrWordAlternatives(
   currentText: string,
   candidates: LiveSegment["asr_candidates"],
+  exposeReviewCandidates = false,
 ): AsrWordAlternative[] {
   // Once verification has selected an authoritative transcript, the rejected
   // engine output is diagnostic evidence—not an editing recommendation. The
   // old UI presented that rejected wording as "Possible wording" and a single
   // click could replace Cohere/Quran-supported text with the known-worse live
   // hypothesis. Contextual reviewer suggestions remain available separately.
-  if (candidates.some((candidate) => candidate.selected)) return [];
+  if (
+    candidates.some((candidate) => candidate.selected) &&
+    !exposeReviewCandidates
+  ) return [];
 
   const currentTokens = tokenSpans(currentText, "arabic");
   const alternatives = new Map<string, AsrWordAlternative>();
@@ -419,29 +434,101 @@ export function asrWordAlternatives(
       }
     }
 
+    type DiffRange = {
+      leftStart: number;
+      leftEnd: number;
+      rightStart: number;
+      rightEnd: number;
+    };
+    const ranges: DiffRange[] = [];
     let left = 0;
     let right = 0;
-    let removed: TokenSpan[] = [];
-    let added: TokenSpan[] = [];
-    const flush = () => {
-      if (!removed.length && !added.length) return;
-      let affected = removed;
-      let replacement = added.map((token) => token.text).join(" ");
-      if (!affected.length) {
-        const anchor = currentTokens[Math.max(0, left - 1)] ?? currentTokens[left];
-        if (!anchor) {
-          removed = [];
-          added = [];
-          return;
-        }
-        affected = [anchor];
-        replacement = left > 0
-          ? `${anchor.text} ${replacement}`
-          : `${replacement} ${anchor.text}`;
+    while (left < currentTokens.length || right < candidateTokens.length) {
+      if (
+        left < currentTokens.length &&
+        right < candidateTokens.length &&
+        normalizedArabicToken(currentTokens[left]) ===
+          normalizedArabicToken(candidateTokens[right])
+      ) {
+        left += 1;
+        right += 1;
+        continue;
       }
+      const range: DiffRange = {
+        leftStart: left,
+        leftEnd: left,
+        rightStart: right,
+        rightEnd: right,
+      };
+      while (left < currentTokens.length || right < candidateTokens.length) {
+        if (
+          left < currentTokens.length &&
+          right < candidateTokens.length &&
+          normalizedArabicToken(currentTokens[left]) ===
+            normalizedArabicToken(candidateTokens[right])
+        ) break;
+        if (
+          right < candidateTokens.length &&
+          (left >= currentTokens.length ||
+            lcs[left][right + 1] > lcs[left + 1][right])
+        ) {
+          right += 1;
+          range.rightEnd = right;
+        } else if (left < currentTokens.length) {
+          left += 1;
+          range.leftEnd = left;
+        }
+      }
+      ranges.push(range);
+    }
+
+    // Cohere often changes a short phrase around one shared function word.
+    // Showing separate delete/insert chips is confusing (for example
+    // ``موسيقى إنه هو`` -> ``إنه هو الغفور الرحيم``). Merge corrections
+    // separated by at most one unchanged token into one contextual action.
+    const merged = ranges.reduce<DiffRange[]>((items, range) => {
+      const previous = items.at(-1);
+      if (
+        previous &&
+        range.leftStart - previous.leftEnd <= 1 &&
+        range.rightStart - previous.rightEnd <= 1
+      ) {
+        previous.leftEnd = range.leftEnd;
+        previous.rightEnd = range.rightEnd;
+      } else {
+        items.push({ ...range });
+      }
+      return items;
+    }, []);
+
+    for (const rawRange of merged) {
+      const range = { ...rawRange };
+      if (range.leftStart === range.leftEnd) {
+        if (range.leftStart > 0) {
+          range.leftStart -= 1;
+          range.rightStart = Math.max(0, range.rightStart - 1);
+        } else if (currentTokens.length) {
+          range.leftEnd = 1;
+          range.rightEnd = Math.min(candidateTokens.length, range.rightEnd + 1);
+        }
+      }
+      const affected = currentTokens.slice(range.leftStart, range.leftEnd);
+      const replacementTokens = candidateTokens.slice(
+        range.rightStart,
+        range.rightEnd,
+      );
+      // A verifier whose retained audio began late can disagree with an
+      // entire paragraph prefix. That is useful diagnostic evidence, but not
+      // a safe one-click replacement. Keep only localized corrections.
+      if (
+        !affected.length ||
+        affected.length > 12 ||
+        replacementTokens.length > 12
+      ) continue;
       const start = affected[0].start;
       const end = affected.at(-1)!.end;
       const current = currentText.slice(start, end);
+      const replacement = replacementTokens.map((token) => token.text).join(" ");
       const key = `${start}:${end}:${current}`;
       const entry = alternatives.get(key) ?? {
         start,
@@ -453,33 +540,7 @@ export function asrWordAlternatives(
         entry.choices.push({ provider: candidate.provider, replacement });
       }
       alternatives.set(key, entry);
-      removed = [];
-      added = [];
-    };
-
-    while (left < currentTokens.length || right < candidateTokens.length) {
-      if (
-        left < currentTokens.length &&
-        right < candidateTokens.length &&
-        normalizedArabicToken(currentTokens[left]) ===
-          normalizedArabicToken(candidateTokens[right])
-      ) {
-        flush();
-        left += 1;
-        right += 1;
-      } else if (
-        right < candidateTokens.length &&
-        (left >= currentTokens.length ||
-          lcs[left][right + 1] > lcs[left + 1][right])
-      ) {
-        added.push(candidateTokens[right]);
-        right += 1;
-      } else if (left < currentTokens.length) {
-        removed.push(currentTokens[left]);
-        left += 1;
-      }
     }
-    flush();
   }
 
   return [...alternatives.values()].sort((left, right) => left.start - right.start);
@@ -588,12 +649,93 @@ function DirectCaptionEditor({
     references,
     asrAlternatives,
   );
-
-  useEffect(() => {
-    if (!focused.current && editor.current?.innerHTML !== markup) {
-      editor.current!.innerHTML = markup;
+  const initialMarkup = useRef(markup);
+  const renderedFallback = useRef(fallback);
+  const assignEditor = useCallback((node: HTMLDivElement | null) => {
+    editor.current = node;
+    if (node && !node.hasChildNodes()) {
+      // A callback ref runs during the commit and before layout effects/paint,
+      // so the first frame is seeded without making React own innerHTML. React
+      // owning it would reset an active reviewer draft on every unrelated
+      // status render.
+      node.innerHTML = initialMarkup.current;
     }
-  }, [markup]);
+  }, []);
+
+  function replaceMarkupPreservingSelection(root: HTMLDivElement, html: string) {
+    const selected = window.getSelection();
+    let offsets: { start: number; end: number } | null = null;
+    if (selected && selected.rangeCount > 0) {
+      const range = selected.getRangeAt(0);
+      if (root.contains(range.commonAncestorContainer)) {
+        const beforeStart = range.cloneRange();
+        beforeStart.selectNodeContents(root);
+        beforeStart.setEnd(range.startContainer, range.startOffset);
+        const beforeEnd = range.cloneRange();
+        beforeEnd.selectNodeContents(root);
+        beforeEnd.setEnd(range.endContainer, range.endOffset);
+        offsets = {
+          start: beforeStart.toString().length,
+          end: beforeEnd.toString().length,
+        };
+      }
+    }
+
+    root.innerHTML = html;
+    if (!offsets || !selected) return;
+
+    const pointAt = (requested: number) => {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let remaining = requested;
+      let node = walker.nextNode();
+      let last: Node = root;
+      while (node) {
+        last = node;
+        const length = node.textContent?.length ?? 0;
+        if (remaining <= length) return { node, offset: remaining };
+        remaining -= length;
+        node = walker.nextNode();
+      }
+      return { node: last, offset: last.textContent?.length ?? 0 };
+    };
+    const start = pointAt(offsets.start);
+    const end = pointAt(offsets.end);
+    const restored = document.createRange();
+    restored.setStart(start.node, start.offset);
+    restored.setEnd(end.node, end.offset);
+    selected.removeAllRanges();
+    selected.addRange(restored);
+  }
+
+  useLayoutEffect(() => {
+    // Focus can move from the caption into its correction tray while the
+    // caption is still considered the active editing field. In that state an
+    // authoritative completion/replacement must be painted immediately so
+    // the reviewer sees the new source while their pending inline edit stays
+    // open. Only protect the DOM while the caret is actually inside it.
+    const root = editor.current;
+    if (!root) return;
+    const activelyEditing = document.activeElement === root;
+    const previousSource = renderedFallback.current;
+
+    if (activelyEditing && fallback === previousSource) {
+      // This is a citation/style-only update. It can safely wait for blur and
+      // must not disturb a live caret or reviewer draft.
+      return;
+    }
+
+    const currentDraft = root.innerText;
+    const visibleText = activelyEditing
+      ? mergeIncomingCompletion(previousSource, fallback, currentDraft)
+      : fallback;
+    const nextMarkup = visibleText === fallback
+      ? markup
+      : escapeMarkup(visibleText);
+    if (root.innerHTML !== nextMarkup) {
+      replaceMarkupPreservingSelection(root, nextMarkup);
+    }
+    renderedFallback.current = fallback;
+  }, [fallback, markup]);
 
   function reportSelection() {
     const root = editor.current;
@@ -622,6 +764,17 @@ function DirectCaptionEditor({
       onBlur={() => {
         focused.current = false;
         onCommit();
+        if (
+          editor.current &&
+          editor.current.innerText.trim() === fallback.trim() &&
+          editor.current.innerHTML !== markup
+        ) {
+          // Reference-only markup that arrived during editing is safe to
+          // apply now. A changed reviewer draft remains untouched until its
+          // save response supplies the next authoritative markup.
+          editor.current.innerHTML = markup;
+          renderedFallback.current = fallback;
+        }
       }}
       onFocus={() => {
         focused.current = true;
@@ -659,7 +812,7 @@ function DirectCaptionEditor({
           (event.target as HTMLElement).closest(".asr-alternative-word"),
         );
       }}
-      ref={editor}
+      ref={assignEditor}
       role="textbox"
       spellCheck
       suppressContentEditableWarning
@@ -671,6 +824,8 @@ function DirectCaptionEditor({
 export function SegmentCard({
   segment,
   targetLocales = ["en"],
+  earlyOutput = false,
+  outputs = [],
   canPublish = true,
   queuePosition,
   advanced = false,
@@ -691,6 +846,7 @@ export function SegmentCard({
   );
   const [busy, setBusy] = useState(false);
   const [suggestionsBusy, setSuggestionsBusy] = useState(false);
+  const [moreAlternatives, setMoreAlternatives] = useState(false);
   const [error, setError] = useState("");
   const [selection, setSelection] = useState<ActiveSelection | null>(null);
   const [asrAlternative, setAsrAlternative] =
@@ -1053,6 +1209,7 @@ export function SegmentCard({
     start: number,
     end: number,
     selectedTextOverride?: string,
+    includeModel = false,
   ) {
     const initialSource = sourceTextForField(field);
     const selectedText = selectedTextOverride ?? initialSource.slice(start, end);
@@ -1065,6 +1222,7 @@ export function SegmentCard({
       text: selectedText,
     });
     setInlineReplacement(selectedText);
+    setMoreAlternatives(includeModel);
     setSuggestionResult(null);
     setSuggestionsBusy(true);
     setError("");
@@ -1081,6 +1239,7 @@ export function SegmentCard({
             body: JSON.stringify({
               expected_revision: working.revision,
               field,
+              include_model: includeModel,
               start_char: requestedStart,
               end_char: requestedEnd,
             }),
@@ -1291,6 +1450,10 @@ export function SegmentCard({
       revision: segment.revision,
       sourceText,
     });
+    // Focus is the beginning of a mutation lease. Waiting for the first
+    // keystroke allowed a zero-delay publication to win while the browser was
+    // already presenting an editable field.
+    void pauseForDirectEditing(field).catch(() => undefined);
   }
 
   function pauseForDirectEditing(field: SuggestionField): Promise<LiveSegment> {
@@ -1670,12 +1833,25 @@ export function SegmentCard({
     setBusy(true);
     setError("");
     try {
-      await api<void>(`/api/v2/segments/${segment.id}/discard`, {
-        method: "POST",
-        body: JSON.stringify({
-          expected_revision: segment.revision,
-        }),
-      });
+      const discardAtRevision = (revision: number) =>
+        api<void>(`/api/v2/segments/${segment.id}/discard`, {
+          method: "POST",
+          body: JSON.stringify({ expected_revision: revision }),
+        });
+      try {
+        await discardAtRevision(segment.revision);
+      } catch (caught) {
+        const message = caught instanceof Error ? caught.message : "";
+        if (!/revision conflict|expected revision/i.test(message)) throw caught;
+        // Reference hydration can finish between the click and this request.
+        // Discard is an explicit destructive choice already confirmed by the
+        // reviewer, so one retry against the latest metadata revision avoids
+        // presenting a misleading multi-moderator conflict.
+        const latest = await api<LiveSegment>(
+          `/api/v2/segments/${segment.id}`,
+        );
+        await discardAtRevision(latest.revision);
+      }
       onDiscard(segment.id);
     } catch (caught) {
       await handleActionError(caught, "Could not discard caption");
@@ -1687,6 +1863,7 @@ export function SegmentCard({
   const transcriptionAlternatives = asrWordAlternatives(
     segment.arabic_text,
     segment.asr_candidates,
+    segment.verification_status === "review_required" || segment.verification_provider === "moderator",
   );
   const visibleReviewReasons = advanced
     ? segment.review_reasons
@@ -1701,7 +1878,9 @@ export function SegmentCard({
   );
 
   const primaryReviewPrompt =
-    segment.review_reasons.includes("moderator_editing")
+    segment.source_status === "provisional"
+      ? t("Finalizing text…")
+    : segment.review_reasons.includes("moderator_editing")
       ? t("Editing in progress")
       : segment.stage === "assembling"
       ? t("Listening for the rest of this thought")
@@ -1748,6 +1927,7 @@ export function SegmentCard({
     !segment.published &&
     ["auto_pending", "queued", "review_required"].includes(segment.stage);
   const canHoldAutoPublish =
+    (!segment.published && !segment.review_reasons.includes("moderator_hold") && segment.bundle_status === "preparing") ||
     segment.review_reasons.includes("moderator_editing") ||
     (segment.bundle_status === "review_window" &&
       (segment.stage === "auto_pending" ||
@@ -1756,6 +1936,7 @@ export function SegmentCard({
   // holdForReview() before changing text, so hiding the controls until after a
   // separate Hold click only wastes the reviewer's limited countdown time.
   const correctionToolsAvailable =
+    segment.source_status === "ready" ||
     segment.bundle_status === "review_window" ||
     segment.bundle_status === "held" ||
     segment.published;
@@ -1768,12 +1949,16 @@ export function SegmentCard({
   );
 
   return (
-    <article className={`segment-card stage-${segment.stage}`}>
+    <article
+      className={`segment-card stage-${segment.stage} source-${segment.source_status}`}
+    >
       <header className="segment-card__header">
         <div className="review-card-status">
           <div>
             <span className="stage-label">
-              {segment.stage === "queued"
+              {segment.source_status === "provisional"
+                ? t("Finalizing text")
+                : segment.stage === "queued"
                 ? segment.auto_publish_at
                   ? t("Auto-publish ready")
                   : t("ready")
@@ -1801,7 +1986,9 @@ export function SegmentCard({
             <>
               <strong className="review-card-prompt">{primaryReviewPrompt}</strong>
               <small className="review-card-help">
-                {correctionToolsAvailable
+                {segment.source_status === "provisional"
+                  ? t("The caption will remain visible while it is finalized")
+                  : correctionToolsAvailable
                   ? t("Edit directly or select a phrase for tools")
                   : t("Hold to make corrections before publication")}
               </small>
@@ -1851,7 +2038,7 @@ export function SegmentCard({
                 className="button button--primary review-hold-button"
                 disabled={busy}
                 onClick={() => void holdForReview()}
-                title={t("Stop automatic publication so this caption can be corrected")}
+                title={t(earlyOutput ? "Holding stops future updates; text already broadcast remains visible." : "Stop automatic publication so this caption can be corrected")}
               >
                 {t("Hold for review")}
               </button>
@@ -1931,18 +2118,19 @@ export function SegmentCard({
                 <small>{t("Click in the text to edit directly")}</small>
               )}
             </header>
-            {correctionToolsAvailable && !segment.published ? (
+            {!segment.published ? (
               <DirectCaptionEditor
                 ariaLabel={t("Arabic")}
                 asrAlternatives={transcriptionAlternatives}
                 className="segment-arabic"
                 dir="rtl"
-                disabled={busy}
+                disabled={busy || !correctionToolsAvailable}
                 fallback={segment.arabic_text}
                 lang="ar"
                 onActivate={() => beginFieldEdit("arabic")}
                 onAlternative={(alternative) => {
                   suggestionRequest.current += 1;
+                  setMoreAlternatives(false);
                   setSelection(null);
                   setSuggestionResult(null);
                   setAsrAlternative(alternative);
@@ -1988,7 +2176,7 @@ export function SegmentCard({
               </header>
               <p dir="rtl" lang="ar">{asrAlternative.current}</p>
               <div>
-                {asrAlternative.choices.map((choice) => (
+                {asrAlternative.choices.slice(0, moreAlternatives ? undefined : 1).map((choice) => (
                   <button
                     className="button button--quiet"
                     disabled={busy}
@@ -2010,6 +2198,7 @@ export function SegmentCard({
                     {advanced && <small>{choice.provider}</small>}
                   </button>
                 ))}
+                {!moreAlternatives && asrAlternative.choices.length > 1 && <button type="button" className="text-button" onClick={() => setMoreAlternatives(true)}>{t("More alternatives")}</button>}
               </div>
             </section>
           )}
@@ -2027,6 +2216,7 @@ export function SegmentCard({
               const draftText = segment.translation_drafts?.[locale] ?? "";
               const text = acceptedText || draftText;
               const isReviewableDraft = Boolean(draftText && !acceptedText);
+              const output = outputs.find((item) => item.locale === locale);
               const draftWarnings = segment.translation_warnings?.[locale] ?? [];
               const field: SuggestionField =
                 locale === "de" ? "translation_de" : "translation_en";
@@ -2045,6 +2235,10 @@ export function SegmentCard({
                       <small className="translation-draft-label">
                         {t("Check this translation")}
                       </small>
+                    ) : output ? (
+                      <small role="status" title={t("Holding stops future updates; text already broadcast remains visible.")}>{t("On air")}{segment.bundle_status === "preparing" ? ` · ${t("Updating")}` : ""}</small>
+                    ) : text && segment.bundle_status === "preparing" ? (
+                      <small role="status">{t("Updating")}</small>
                     ) : correctionToolsAvailable && !segment.published && text ? (
                       <small>{t("Click in the text to edit directly")}</small>
                     ) : null}
@@ -2254,7 +2448,7 @@ export function SegmentCard({
               ×
             </button>
           </header>
-          {selection && (
+          {selection && moreAlternatives && (
             <div className="selection-tools">
               <div className="selection-expander">
                 <button
@@ -2286,7 +2480,6 @@ export function SegmentCard({
               <div className="correction-input-row">
                 <input
                   aria-label={t("Type a replacement")}
-                  autoFocus
                   dir={selection.field === "arabic" ? "rtl" : "ltr"}
                   onChange={(event) => setInlineReplacement(event.target.value)}
                   onKeyDown={(event) => {
@@ -2312,7 +2505,7 @@ export function SegmentCard({
               </div>
             </div>
           )}
-          {selection?.field === "arabic" && (
+          {selection?.field === "arabic" && moreAlternatives && (
             <div className="sacred-selection-actions" role="group" aria-label={t("Mark selected text")}> 
               <span>{t("Search selected text as")}</span>
               <button
@@ -2337,7 +2530,7 @@ export function SegmentCard({
             <p className="suggestion-loading">{t("Finding contextual alternatives…")}</p>
           ) : suggestionResult && suggestionResult.suggestions.length > 0 ? (
             <div className="suggestion-options">
-              {suggestionResult.suggestions.map((suggestion, index) => (
+              {suggestionResult.suggestions.slice(0, moreAlternatives ? undefined : 1).map((suggestion, index) => (
                 <button
                   type="button"
                   disabled={busy}
@@ -2356,7 +2549,7 @@ export function SegmentCard({
                         {t(sourceLabels[suggestion.source])} · {t(suggestion.reason)}
                       </small>
                     )}
-                    <em
+                    {moreAlternatives && <em
                       className="suggestion-preview"
                       dir={
                         suggestionResult.field === "arabic"
@@ -2365,7 +2558,7 @@ export function SegmentCard({
                       }
                     >
                       {suggestionPreview(suggestion)}
-                    </em>
+                    </em>}
                   </span>
                 </button>
               ))}
@@ -2387,6 +2580,11 @@ export function SegmentCard({
               </button>
             </div>
           )}
+          {selection && <div className="correction-secondary-actions">
+            <button type="button" className="text-button" onClick={() => setMoreAlternatives((value) => !value)}>{t("More alternatives")}</button>
+            {moreAlternatives && selection.field !== "arabic" && <button type="button" className="text-button" disabled={suggestionsBusy}
+              onClick={() => void loadSuggestions(selection.field, selection.start, selection.end, selection.text, true)}>{t("Find another wording")}</button>}
+          </div>}
           {advanced && (
             <footer>
               {t("Text candidates only. Verify sacred wording against the reference candidate.")}

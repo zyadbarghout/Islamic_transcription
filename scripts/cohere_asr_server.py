@@ -19,8 +19,11 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from starlette.formparsers import MultiPartParser
+from starlette.responses import JSONResponse
 from mlx_audio.stt import load
+from scripts.cohere_verification import transcribe_with_evidence
 
 
 MODEL_ID = os.getenv(
@@ -28,6 +31,11 @@ MODEL_ID = os.getenv(
     "CohereLabs/cohere-transcribe-arabic-07-2026",
 )
 model: Any = None
+# The default multipart parser spills files over 1 MiB to disk. A 90-second
+# PCM verification interval is larger than that. Bound admission below the
+# in-memory spool threshold before FastAPI parses any upload.
+MAX_REQUEST_BYTES = 4 * 1024 * 1024
+MultiPartParser.spool_max_size = MAX_REQUEST_BYTES + 1024
 inference_lock = asyncio.Lock()
 last_profile: dict[str, float] | None = None
 HARD_TIMEOUT_SECONDS = max(
@@ -69,6 +77,20 @@ app = FastAPI(
     redoc_url=None,
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def bounded_audio_upload(request: Request, call_next):
+    if request.method == "POST":
+        try:
+            length = int(request.headers.get("content-length", "-1"))
+        except ValueError:
+            length = -1
+        if length < 0 or request.headers.get("transfer-encoding"):
+            return JSONResponse({"detail": "A bounded Content-Length is required"}, status_code=411)
+        if length > MAX_REQUEST_BYTES:
+            return JSONResponse({"detail": "Verification audio exceeds the RAM limit"}, status_code=413)
+    return await call_next(request)
 
 
 @app.get("/health")
@@ -124,16 +146,16 @@ async def transcribe(
         watchdog.daemon = True
         watchdog.start()
         try:
-            output = model.generate(
+            output = transcribe_with_evidence(
+                model,
                 audio,
                 language=language.split("-", 1)[0],
                 sample_rate=sample_rate,
-                max_tokens=256,
             )
         finally:
             watchdog.cancel()
+            audio.fill(0)
     elapsed = time.perf_counter() - started
-    text = str(output.text or "").strip()
     last_profile = {
         "audio_seconds": audio_seconds,
         "elapsed_seconds": elapsed,
@@ -143,4 +165,4 @@ async def transcribe(
     # Drop the only audio references before returning to the caller.
     audio.fill(0)
     del audio
-    return {"text": text, **last_profile}
+    return {**output, **last_profile}

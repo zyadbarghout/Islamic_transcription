@@ -19,6 +19,7 @@ from .live_models import (
     TextSuggestion,
 )
 from .live_providers import TranslationProviderSet
+from .review_corrections import alternative_phrase
 
 
 ARABIC_MARKS_RE = re.compile(
@@ -79,6 +80,7 @@ class ReviewSuggestionService:
         start_char: int,
         end_char: int,
         previous_context: str | None = None,
+        include_model: bool = False,
     ) -> SegmentSuggestionResponse:
         target_locale = self._target_locale(field)
         source_text = segment.arabic_text
@@ -91,14 +93,25 @@ class ReviewSuggestionService:
             raise ValueError("Select words rather than whitespace")
 
         if field == "arabic":
-            suggestions = self._arabic_suggestions(
+            # Actual alternative decoder wording outranks dictionary guesses.
+            immediate = []
+            for candidate in segment.asr_candidates:
+                if candidate.selected:
+                    continue
+                replacement = alternative_phrase(source_text, candidate.text, start_char, end_char)
+                if replacement and self.normalize_arabic(replacement) != self.normalize_arabic(selected):
+                    immediate.append(TextSuggestion(
+                        replacement=replacement, source="asr_candidate",
+                        reason="Existing alternative transcription for this phrase.",
+                    ))
+            suggestions = self._merge_suggestions(immediate, self._arabic_suggestions(
                 segment,
                 session,
                 source_text,
                 selected,
                 start_char,
                 end_char,
-            )
+            ))
         else:
             assert target_locale is not None
             suggestions = self._translation_dictionary_suggestions(
@@ -114,7 +127,7 @@ class ReviewSuggestionService:
                 selected_end=end_char,
                 previous_context=previous_context,
                 target_locale=target_locale,
-            )
+            ) if include_model else []
             suggestions = self._merge_suggestions(
                 suggestions,
                 [

@@ -913,9 +913,7 @@ class ReferenceService:
             (ayah.surah_number, ayah.ayah_number): ayah
             for ayah in self._quran_ayah_index
         }
-        self._quran_by_key = {
-            ayah.ayah_key: ayah for ayah in self._quran_ayah_index
-        }
+        self._quran_by_key = {ayah.ayah_key: ayah for ayah in self._quran_ayah_index}
         self._quran_text_frequency = Counter(
             ayah.text_normalized.removeprefix(
                 normalize_arabic("بسم الله الرحمن الرحيم") + " "
@@ -1496,10 +1494,7 @@ class ReferenceService:
                 # 16:72 because 6/21 is 28.6%, just below its 30% floor.
                 "exact_long_excerpt": bool(
                     ayah.ayah_key in retrieval_anchor_keys
-                    and (
-                        explicit_kind == "quran"
-                        or not has_explicit_hadith_trigger
-                    )
+                    and (explicit_kind == "quran" or not has_explicit_hadith_trigger)
                     and detected_count >= 6
                     and detected == aligned
                     and alignment >= 0.99
@@ -2094,6 +2089,126 @@ class ReferenceService:
         return start_char, end_char, text[start_char:end_char]
 
     @staticmethod
+    def _strict_internal_canonical_gap(
+        text: str,
+        canonical: str,
+        *,
+        expected_source_boundary: int | None = None,
+    ) -> tuple[int, int, str, str, int] | None:
+        """Recover a short decoder omission between two exact Arabic anchors.
+
+        This is deliberately much stricter than fuzzy reference matching. It
+        permits canonical tokens to be missing *inside* an otherwise exact
+        spoken span, but permits no source substitutions or source insertions.
+        A long left anchor and a meaningful right anchor prevent a familiar
+        opening phrase from pulling in an unrelated continuation.
+        """
+
+        def token_value(match) -> str:
+            # ``REFERENCE_TOKEN`` includes the Arabic punctuation block so a
+            # comma can be attached to a word. Punctuation is not an acoustic
+            # token and must not break an otherwise exact anchor.
+            return re.sub(
+                r"[^\w]+",
+                "",
+                normalize_arabic(match.group()),
+                flags=re.UNICODE,
+            )
+
+        source_pairs = [
+            (match, token_value(match)) for match in REFERENCE_TOKEN.finditer(text)
+        ]
+        canonical_pairs = [
+            (match, token_value(match)) for match in REFERENCE_TOKEN.finditer(canonical)
+        ]
+        source_spans = [match for match, value in source_pairs if value]
+        source_tokens = [value for _match, value in source_pairs if value]
+        canonical_spans = [match for match, value in canonical_pairs if value]
+        canonical_tokens = [value for _match, value in canonical_pairs if value]
+        if len(source_tokens) < 10 or len(canonical_tokens) < 11:
+            return None
+
+        source_count = len(source_tokens)
+        canonical_count = len(canonical_tokens)
+        left_matches = [[0] * (canonical_count + 1) for _ in range(source_count + 1)]
+        for source_index in range(1, source_count + 1):
+            source_value = source_tokens[source_index - 1]
+            row = left_matches[source_index]
+            previous = left_matches[source_index - 1]
+            for canonical_index in range(1, canonical_count + 1):
+                if source_value == canonical_tokens[canonical_index - 1]:
+                    row[canonical_index] = previous[canonical_index - 1] + 1
+        right_matches = [[0] * (canonical_count + 1) for _ in range(source_count + 1)]
+        for source_index in range(source_count - 1, -1, -1):
+            source_value = source_tokens[source_index]
+            row = right_matches[source_index]
+            following = right_matches[source_index + 1]
+            for canonical_index in range(canonical_count - 1, -1, -1):
+                if source_value == canonical_tokens[canonical_index]:
+                    row[canonical_index] = following[canonical_index + 1] + 1
+
+        best: tuple[int, int, int, int, int, int, int] | None = None
+        # ``source_boundary`` has no missing source words. ``canonical_gap``
+        # contains the one-to-four words the decoder failed to emit.
+        for source_boundary in range(6, len(source_tokens) - 2):
+            if (
+                expected_source_boundary is not None
+                and abs(source_boundary - expected_source_boundary) > 2
+            ):
+                continue
+            for gap_start in range(6, len(canonical_tokens) - 1):
+                for gap_size in range(1, 5):
+                    right_start = gap_start + gap_size
+                    if right_start >= len(canonical_tokens):
+                        continue
+                    left_count = left_matches[source_boundary][gap_start]
+                    if left_count < 6:
+                        continue
+                    right_count = right_matches[source_boundary][right_start]
+                    if right_count < 3 or left_count + right_count < 10:
+                        continue
+                    source_start = source_boundary - left_count
+                    source_end = source_boundary + right_count
+                    canonical_start = gap_start - left_count
+                    canonical_end = right_start + right_count
+                    distinct = len(set(source_tokens[source_start:source_end]))
+                    if distinct < 6:
+                        continue
+                    quality = (
+                        left_count + right_count,
+                        min(left_count, right_count),
+                        -gap_size,
+                        source_start,
+                        source_end,
+                        canonical_start,
+                        canonical_end,
+                    )
+                    if best is None or quality[:3] > best[:3]:
+                        best = quality
+        if best is None:
+            return None
+        (
+            _,
+            _,
+            negative_gap_size,
+            source_start,
+            source_end,
+            canonical_start,
+            canonical_end,
+        ) = best
+        start_char = source_spans[source_start].start()
+        end_char = source_spans[source_end - 1].end()
+        canonical_start_char = canonical_spans[canonical_start].start()
+        canonical_end_char = canonical_spans[canonical_end - 1].end()
+        return (
+            start_char,
+            end_char,
+            text[start_char:end_char],
+            canonical[canonical_start_char:canonical_end_char],
+            -negative_gap_size,
+        )
+
+    @staticmethod
     def _canonical_replacement(
         detected: str,
         canonical: str,
@@ -2482,9 +2597,7 @@ class ReferenceService:
         if source_lead in {"فمن", "ومن"} and semantic_boundaries:
             start_boundaries = sorted(set(semantic_boundaries))
         suffix_excerpt = bool(
-            not strict_span
-            and source_start > 0
-            and source_end == len(canonical_tokens)
+            not strict_span and source_start > 0 and source_end == len(canonical_tokens)
         )
         if suffix_excerpt:
             # For a verified suffix, start at the first punctuation boundary
@@ -2492,9 +2605,7 @@ class ReferenceService:
             # can pull in the preceding clause (for example German
             # ``Sie lachte`` before ``und da verkündeten Wir ...``).
             following_boundaries = [
-                boundary
-                for boundary in punctuation_boundaries
-                if boundary >= raw_start
+                boundary for boundary in punctuation_boundaries if boundary >= raw_start
             ]
             start_char = min(following_boundaries, default=raw_start)
         else:
@@ -2621,9 +2732,7 @@ class ReferenceService:
             else None
         )
         try:
-            database = self._detect_local_database(
-                text, asr_confidence, explicit_kind
-            )
+            database = self._detect_local_database(text, asr_confidence, explicit_kind)
             selected: dict[tuple[str, str], ReferenceMatch] = {}
             for item in database:
                 if self._deadline_exceeded():
@@ -2714,11 +2823,7 @@ class ReferenceService:
                 detected_count >= 5
                 and (
                     (similarity >= 0.90 and overlap >= 0.78)
-                    or (
-                        _vote >= 4.0
-                        and similarity >= 0.86
-                        and overlap >= 0.90
-                    )
+                    or (_vote >= 4.0 and similarity >= 0.86 and overlap >= 0.90)
                 )
             )
             if not exact and not fuzzy:
@@ -2765,14 +2870,16 @@ class ReferenceService:
         self,
         text: str,
         asr_confidence: float = 0.94,
+        *,
+        allow_internal_gap_recovery: bool = False,
+        internal_gap_after_token: int | None = None,
     ) -> list[ReferenceMatch]:
         """Retrieve and align only pre-clustered narration representatives."""
 
         normalized = normalize_arabic(text)
         tokens = normalized.split()
         if len(tokens) < 6 or any(
-            normalized == normalize_arabic(phrase)
-            for phrase in GENERIC_HADITH_PHRASES
+            normalized == normalize_arabic(phrase) for phrase in GENERIC_HADITH_PHRASES
         ):
             return []
         # Search all tokens once. The postings query is clause-independent, so
@@ -2791,39 +2898,67 @@ class ReferenceService:
         for candidate in list(candidates.values())[:12]:
             if self._deadline_exceeded():
                 break
-            sources = [
-                candidate.arabic_matn,
-                candidate.arabic_title,
-                candidate.arabic_text,
-            ]
+            sources = list(
+                dict.fromkeys(
+                    source
+                    for source in (
+                        candidate.arabic_matn,
+                        candidate.arabic_title,
+                        candidate.arabic_text,
+                    )
+                    if source
+                )
+            )
             located_options = []
             for source in sources:
                 if not source:
                     continue
                 located = self._locate_reference_span(text, source)
-                if located is None:
-                    continue
-                detected = normalize_arabic(located[2])
-                distinctive = self._remove_triggers(detected, "hadith")
-                similarity, overlap = best_window_similarity(
-                    detected,
-                    normalize_arabic(source),
-                )
-                located_options.append(
-                    (
-                        located,
-                        source,
-                        (
-                            len(distinctive.split()) >= 3,
-                            0.65 * similarity + 0.35 * overlap,
-                            len(distinctive.split()),
-                        ),
+                if located is not None:
+                    detected = normalize_arabic(located[2])
+                    distinctive = self._remove_triggers(detected, "hadith")
+                    similarity, overlap = best_window_similarity(
+                        detected,
+                        normalize_arabic(source),
                     )
-                )
-            located, source, _quality = max(
+                    located_options.append(
+                        (
+                            located,
+                            source,
+                            (
+                                False,
+                                len(distinctive.split()) >= 3,
+                                0.65 * similarity + 0.35 * overlap,
+                                len(distinctive.split()),
+                            ),
+                            None,
+                        )
+                    )
+                if allow_internal_gap_recovery:
+                    gap_recovery = self._strict_internal_canonical_gap(
+                        text,
+                        source,
+                        expected_source_boundary=internal_gap_after_token,
+                    )
+                    if gap_recovery is not None:
+                        start, end, detected, replacement, missing_count = gap_recovery
+                        located_options.append(
+                            (
+                                (start, end, detected),
+                                source,
+                                (
+                                    True,
+                                    True,
+                                    1.0,
+                                    len(normalize_arabic(detected).split()),
+                                ),
+                                (replacement, missing_count),
+                            )
+                        )
+            located, source, _quality, gap_recovery = max(
                 located_options,
                 key=lambda item: item[2],
-                default=(None, None, None),
+                default=(None, None, None, None),
             )
             if located is None or source is None:
                 continue
@@ -2842,14 +2977,18 @@ class ReferenceService:
             minimum_similarity = 0.84 if detected_count <= 4 else 0.86
             if (
                 detected_count < 3
-                or similarity < minimum_similarity
+                or (gap_recovery is None and similarity < minimum_similarity)
                 or overlap < 0.30
             ):
                 continue
-            confidence = min(
-                0.995,
-                (0.68 * similarity + 0.28 * overlap + 0.04)
-                * (0.96 + 0.04 * max(0.0, min(1.0, asr_confidence))),
+            confidence = (
+                min(0.995, 0.985 * (0.98 + 0.02 * asr_confidence))
+                if gap_recovery is not None
+                else min(
+                    0.995,
+                    (0.68 * similarity + 0.28 * overlap + 0.04)
+                    * (0.96 + 0.04 * max(0.0, min(1.0, asr_confidence))),
+                )
             )
             title, citation = hadith_display_citation(candidate)
             reviewed = bool(
@@ -2888,6 +3027,13 @@ class ReferenceService:
                         source_attribution=candidate.source_attribution,
                         corpus_version="hadith-fast-clusters-v2",
                         clause_alignments=list(candidate.clause_alignments),
+                        canonical_gap_recovery=gap_recovery is not None,
+                        canonical_gap_token_count=(
+                            gap_recovery[1] if gap_recovery is not None else 0
+                        ),
+                        canonical_gap_replacement_text=(
+                            gap_recovery[0] if gap_recovery is not None else None
+                        ),
                     ),
                 )
             )
@@ -2926,6 +3072,7 @@ class ReferenceService:
                 )
             )
             item_quality = (
+                item.canonical_gap_recovery,
                 item.source_name.startswith("HadeethEnc reviewed"),
                 len(item.translations),
                 bool(
@@ -2937,6 +3084,7 @@ class ReferenceService:
                 score,
             )
             other_quality = (
+                other.canonical_gap_recovery,
                 other.source_name.startswith("HadeethEnc reviewed"),
                 len(other.translations),
                 bool(
@@ -2972,6 +3120,9 @@ class ReferenceService:
         text: str,
         asr_confidence: float = 0.94,
         deadline_seconds: float = 0.3,
+        *,
+        allow_internal_gap_recovery: bool = False,
+        internal_gap_after_token: int | None = None,
     ) -> list[ReferenceMatch]:
         """Combined bounded Quran/Hadith pass for live enrichment."""
 
@@ -3000,6 +3151,7 @@ class ReferenceService:
                         self._hadith_fast_future = None
                     hadith_future = None
                     if previous is None:
+
                         def bounded_hadith():
                             worker_previous = getattr(
                                 self._deadline_state,
@@ -3011,12 +3163,16 @@ class ReferenceService:
                                 return self.detect_hadith_fast(
                                     text,
                                     asr_confidence,
+                                    allow_internal_gap_recovery=(
+                                        allow_internal_gap_recovery
+                                    ),
+                                    internal_gap_after_token=(internal_gap_after_token),
                                 )
                             finally:
                                 self._deadline_state.value = worker_previous
 
-                        self._hadith_fast_future = (
-                            self._hadith_fast_executor.submit(bounded_hadith)
+                        self._hadith_fast_future = self._hadith_fast_executor.submit(
+                            bounded_hadith
                         )
                         hadith_future = self._hadith_fast_future
                 if hadith_future is not None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -18,7 +19,7 @@ SuggestionField = Literal[
     "translation_en",
     "translation_de",
 ]
-SessionStatus = Literal["preflight", "live", "ended"]
+SessionStatus = Literal["preflight", "live", "ending", "ended"]
 SegmentStage = Literal[
     "assembling",
     "final",
@@ -45,6 +46,8 @@ TranscriptVerificationStatus = Literal[
     "timed_out",
     "review_required",
 ]
+SourceStatus = Literal["provisional", "ready"]
+CaptionDelivery = Literal["early", "verified"]
 
 
 def utc_now() -> datetime:
@@ -62,7 +65,8 @@ class LiveSessionCreate(BaseModel):
     target_locales: list[TargetLocale] = Field(default_factory=list, max_length=2)
     input_profile: InputProfile = "line"
     review_policy: ReviewPolicy = "fast_safe_auto"
-    auto_publish_delay_seconds: float = Field(default=5, ge=0, le=60)
+    auto_publish_delay_seconds: float = Field(default=0, ge=0, le=60)
+    caption_delivery: CaptionDelivery = Field(default_factory=lambda: os.getenv("CAPTION_DELIVERY_DEFAULT", "early"))
     phrase_hints: list[str] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode="after")
@@ -91,12 +95,16 @@ class LiveSession(BaseModel):
     asr_engine: AsrEngine = "adaptive"
     source_locale: str
     target_locale: TargetLocale = "en"
-    target_locales: list[TargetLocale] = Field(
-        default_factory=lambda: ["en"]
-    )
+    target_locales: list[TargetLocale] = Field(default_factory=lambda: ["en"])
     input_profile: InputProfile
     review_policy: ReviewPolicy
     auto_publish_delay_seconds: float = Field(default=5, ge=0, le=60)
+    caption_delivery: CaptionDelivery = "verified"
+    output_paused: bool = False
+    output_token_version: int = 0
+    # Last accepted absolute 16 kHz sample. This contains no audio and lets a
+    # reconnect/restart preserve one monotonic media timeline.
+    audio_sample_cursor: int = Field(default=0, ge=0)
     phrase_hints: list[str] = Field(default_factory=list)
     status: SessionStatus = "preflight"
     selected_asr: str = "unavailable"
@@ -125,9 +133,7 @@ class LiveReference(BaseModel):
     canonical_translation_replacements: dict[TargetLocale, str] = Field(
         default_factory=dict
     )
-    canonical_translation_sources: dict[TargetLocale, str] = Field(
-        default_factory=dict
-    )
+    canonical_translation_sources: dict[TargetLocale, str] = Field(default_factory=dict)
     start_char: int | None = None
     end_char: int | None = None
     exact: bool = False
@@ -139,9 +145,9 @@ class LiveReference(BaseModel):
     alternate_references: list[str] = Field(default_factory=list)
     corpus_version: str | None = None
     source_attribution: str | None = None
-    translation_excerpt_confidence: float | None = Field(
-        default=None, ge=0, le=1
-    )
+    translation_excerpt_confidence: float | None = Field(default=None, ge=0, le=1)
+    canonical_gap_recovery: bool = False
+    canonical_gap_token_count: int = Field(default=0, ge=0)
 
 
 class CaptionTextRun(BaseModel):
@@ -167,6 +173,44 @@ class StableAsrToken(BaseModel):
     posterior: float | None = Field(default=None, ge=0, le=1)
 
 
+class LiveDraft(BaseModel):
+    """Persisted, text-only owner of speech not yet committed to a caption.
+
+    Acoustic checkpoints and active streaming hypotheses remain separate so a
+    growing partial can be revised without rewriting a completed caption.
+    Audio is intentionally absent and remains owned by the transient pipeline.
+    """
+
+    id: UUID = Field(default_factory=uuid4)
+    session_id: UUID
+    revision: int = Field(default=1, ge=1)
+    token_cursor: int = Field(default=0, ge=0)
+    finalized_text: str = ""
+    active_utterances: dict[str, str] = Field(default_factory=dict)
+    active_revisions: dict[str, int] = Field(default_factory=dict)
+    committed_prefixes: dict[str, str] = Field(default_factory=dict)
+    stable_tokens: list[StableAsrToken] = Field(default_factory=list)
+    asr_provider: str = "nemotron"
+    checkpoint_verification: TranscriptVerificationStatus | None = None
+    checkpoint_count: int = 0
+    asr_candidates: list[AsrCandidate] = Field(default_factory=list)
+    asr_uncertainty_reasons: list[str] = Field(default_factory=list)
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    start_seconds: float = Field(default=0, ge=0)
+    end_seconds: float = Field(default=0, ge=0)
+    asr_latency_ms: int | None = None
+    stage_timings_ms: dict[str, int] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def display_text(self) -> str:
+        parts = [self.finalized_text, *self.active_utterances.values()]
+        return " ".join(
+            " ".join(part.split()) for part in parts if part.strip()
+        ).strip()
+
+
 class TranslationWarning(BaseModel):
     """A reviewable semantic concern attached to a usable model draft."""
 
@@ -186,6 +230,13 @@ class LiveSegment(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     session_id: UUID
     revision: int = 1
+    # Permanent speech order assigned when a live-draft prefix is committed.
+    # Legacy rows are backfilled additively by the store migration.
+    semantic_sequence: int | None = Field(default=None, ge=1)
+    # `processing_generation` identifies the exact source/model input bundle.
+    # A late worker may commit only while this value is unchanged.
+    processing_generation: int = Field(default=1, ge=1)
+    ready_generation: int | None = Field(default=None, ge=1)
     stage: SegmentStage = "final"
     bundle_status: BundleStatus = "preparing"
     arabic_text: str
@@ -204,6 +255,8 @@ class LiveSegment(BaseModel):
     asr_uncertainty_reasons: list[str] = Field(default_factory=list)
     verification_status: TranscriptVerificationStatus = "pending"
     verification_provider: str | None = None
+    source_status: SourceStatus = "provisional"
+    source_ready_at: datetime | None = None
     boundary_reason: str | None = None
     boundary_confidence: float | None = Field(default=None, ge=0, le=1)
     boundary_kind: SemanticBoundaryKind | None = None
@@ -258,6 +311,16 @@ class LiveSegment(BaseModel):
                 self.bundle_status = "review_window"
             elif self.stage in {"review_required", "failed"}:
                 self.bundle_status = "held"
+        if self.ready_generation is None and (
+            self.stage in {"auto_pending", "queued", "published"}
+            or (
+                self.stage == "review_required"
+                and bool(self.translations or self.translation_drafts)
+            )
+        ):
+            # Compatibility for pre-generation rows and explicit moderator
+            # fixtures that already represent a fully processed bundle.
+            self.ready_generation = self.processing_generation
         if not self.text_runs and self.arabic_text:
             self.text_runs = [CaptionTextRun(text=self.arabic_text)]
         for locale, translation in self.translations.items():
@@ -294,6 +357,7 @@ class SegmentSuggestionRequest(BaseModel):
     field: SuggestionField
     start_char: int = Field(ge=0)
     end_char: int = Field(ge=1)
+    include_model: bool = False
 
     @model_validator(mode="after")
     def valid_range(self):
@@ -308,6 +372,7 @@ class TextSuggestion(BaseModel):
         "venue_hint",
         "terminology",
         "reference_candidate",
+        "asr_candidate",
         "quran_vocabulary",
         "local_context",
     ]
@@ -328,9 +393,7 @@ class ReferenceDecision(BaseModel):
     expected_revision: int = Field(ge=1)
     kind: Literal["quran", "hadith"]
     reference: str
-    action: Literal["accept_citation", "replace_with_canonical"] = (
-        "accept_citation"
-    )
+    action: Literal["accept_citation", "replace_with_canonical"] = "accept_citation"
 
 
 class SegmentDiscardRequest(BaseModel):
@@ -367,10 +430,16 @@ class EngineHypothesis(BaseModel):
     text: str
     final: bool
     provider: str
+    checkpoint_verification: TranscriptVerificationStatus | None = None
     # Prefix that agreed across consecutive native streaming passes. It is safe
     # for semantic preassembly but remains replaceable until the utterance final.
     stable_text: str = ""
     utterance_id: str | None = None
+    # Internal ordering fences. They are never presented as provider
+    # confidence and let the edge reject callbacks from a replaced capture or
+    # an older decoder snapshot.
+    capture_generation: int = Field(default=0, ge=0)
+    stream_revision: int = Field(default=0, ge=0)
     confidence: float | None = None
     start_seconds: float = 0
     end_seconds: float = 0

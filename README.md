@@ -1,17 +1,74 @@
 # Bayān — venue-edge Islamic live captions
 
-The 90-minute Mecca Friday-sermon evaluation suite is documented in
-[`docs/evaluation.md`](docs/evaluation.md). It exercises the real live pipeline,
-keeps a locked 30-minute test split, and generates an audio-linked HTML report.
-
 Bayān transcribes Arabic Islamic speech, translates it directly into English
 and German, protects Quran quotations, and publishes stable captions to projector and mobile
 audiences. Version 2 is designed for one venue running on a 16 GB Apple-silicon
 Mac, with transient audio and no paid infrastructure requirement.
 
 The original v1 research API and export format remain available as compatibility
-adapters. New live sessions use `/api/v2`, SQLite, the React studio, 100 ms PCM
+adapters behind `ENABLE_LEGACY_API`. New live sessions use `/api/v2`, SQLite, the React studio, 100 ms PCM
 streaming, and non-blocking event delivery.
+
+## Realtime delivery and review
+
+New sessions default to **Early, with verified correction** and a zero-second
+publication delay. Stable semantic prefixes can commit before an acoustic
+manager finishes; only the uncommitted suffix remains in Live. The existing
+verified-delivery policy is available under Advanced → Caption delivery for
+new sessions. Existing sessions keep their previous policy.
+
+English and German publish independently in chronological order. Cohere checks
+each complete unit in Verified transcription mode while initial translations
+run. A meaning-bearing correction updates the same caption, rather than adding
+another caption. Identical or cosmetic confirmations reuse translation work.
+Failed verification is not labelled verified. Missing audio is never repaired
+by inventing an unspoken canonical continuation.
+
+Click a marked phrase to apply the best existing correction. **More alternatives**
+reveals additional candidates, reference search, and typing. Additional model
+suggestions run only on request, behind initial translations and corrections.
+Arabic edits keep previous translations visible while replacements are prepared.
+**Hold for review** stops future publication/updates; it cannot retract text
+already broadcast. **Pause output** pauses all audience and overlay updates.
+The small marker button records the current caption and timings for rehearsal
+feedback, without recording audio.
+
+## OBS, structured feeds, and subtitles
+
+1. Prepare a session and open **Outputs** in the studio header.
+2. Choose an overlay language, optional Arabic/citation, size, background, and
+   safe margins; copy the overlay URL.
+3. In OBS add a [Browser Source](https://obsproject.com/kb/browser-source), paste
+   the URL, and set its viewport to the recording canvas (for example 1920×1080).
+   The page has a transparent background and no studio controls. A bilingual
+   overlay waits for both translations of the same source version.
+
+Output links are read-only, scoped to one session, and expire after 24 hours.
+**Replace output links** revokes previous output credentials without changing
+moderator or audience access. The structured JSON snapshot and WebSocket URLs
+are under **Structured text feed**. Consumers should upsert `caption.published`
+and `caption.updated` by `(segment_id, locale)` and increasing `revision`, ignore
+old event sequences, and replace their state from `stream.snapshot`. Source
+versions are immutable; output status is `provisional`, `verified`, `reviewed`,
+or `unverified`. Corrections do not replay a passed caption.
+
+Under **Recording alignment**, enter the recording time corresponding to the
+current captured-audio position. A second marker supports linear drift correction.
+Internal video playback records source positions and discontinuity epochs
+automatically. Subtitle export offers Arabic, English, and German SRT/WebVTT,
+session or recording timing, and an adjustable offset. ZIP exports include
+session-clock subtitles and the sync-marker metadata.
+
+Timestamps describe speech, not when translation completed. They are coarse
+semantic-unit intervals, not invented word timestamps. A caption spanning a
+video seek/pause cannot be reliably mapped as one interval: recording-clock
+export reports this explicitly; use session-clock export or edit the interval
+in a subtitle editor. Already burned-in live captions cannot be synchronized
+retroactively.
+
+Manual live/video rehearsals remain the acceptance test for speed and accuracy.
+The optional sermon research suite is documented in
+[`docs/evaluation.md`](docs/evaluation.md); it never runs during live capture.
 
 ## What changed in v2
 
@@ -26,19 +83,19 @@ streaming, and non-blocking event delivery.
   chunks and keeps its decoder cache between chunks. It emits append-only live
   Arabic and flushes cached frames at an acoustic final; it never retranscribes
   the growing utterance. WhisperKit remains an unloaded recovery adapter.
-- Balanced mode invokes the optional Cohere Arabic specialist only once for a
-  risky completed semantic unit. Healthy Nemotron text never waits for Cohere;
-  a four-second specialist timeout is telemetry rather than a pipeline failure.
-  Major disagreements preserve both candidates and hold the caption for review.
+- Verified mode invokes Cohere once per completed semantic unit, through a
+  bounded serial scheduler. Fast mode uses Nemotron alone. Major disagreements
+  preserve changed-word alternatives; the initial usable translation need not
+  wait for verification in early-delivery sessions.
 - Silero ONNX VAD keeps 600 ms of speech pre-roll and finalizes after roughly
-  800 ms of audio-time silence. At eight seconds it waits for a word boundary;
-  truly continuous speech is capped at 14 seconds with a 650 ms overlap that is
-  deduplicated from the next caption. If its small weights are absent,
+  the configured early-silence threshold. Near the eight-second acoustic target
+  a shorter stable pause permits handoff, with a twelve-second safeguard.
+  Acoustic checkpoints do not own semantic-caption boundaries. If VAD weights are absent,
   readiness explicitly reports the adaptive energy fallback.
 - Hy-MT2 1.8B Q4 via `llama.cpp`/Metal is the live translation default.
   English and German are generated directly from Arabic at the same time on
   two dedicated llama.cpp slots. One complete semantic bundle owns both slots,
-  so a newer caption cannot delay an older unpublished caption.
+  with initial work prioritized and verified corrections protected against starvation.
 - Exact pinned Quran and strictly verified Hadith spans are corrected and
   protected before machine translation. Eligible aligned excerpts use pinned
   QuranEnc or reviewed HadeethEnc English/German verbatim. Ambiguous matches
@@ -68,6 +125,20 @@ Open:
 Without an ASR or translation sidecar, the studio still supports typed Arabic
 input for pipeline and UI testing. It will not enable live capture when the
 selected speech engine is unavailable.
+
+### Test with an online video
+
+In **Prepare captions**, change **Capture source** to **Online video URL** and
+paste one public video URL, including a YouTube URL. Preparing the session
+resolves a browser-playable stream with `yt-dlp`. The video then appears inside
+the studio: choose a starting point and press **Go live**. Playback runs at its
+normal speed and its audio passes through the same AudioWorklet, audio
+WebSocket, VAD, transcription, semantic chunking, verification, reference,
+translation, review, and publication path as a microphone.
+
+Pause from the live toolbar before seeking. The resolved remote stream is
+proxied only while it plays; Bayān does not download or persist the video or
+its audio. Private-network URLs and playlists are rejected.
 
 ## Native M1 Pro setup
 

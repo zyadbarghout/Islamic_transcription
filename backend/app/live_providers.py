@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .inference_scheduler import InferenceBusy, inference_scheduler
+
 import asyncio
 import base64
 import difflib
@@ -53,11 +55,10 @@ class TranslationBatchResult:
     latencies_ms: dict[TargetLocale, int]
     errors: dict[TargetLocale, str]
     drafts: dict[TargetLocale, str] = field(default_factory=dict)
-    warnings: dict[TargetLocale, list[TranslationWarning]] = field(
-        default_factory=dict
-    )
+    warnings: dict[TargetLocale, list[TranslationWarning]] = field(default_factory=dict)
     queue_wait_ms: int = 0
     decode_ms: int = 0
+    source_fingerprint: str = ""
 
 
 @dataclass(frozen=True)
@@ -94,8 +95,7 @@ def is_non_speech_transcript(text: str) -> bool:
 
 
 _ASR_GENERATED_CITATION = re.compile(
-    r"[\[\(（]\s*[\u0600-\u06ff][\u0600-\u06ff\sـًٌٍَُِّْٰٕٔ]*"
-    r"\s*[:：]\s*[\d٠-٩]+\s*[\]\)）]"
+    r"[\[\(（]\s*[\u0600-\u06ff][\u0600-\u06ff\sـًٌٍَُِّْٰٕٔ]*" r"\s*[:：]\s*[\d٠-٩]+\s*[\]\)）]"
 )
 
 
@@ -111,10 +111,11 @@ def local_sidecar_url(value: str, *, name: str) -> str:
     """Accept only loopback HTTP endpoints for live inference sidecars."""
     normalized = value.strip().rstrip("/")
     parsed = urlsplit(normalized)
-    if (
-        parsed.scheme not in {"http", "https"}
-        or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
-    ):
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+        "127.0.0.1",
+        "::1",
+        "localhost",
+    }:
         raise ValueError(
             f"{name} must use a loopback URL (127.0.0.1, ::1, or localhost)"
         )
@@ -135,6 +136,7 @@ def pcm_to_wav(pcm: bytes, sample_rate: int = 16_000) -> bytes:
 class _StreamingUtterance:
     future: asyncio.Future[EngineHypothesis]
     started: asyncio.Future[None]
+    discarded: asyncio.Future[None]
     on_partial: Callable[[str, EngineHypothesis, str], Awaitable[None]]
     on_progress: Callable[[str, int, int | None], Awaitable[None]] | None
     started_at: float
@@ -142,6 +144,9 @@ class _StreamingUtterance:
     last_partial_text: str = ""
     last_stable_text: str = ""
     last_partial_sent_at: float = 0.0
+    delivered_revision: int = 0
+    callback_tail: asyncio.Task[None] | None = None
+    progress_tail: asyncio.Task[None] | None = None
 
 
 class WhisperKitPCMStream:
@@ -202,9 +207,7 @@ class WhisperKitPCMStream:
         locale: str,
         prompt: str | None,
         on_partial: Callable[[str, EngineHypothesis, str], Awaitable[None]],
-        on_progress: (
-            Callable[[str, int, int | None], Awaitable[None]] | None
-        ) = None,
+        on_progress: (Callable[[str, int, int | None], Awaitable[None]] | None) = None,
         started_at: float,
     ) -> str:
         if self._closed:
@@ -212,9 +215,11 @@ class WhisperKitPCMStream:
         utterance_id = str(uuid4())
         future = asyncio.get_running_loop().create_future()
         started = asyncio.get_running_loop().create_future()
+        discarded = asyncio.get_running_loop().create_future()
         self._utterances[utterance_id] = _StreamingUtterance(
             future=future,
             started=started,
+            discarded=discarded,
             on_partial=on_partial,
             on_progress=on_progress,
             started_at=started_at,
@@ -231,6 +236,15 @@ class WhisperKitPCMStream:
             try:
                 await asyncio.wait_for(asyncio.shield(started), timeout=2.0)
             except Exception:
+                # A native checkout can still be pending when the local wait
+                # expires. Explicitly cancel it before forgetting the id; if
+                # this send fails, closing the stream is the only safe way to
+                # reclaim every manager owned by the connection.
+                try:
+                    await self._send({"type": "discard", "utterance_id": utterance_id})
+                    await asyncio.wait_for(asyncio.shield(discarded), timeout=0.75)
+                except Exception:
+                    await self.close()
                 self._utterances.pop(utterance_id, None)
                 if not future.done():
                     future.cancel()
@@ -259,7 +273,18 @@ class WhisperKitPCMStream:
             raise RuntimeError("WhisperKit streaming utterance was not found")
         await self._send({"type": "commit", "utterance_id": utterance_id})
         try:
-            return await asyncio.wait_for(asyncio.shield(utterance.future), timeout)
+            result = await asyncio.wait_for(asyncio.shield(utterance.future), timeout)
+            # The reader must not let a previously scheduled partial mutate
+            # the live reducer after its final. Preserve ordering without
+            # blocking the WebSocket reader itself.
+            if utterance.callback_tail is not None:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(utterance.callback_tail), timeout=1.0
+                    )
+                except (TimeoutError, asyncio.CancelledError):
+                    utterance.callback_tail.cancel()
+            return result
         finally:
             if utterance.future.done():
                 self._utterances.pop(utterance_id, None)
@@ -272,6 +297,12 @@ class WhisperKitPCMStream:
             utterance.future.cancel()
         if utterance and not utterance.started.done():
             utterance.started.cancel()
+        if utterance and not utterance.discarded.done():
+            utterance.discarded.cancel()
+        if utterance and utterance.callback_tail is not None:
+            utterance.callback_tail.cancel()
+        if utterance and utterance.progress_tail is not None:
+            utterance.progress_tail.cancel()
         if not self._closed:
             await self._send({"type": "discard", "utterance_id": utterance_id})
 
@@ -284,6 +315,12 @@ class WhisperKitPCMStream:
                 utterance.future.cancel()
             if not utterance.started.done():
                 utterance.started.cancel()
+            if not utterance.discarded.done():
+                utterance.discarded.cancel()
+            if utterance.callback_tail is not None:
+                utterance.callback_tail.cancel()
+            if utterance.progress_tail is not None:
+                utterance.progress_tail.cancel()
         self._utterances.clear()
         await self.socket.close()
         self._reader.cancel()
@@ -292,6 +329,119 @@ class WhisperKitPCMStream:
     async def _send(self, payload: dict) -> None:
         async with self._send_lock:
             await self.socket.send(json.dumps(payload, separators=(",", ":")))
+
+    @staticmethod
+    def _dispatch_partial(
+        utterance: _StreamingUtterance,
+        utterance_id: str,
+        revision: int,
+        hypothesis: EngineHypothesis,
+        stable_text: str,
+    ) -> None:
+        """Deliver partials serially even when their callbacks await locks."""
+
+        previous = utterance.callback_tail
+
+        async def deliver() -> None:
+            if previous is not None:
+                await asyncio.gather(previous, return_exceptions=True)
+            if revision <= utterance.delivered_revision:
+                return
+            utterance.delivered_revision = revision
+            hypothesis.stream_revision = revision
+            await utterance.on_partial(utterance_id, hypothesis, stable_text)
+
+        task = asyncio.create_task(deliver())
+        utterance.callback_tail = task
+
+        def consume(completed: asyncio.Task[None]) -> None:
+            if completed.cancelled():
+                return
+            try:
+                completed.exception()
+            except (Exception, asyncio.CancelledError):
+                return
+
+        task.add_done_callback(consume)
+
+    @staticmethod
+    def _dispatch_progress(
+        utterance: _StreamingUtterance,
+        utterance_id: str,
+        audio_ms: int,
+        decode_ms: int | None,
+    ) -> None:
+        previous = utterance.progress_tail
+
+        async def deliver() -> None:
+            if previous is not None:
+                await asyncio.gather(previous, return_exceptions=True)
+            if utterance.on_progress is not None:
+                await utterance.on_progress(utterance_id, audio_ms, decode_ms)
+
+        task = asyncio.create_task(deliver())
+        utterance.progress_tail = task
+
+        def consume(completed: asyncio.Task[None]) -> None:
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(consume)
+
+    @staticmethod
+    def _agreed_word_prefix(previous: str, current: str) -> str:
+        """Return words confirmed by two consecutive decoder snapshots.
+
+        The native stability frontier is intentionally conservative.  During
+        a manager handoff its replayed first word can remain revisable even
+        while every later word is being decoded correctly, which previously
+        left Python and the moderator with no stable progress for up to the
+        90-second emergency buffer.  Repeating raw hypotheses are independent
+        evidence that their common word prefix is stable, so recover that
+        prefix at the transport boundary as well.
+        """
+
+        previous_words = " ".join(previous.split()).split()
+        current_words = " ".join(current.split()).split()
+        confirmed: list[str] = []
+        for old, new in zip(previous_words, current_words, strict=False):
+            if normalize_boundary_arabic(old) != normalize_boundary_arabic(new):
+                break
+            confirmed.append(new)
+        return " ".join(confirmed)
+
+    @staticmethod
+    def _monotonic_stable(previous: str, candidate: str) -> str:
+        previous = " ".join(previous.split()).strip()
+        candidate = " ".join(candidate.split()).strip()
+        if not previous:
+            return candidate
+        if not candidate:
+            return previous
+        previous_words = previous.split()
+        candidate_words = candidate.split()
+        normalized_previous = [
+            normalize_boundary_arabic(word) for word in previous_words
+        ]
+        normalized_candidate = [
+            normalize_boundary_arabic(word) for word in candidate_words
+        ]
+        if normalized_candidate[: len(normalized_previous)] == normalized_previous:
+            return candidate
+        return previous
+
+    @staticmethod
+    def _prefer_confirmed_stable(native: str, inferred: str) -> str:
+        native_words = " ".join(native.split()).split()
+        inferred_words = " ".join(inferred.split()).split()
+        if len(inferred_words) <= len(native_words):
+            return " ".join(native_words)
+        inferred_prefix = [
+            normalize_boundary_arabic(word)
+            for word in inferred_words[: len(native_words)]
+        ]
+        normalized_native = [normalize_boundary_arabic(word) for word in native_words]
+        return inferred if inferred_prefix == normalized_native else native
 
     @staticmethod
     def _stable_tokens(payload: dict, started_at: float) -> list[StableAsrToken]:
@@ -340,6 +490,9 @@ class WhisperKitPCMStream:
                 if message_type == "stream.started":
                     if not utterance.started.done():
                         utterance.started.set_result(None)
+                elif message_type == "stream.discarded":
+                    if not utterance.discarded.done():
+                        utterance.discarded.set_result(None)
                 elif message_type == "chunk.progress":
                     audio_ms = max(0, int(payload.get("audio_ms") or 0))
                     decode_ms = (
@@ -348,20 +501,37 @@ class WhisperKitPCMStream:
                         else None
                     )
                     if utterance.on_progress is not None:
-                        asyncio.create_task(
-                            utterance.on_progress(
-                                utterance_id,
-                                audio_ms,
-                                decode_ms,
-                            )
+                        self._dispatch_progress(
+                            utterance,
+                            utterance_id,
+                            audio_ms,
+                            decode_ms,
                         )
                 elif message_type == "partial":
                     revision = int(payload.get("revision") or 0)
                     text = sanitize_asr_transcript(str(payload.get("text") or ""))
-                    if revision < utterance.last_revision or is_non_speech_transcript(text):
+                    if revision < utterance.last_revision or is_non_speech_transcript(
+                        text
+                    ):
                         continue
                     stable_text = sanitize_asr_transcript(
                         str(payload.get("stable_text") or "")
+                    )
+                    inferred_stable = self._agreed_word_prefix(
+                        utterance.last_partial_text,
+                        text,
+                    )
+                    # The native frontier may have advanced once and then
+                    # remained pinned behind a revised overlap token.  A
+                    # longer two-snapshot agreement that preserves that
+                    # prefix is strictly more informative.
+                    stable_text = self._prefer_confirmed_stable(
+                        stable_text,
+                        inferred_stable,
+                    )
+                    stable_text = self._monotonic_stable(
+                        utterance.last_stable_text,
+                        stable_text or inferred_stable,
                     )
                     if (
                         text == utterance.last_partial_text
@@ -425,8 +595,12 @@ class WhisperKitPCMStream:
                             payload, utterance.started_at
                         ),
                     )
-                    asyncio.create_task(
-                        utterance.on_partial(utterance_id, hypothesis, stable_text)
+                    self._dispatch_partial(
+                        utterance,
+                        utterance_id,
+                        revision,
+                        hypothesis,
+                        stable_text,
                     )
                 elif message_type == "final":
                     text = sanitize_asr_transcript(str(payload.get("text") or ""))
@@ -455,21 +629,15 @@ class WhisperKitPCMStream:
                                 first_stable_token_ms=payload.get(
                                     "first_stable_token_ms"
                                 ),
-                                chunk_inference_ms=payload.get(
-                                    "chunk_inference_ms"
-                                ),
+                                chunk_inference_ms=payload.get("chunk_inference_ms"),
                                 endpoint_to_final_ms=payload.get(
                                     "endpoint_to_final_ms"
                                 ),
                                 token_posterior_mean=payload.get(
                                     "token_posterior_mean"
                                 ),
-                                token_posterior_p20=payload.get(
-                                    "token_posterior_p20"
-                                ),
-                                token_posterior_min=payload.get(
-                                    "token_posterior_min"
-                                ),
+                                token_posterior_p20=payload.get("token_posterior_p20"),
+                                token_posterior_min=payload.get("token_posterior_min"),
                                 audio_coverage_ratio=payload.get(
                                     "audio_coverage_ratio"
                                 ),
@@ -511,9 +679,7 @@ class LocalWhisperKitClient:
             os.getenv("WHISPERKIT_URL", "http://127.0.0.1:50060"),
             name="WHISPERKIT_URL",
         )
-        self.model = os.getenv(
-            "WHISPERKIT_MODEL", "large-v3-v20240930_626MB"
-        )
+        self.model = os.getenv("WHISPERKIT_MODEL", "large-v3-v20240930_626MB")
         self.timeout = float(os.getenv("WHISPERKIT_TIMEOUT_SECONDS", "20"))
         self._request_lock = asyncio.Lock()
         self._inflight: asyncio.Task[EngineHypothesis] | None = None
@@ -538,10 +704,11 @@ class LocalWhisperKitClient:
         configured = os.getenv("WHISPERKIT_STREAM_URL", "").strip()
         if configured:
             parsed = urlsplit(configured)
-            if (
-                parsed.scheme not in {"ws", "wss"}
-                or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
-            ):
+            if parsed.scheme not in {"ws", "wss"} or parsed.hostname not in {
+                "127.0.0.1",
+                "::1",
+                "localhost",
+            }:
                 raise ValueError(
                     "WHISPERKIT_STREAM_URL must use a loopback WebSocket URL"
                 )
@@ -665,9 +832,7 @@ class LocalWhisperKitClient:
                         raise
             if time.monotonic() < self._circuit_open_until:
                 raise RuntimeError("WhisperKit recovery is in progress")
-            task = asyncio.create_task(
-                self._transcribe_once(pcm, locale, prompt)
-            )
+            task = asyncio.create_task(self._transcribe_once(pcm, locale, prompt))
             task.add_done_callback(self._request_finished)
             self._inflight = task
             try:
@@ -742,14 +907,12 @@ class LocalWhisperKitClient:
             isinstance(error, httpx.TimeoutException)
             and self._consecutive_timeouts >= restart_threshold
             and (
-            os.getenv("WHISPERKIT_AUTO_RESTART", "true").lower()
-            not in {"0", "false", "no"}
+                os.getenv("WHISPERKIT_AUTO_RESTART", "true").lower()
+                not in {"0", "false", "no"}
             )
         ):
             try:
-                asyncio.get_running_loop().create_task(
-                    self._restart_if_unhealthy()
-                )
+                asyncio.get_running_loop().create_task(self._restart_if_unhealthy())
             except RuntimeError:
                 pass
 
@@ -822,10 +985,11 @@ class LocalNemotronClient:
         configured = os.getenv("NEMOTRON_STREAM_URL", "").strip()
         if configured:
             parsed = urlsplit(configured)
-            if (
-                parsed.scheme not in {"ws", "wss"}
-                or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
-            ):
+            if parsed.scheme not in {"ws", "wss"} or parsed.hostname not in {
+                "127.0.0.1",
+                "::1",
+                "localhost",
+            }:
                 raise ValueError(
                     "NEMOTRON_STREAM_URL must use a loopback WebSocket URL"
                 )
@@ -846,8 +1010,7 @@ class LocalNemotronClient:
             available = False
         self._streaming_available = bool(
             available
-            and str(payload.get("streaming_pcm", "")).lower()
-            in {"1", "true", "yes"}
+            and str(payload.get("streaming_pcm", "")).lower() in {"1", "true", "yes"}
         )
         return {
             "available": available and self._streaming_available,
@@ -943,10 +1106,10 @@ class CohereArabicClient:
                 "url": None,
             }
         circuit_open = time.monotonic() < self._circuit_open_until
-        request_busy = (
-            self._inflight is not None and not self._inflight.done()
-        )
-        if circuit_open or request_busy:
+        request_busy = self._inflight is not None and not self._inflight.done()
+        if request_busy:
+            available = True  # An accepted verification is queued, not unavailable.
+        elif circuit_open:
             available = False
         else:
             try:
@@ -1053,22 +1216,17 @@ class CohereArabicClient:
             raise RuntimeError("Cohere Arabic sidecar is not configured")
         if time.monotonic() < self._circuit_open_until:
             raise RuntimeError("Cohere finalizer circuit is open")
-        if self._inflight is not None and not self._inflight.done():
-            self._open_circuit()
-            raise RuntimeError("Cohere finalizer is still busy")
-        async with self._request_lock:
+        async with inference_scheduler.verification.lease(), self._request_lock:
             if self._inflight is not None and not self._inflight.done():
-                self._open_circuit()
-                raise RuntimeError("Cohere finalizer is still busy")
-            task = asyncio.create_task(
-                self._transcribe_once(pcm, locale)
-            )
+                # A cancelled caller may leave accepted inference finishing.
+                # Wait for it; do not turn normal queueing into a circuit failure.
+                await asyncio.gather(asyncio.shield(self._inflight), return_exceptions=True)
+            task = asyncio.create_task(self._transcribe_once(pcm, locale))
             task.add_done_callback(self._request_finished)
             self._inflight = task
             try:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:
-                self._open_circuit()
                 raise
             finally:
                 if task.done() and self._inflight is task:
@@ -1104,6 +1262,10 @@ class CohereArabicClient:
                 payload = response.json()
         finally:
             wav_bytes = b""
+        if payload.get("truncated"):
+            raise RuntimeError("Verification output was truncated; live wording is retained")
+        if payload.get("audio_complete") is False:
+            raise RuntimeError("Verification did not cover the complete audio interval; live wording is retained")
         text = str(payload.get("text") or "").strip()
         if is_non_speech_transcript(text):
             raise NoSpeechDetected("Cohere Arabic returned no speech")
@@ -1149,9 +1311,7 @@ class TranslationProviderSet:
             ),
             name="HY_MT_URL",
         )
-        self.local_model = os.getenv(
-            "HY_MT_MODEL", "tencent/Hy-MT2-1.8B-GGUF"
-        )
+        self.local_model = os.getenv("HY_MT_MODEL", "tencent/Hy-MT2-1.8B-GGUF")
         self.provider_name = (
             "hy-mt2-1.8b-q4"
             if "mt2" in self.local_model.casefold()
@@ -1200,8 +1360,7 @@ class TranslationProviderSet:
             root / "data" / "licenses" / "hy-mt1.5.accepted.json"
         )
         self.terminology = {
-            locale: self._load_terminology(locale)
-            for locale in TARGET_LANGUAGE_NAMES
+            locale: self._load_terminology(locale) for locale in TARGET_LANGUAGE_NAMES
         }
 
     async def local_status(self) -> dict:
@@ -1213,11 +1372,11 @@ class TranslationProviderSet:
             available = False
         return {
             "available": available,
-            "provider": "hy-mt2" if "mt2" in self.local_model.casefold() else "hy-mt-1.5",
+            "provider": "hy-mt2"
+            if "mt2" in self.local_model.casefold()
+            else "hy-mt-1.5",
             "model": self.local_model,
-            "license_accepted": (
-                self._license_accepted()
-            ),
+            "license_accepted": (self._license_accepted()),
             "license_acceptance_path": str(self.hy_mt_acceptance_path),
         }
 
@@ -1267,6 +1426,9 @@ class TranslationProviderSet:
         fallback_translations: dict[TargetLocale, str] | None = None,
         recovery_drafts: dict[TargetLocale, str] | None = None,
         recovery_warnings: dict[TargetLocale, list[TranslationWarning]] | None = None,
+        priority: int = 0,
+        locale_sources: dict[TargetLocale, tuple[str, dict[str, dict[str, str]]]] | None = None,
+        source_resolver: Callable | None = None,
     ) -> TranslationBatchResult:
         targets = list(dict.fromkeys(session.target_locales))
         if not targets:
@@ -1281,14 +1443,13 @@ class TranslationProviderSet:
             )
 
         request_started = time.perf_counter()
-        async with self._translation_batch_lock:
-            queue_wait_ms = int(
-                (time.perf_counter() - request_started) * 1000
-            )
+        async with inference_scheduler.translation.lease(priority):
+            if source_resolver is not None:
+                text, locale_sources, usage_text = source_resolver()
+            queue_wait_ms = int((time.perf_counter() - request_started) * 1000)
             batch_started = time.perf_counter()
             deadline = (
-                asyncio.get_running_loop().time()
-                + self.local_total_timeout_seconds
+                asyncio.get_running_loop().time() + self.local_total_timeout_seconds
             )
             translations: dict[TargetLocale, str] = {}
             raw_translations: dict[TargetLocale, str] = {}
@@ -1314,9 +1475,10 @@ class TranslationProviderSet:
                 locale: TargetLocale,
                 translated: str,
                 provider: str,
+                assembled: bool = False,
             ) -> _DirectTranslationResult:
                 try:
-                    restored = self._restore_sacred(
+                    restored = translated if assembled else self._restore_sacred(
                         translated, sacred_replacements, locale
                     )
                 except ProtectedReferenceAltered:
@@ -1333,17 +1495,17 @@ class TranslationProviderSet:
                         deadline,
                     )
                     provider = f"{provider}:protected-fragments"
+                validation_source = (locale_sources or {}).get(locale, (usage_text or text, {}))[0]
+                validation_source = re.sub(r"REFERENCESPAN\d+", "", validation_source)
                 validation_warnings = self._validate_critical_anchors(
-                    usage_text or text,
+                    validation_source,
                     restored,
                     locale,
                 )
                 elapsed = int((time.perf_counter() - batch_started) * 1000)
                 if on_locale_ready is not None and not validation_warnings:
                     try:
-                        await on_locale_ready(
-                            locale, restored, provider, elapsed
-                        )
+                        await on_locale_ready(locale, restored, provider, elapsed)
                     except Exception:
                         pass
                 return _DirectTranslationResult(
@@ -1358,6 +1520,16 @@ class TranslationProviderSet:
             async def translate_direct(
                 locale: TargetLocale,
             ) -> _DirectTranslationResult:
+                locale_text, locale_protected = (locale_sources or {}).get(locale, (text, {}))
+                if locale_protected:
+                    # Reviewed excerpts are inserted by code, never reproduced
+                    # by the model. Other locales may have no reviewed excerpt.
+                    translated = await self._translate_protected_fragments(
+                        locale_text, locale_protected, locale, deadline,
+                        previous_context=(previous_context or {}).get(locale),
+                        full_source=usage_text or text,
+                    )
+                    return await report_ready(locale, translated, f"{self.provider_name}:reviewed-excerpts", assembled=True)
                 last_error: BaseException | None = None
                 repair_draft = (recovery_drafts or {}).get(locale)
                 repair_warnings = list((recovery_warnings or {}).get(locale, []))
@@ -1366,9 +1538,7 @@ class TranslationProviderSet:
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0.1:
                         break
-                    attempt_timeout = min(
-                        self.local_attempt_timeout_seconds, remaining
-                    )
+                    attempt_timeout = min(self.local_attempt_timeout_seconds, remaining)
                     try:
                         local_translate_kwargs = {"timeout_seconds": attempt_timeout}
                         local_parameters = inspect.signature(
@@ -1379,10 +1549,12 @@ class TranslationProviderSet:
                         if "recovery_candidate" in local_parameters:
                             local_translate_kwargs["recovery_candidate"] = repair_draft
                         if "recovery_warnings" in local_parameters:
-                            local_translate_kwargs["recovery_warnings"] = repair_warnings
+                            local_translate_kwargs[
+                                "recovery_warnings"
+                            ] = repair_warnings
                         translated = await asyncio.wait_for(
                             self._local_translate(
-                                text,
+                                locale_text,
                                 locale,
                                 (previous_context or {}).get(locale),
                                 **local_translate_kwargs,
@@ -1491,9 +1663,7 @@ class TranslationProviderSet:
                 drafts=drafts,
                 warnings=warnings,
                 queue_wait_ms=queue_wait_ms,
-                decode_ms=int(
-                    (time.perf_counter() - batch_started) * 1000
-                ),
+                decode_ms=int((time.perf_counter() - batch_started) * 1000),
             )
 
     async def _local_translate(
@@ -1539,8 +1709,7 @@ class TranslationProviderSet:
             prompt_parts.extend(["[Source Text]", text])
             if recovery or recovery_candidate:
                 warning_lines = [
-                    f"- {warning.message}"
-                    for warning in (recovery_warnings or [])
+                    f"- {warning.message}" for warning in (recovery_warnings or [])
                 ]
                 prompt_parts.insert(
                     -2,
@@ -1565,7 +1734,9 @@ class TranslationProviderSet:
                 f"without additional explanation.\n\n{text}"
             )
             if "QURANSPAN" in text or "REFERENCESPAN" in text:
-                prompt = "Copy every QURANSPAN and REFERENCESPAN token exactly. " + prompt
+                prompt = (
+                    "Copy every QURANSPAN and REFERENCESPAN token exactly. " + prompt
+                )
         messages = [{"role": "user", "content": prompt}]
         word_count = len(re.findall(r"\S+", text))
         expansion = 7 if target_locale == "de" else 6
@@ -1659,9 +1830,7 @@ class TranslationProviderSet:
         if not translated:
             raise RuntimeError("Local German fallback output was empty")
         if translated.casefold() == text.strip().casefold():
-            raise RuntimeError(
-                "Local German fallback repeated English source text"
-            )
+            raise RuntimeError("Local German fallback repeated English source text")
         if re.search(r"\bCURRENT\s+ENGLISH\b", translated, re.IGNORECASE):
             raise RuntimeError("Local German fallback repeated prompt text")
         letters = re.findall(r"[^\W\d_]", translated, flags=re.UNICODE)
@@ -1670,9 +1839,7 @@ class TranslationProviderSet:
             len(arabic_letters) >= 6
             or len(arabic_letters) / max(1, len(letters)) >= 0.12
         ):
-            raise RuntimeError(
-                "Local German fallback repeated Arabic source text"
-            )
+            raise RuntimeError("Local German fallback repeated Arabic source text")
         return translated
 
     @staticmethod
@@ -1718,7 +1885,9 @@ class TranslationProviderSet:
 
     @staticmethod
     def _retryable_local_error(error: BaseException) -> bool:
-        if isinstance(error, (asyncio.TimeoutError, TimeoutError, httpx.TransportError)):
+        if isinstance(
+            error, (asyncio.TimeoutError, TimeoutError, httpx.TransportError)
+        ):
             return True
         if isinstance(error, httpx.HTTPStatusError):
             status = error.response.status_code
@@ -1812,10 +1981,7 @@ class TranslationProviderSet:
             value = re.sub(r"REFERENCESPAN\d+", "", value)
             groups = re.findall(r"[0-9٠-٩]+", value)
             return [
-                "".join(
-                    str(unicodedata.digit(character))
-                    for character in group
-                )
+                "".join(str(unicodedata.digit(character)) for character in group)
                 for group in groups
             ]
 
@@ -1876,8 +2042,7 @@ class TranslationProviderSet:
         mother_indices.extend(
             index
             for index, token in enumerate(source_tokens)
-            if token.startswith("ام")
-            and token in {"امه", "امها", "امهم", "امهن"}
+            if token.startswith("ام") and token in {"امه", "امها", "امهم", "امهن"}
         )
         mother_variants = {
             "en": ("mother",),
@@ -1896,7 +2061,12 @@ class TranslationProviderSet:
             )
 
         unambiguous_negations = set(source_tokens) & {
-            "لا", "ليس", "لن", "لم", "دون", "غير"
+            "لا",
+            "ليس",
+            "لن",
+            "لم",
+            "دون",
+            "غير",
         }
         negation_markers = {
             "en": (" not ", " no ", " never ", " without ", " except ", " other "),
@@ -1977,10 +2147,7 @@ class TranslationProviderSet:
     ) -> list[str]:
         """Generate phrase alternatives that fit the surrounding translation."""
         local_status = await self.local_status()
-        if not (
-            local_status["available"]
-            and local_status["license_accepted"]
-        ):
+        if not (local_status["available"] and local_status["license_accepted"]):
             return []
         target_language = TARGET_LANGUAGE_NAMES[target_locale]
         before = translation[:selected_start].strip()
@@ -2008,7 +2175,7 @@ class TranslationProviderSet:
             "max_tokens": 160,
         }
         try:
-            async with httpx.AsyncClient(
+            async with inference_scheduler.translation.lease(priority=2), httpx.AsyncClient(
                 timeout=self.suggestion_timeout_seconds
             ) as client:
                 response = await client.post(
@@ -2016,10 +2183,8 @@ class TranslationProviderSet:
                 )
                 response.raise_for_status()
                 payload = response.json()
-            raw_output = str(
-                payload["choices"][0]["message"]["content"]
-            ).strip()
-        except (httpx.HTTPError, KeyError, TypeError):
+            raw_output = str(payload["choices"][0]["message"]["content"]).strip()
+        except (httpx.HTTPError, KeyError, TypeError, InferenceBusy):
             return []
         replacements = self._parse_phrase_replacements(
             raw_output,
@@ -2066,9 +2231,7 @@ class TranslationProviderSet:
                 pass
         if not values and "\n" in cleaned:
             values = [
-                re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip(
-                    " \t\"'`"
-                )
+                re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip(" \t\"'`")
                 for line in cleaned.splitlines()
                 if line.strip()
             ]
@@ -2144,12 +2307,8 @@ class TranslationProviderSet:
 
         def alternative_boundary(current_boundary: int, end: bool) -> int | None:
             for tag, current_start, current_end, alt_start, alt_end in opcodes:
-                if (
-                    current_start <= current_boundary < current_end
-                    or (
-                        end
-                        and current_start < current_boundary <= current_end
-                    )
+                if current_start <= current_boundary < current_end or (
+                    end and current_start < current_boundary <= current_end
                 ):
                     if tag == "equal":
                         return alt_start + current_boundary - current_start
@@ -2203,6 +2362,8 @@ class TranslationProviderSet:
         replacements: dict[str, dict[str, str]] | None,
         target_locale: TargetLocale,
         deadline: float,
+        previous_context: str | None = None,
+        full_source: str | None = None,
     ) -> str:
         """Translate speech around markers and insert reviewed text exactly."""
 
@@ -2212,10 +2373,11 @@ class TranslationProviderSet:
                 "Translation engine altered a protected reference span"
             )
         marker_pattern = re.compile(
-            "(" + "|".join(
-                re.escape(marker)
-                for marker in sorted(protected, key=len, reverse=True)
-            ) + ")"
+            "("
+            + "|".join(
+                re.escape(marker) for marker in sorted(protected, key=len, reverse=True)
+            )
+            + ")"
         )
         parts = marker_pattern.split(source_text)
         markers_in_source = [part for part in parts if part in protected]
@@ -2240,25 +2402,40 @@ class TranslationProviderSet:
             ordinary = part.strip()
             if not ordinary:
                 continue
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0.1:
-                raise TimeoutError("Local translation deadline exceeded")
-            translated_fragment = await asyncio.wait_for(
-                self._local_translate(
-                    ordinary,
-                    target_locale,
-                    None,
-                    timeout_seconds=min(
-                        self.local_attempt_timeout_seconds,
-                        remaining,
-                    ),
-                ),
-                timeout=min(
-                    self.local_attempt_timeout_seconds,
-                    remaining,
-                )
-                + 0.15,
-            )
+            if not re.search(r"[\u0621-\u064aA-Za-z]", ordinary):
+                assembled.append(ordinary)
+                continue
+            translated_fragment = ""
+            warnings: list[TranslationWarning] = []
+            last_error: Exception | None = None
+            parameters = inspect.signature(self._local_translate).parameters
+            for attempt in range(min(2, self.local_max_attempts)):
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0.1:
+                    last_error = TimeoutError("Local translation deadline exceeded")
+                    break
+                options = {"timeout_seconds": min(self.local_attempt_timeout_seconds, remaining)}
+                repair = {"recovery": attempt > 0, "recovery_candidate": translated_fragment or None,
+                          "recovery_warnings": warnings}
+                options.update({key: value for key, value in repair.items() if key in parameters})
+                try:
+                    candidate = await asyncio.wait_for(
+                        self._local_translate(
+                            ordinary, target_locale,
+                            (f"Previous Arabic: {full_source}\nBackground for this excerpt only; translate only the Source Text.\n{previous_context or ''}" if full_source else previous_context),
+                            **options,
+                        ), timeout=options["timeout_seconds"] + 0.15,
+                    )
+                    translated_fragment = candidate
+                    warnings = self._validate_critical_anchors(ordinary, candidate, target_locale)
+                    if not warnings:
+                        break
+                except (RuntimeError, ValueError, TimeoutError, httpx.HTTPError) as exc:
+                    last_error = exc
+            if not translated_fragment:
+                raise last_error or RuntimeError("Local translation output was empty")
+            # A readable warning candidate is retained for the normal draft
+            # validator; never make the reviewer retype it after failed repair.
             assembled.append(translated_fragment.strip())
 
         restored = " ".join(part for part in assembled if part).strip()
@@ -2274,17 +2451,10 @@ class TranslationProviderSet:
     @staticmethod
     def _load_terminology(target_locale: TargetLocale) -> dict[str, str]:
         root = Path(__file__).resolve().parents[2]
-        path = (
-            root
-            / "datasets"
-            / "terminology"
-            / f"islamic-{target_locale}.v1.json"
-        )
+        path = root / "datasets" / "terminology" / f"islamic-{target_locale}.v1.json"
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            translation_key = (
-                "english" if target_locale == "en" else target_locale
-            )
+            translation_key = "english" if target_locale == "en" else target_locale
             return {
                 str(item["arabic"]): str(item[translation_key])
                 for item in payload.get("terms", [])
@@ -2304,6 +2474,8 @@ class SpeechSessionCallbacks:
     on_speech_ended: Callable[[float, str], Awaitable[None]] | None = None
     on_pause_candidate: Callable[[float, float], Awaitable[None]] | None = None
     on_final_audio: Callable[[EngineHypothesis, bytes], Awaitable[None]] | None = None
+    on_handoff_state: Callable[[bool], Awaitable[None]] | None = None
+    on_capture_progress: Callable[[int, bool], Awaitable[None]] | None = None
 
 
 class SileroVad:
@@ -2358,8 +2530,7 @@ class SileroVad:
             raw = bytes(self._pending[:chunk_bytes])
             del self._pending[:chunk_bytes]
             audio = (
-                self._np.frombuffer(raw, dtype=self._np.int16)
-                .astype(self._np.float32)
+                self._np.frombuffer(raw, dtype=self._np.int16).astype(self._np.float32)
                 / 32768.0
             )
             try:
@@ -2387,10 +2558,10 @@ class SileroVad:
 class AdaptiveLocalSpeechSession:
     """Rolling in-memory transcription with one adaptive VAD and no audio files.
 
-    The selected native streaming client owns the normal final. Adaptive
-    Cohere refinement happens later, once per risky semantic unit in
-    ``LivePipeline``; only stored legacy ``cohere_arabic`` sessions still use
-    the per-utterance comparison client here.
+    The selected native streaming client owns the low-latency live view and
+    acoustic checkpoints. Verified sessions pass every completed checkpoint
+    to Cohere in ``LivePipeline`` before semantic ownership is committed;
+    stored legacy ``cohere_arabic`` sessions retain the older in-session race.
     """
 
     bytes_per_second = 16_000 * 2
@@ -2406,6 +2577,7 @@ class AdaptiveLocalSpeechSession:
         boundary_pause_seconds: float | None = None
         stream_utterance_id: str | None = None
         utterance_id: str | None = None
+        fallback_text: str = ""
 
     def __init__(
         self,
@@ -2413,12 +2585,16 @@ class AdaptiveLocalSpeechSession:
         client,
         callbacks: SpeechSessionCallbacks,
         final_client=None,
+        recovery_client=None,
+        secondary_recovery_client=None,
         semantic_completion_probe: Callable[[str], bool] | None = None,
         semantic_continuation_probe: Callable[[str], bool] | None = None,
     ) -> None:
         self.session = session
         self.client = client
         self.final_client = final_client
+        self.recovery_client = recovery_client
+        self.secondary_recovery_client = secondary_recovery_client
         self.callbacks = callbacks
         self.semantic_completion_probe = semantic_completion_probe
         self.semantic_continuation_probe = semantic_continuation_probe
@@ -2449,6 +2625,7 @@ class AdaptiveLocalSpeechSession:
         self._stream_partial_text = ""
         self._stream_progress_at = 0.0
         self._stream_processed_bytes = 0
+        self._stream_progress_event = asyncio.Event()
         self._stream_recovery_prefixes: dict[str, str] = {}
         self._stream_recovering = False
         # A completed acoustic stream hands its voiced tail directly to the
@@ -2457,14 +2634,26 @@ class AdaptiveLocalSpeechSession:
         # Silero false-negative.
         self._handoff_awaiting_voice = False
         self._handoff_prefix = ""
+        # The handoff clock starts when the standby manager takes ownership,
+        # not at the last VAD-positive packet in the preceding stream.  More
+        # importantly, a pending handoff is never discarded merely because a
+        # delayed decoder has not emitted stable text yet: every accepted PCM
+        # byte remains owned by this stream until a final/replay consumes it.
+        self._handoff_started_at: float | None = None
+        self._handoff_seed_bytes = 0
+        self._handoff_post_signal_seen = False
+        self._handoff_no_text_recoveries = 0
+        self.handoff_finalize_seconds = max(
+            1.8,
+            float(os.getenv("ASR_HANDOFF_FINALIZE_SECONDS", "2.4")),
+        )
         self._forced_boundary_eligible_at: float | None = None
+        self._checkpoint_requested = False
         self._stream_mode = False
         self._partial_task: asyncio.Task | None = None
         self._final_queue: asyncio.Queue[
             AdaptiveLocalSpeechSession.FinalJob | None
-        ] = asyncio.Queue(
-            maxsize=max(1, int(os.getenv("ASR_FINAL_QUEUE_SIZE", "4")))
-        )
+        ] = asyncio.Queue(maxsize=max(1, int(os.getenv("ASR_FINAL_QUEUE_SIZE", "4"))))
         self._final_worker_task: asyncio.Task | None = None
         self._final_queued_bytes = 0
         self._closed = False
@@ -2500,11 +2689,11 @@ class AdaptiveLocalSpeechSession:
             float(os.getenv("VAD_STREAM_STALL_SECONDS", "2.5")),
         )
         self.semantic_soft_tokens = max(
-            24, int(os.getenv("SEMANTIC_SOFT_TOKENS", "48"))
+            24, int(os.getenv("SEMANTIC_SOFT_TOKENS", "36"))
         )
         self.semantic_max_tokens = max(
             self.semantic_soft_tokens + 12,
-            int(os.getenv("SEMANTIC_MAX_TOKENS", "80")),
+            int(os.getenv("SEMANTIC_MAX_TOKENS", "64")),
         )
         self.emergency_buffer_seconds = max(
             30.0,
@@ -2518,17 +2707,23 @@ class AdaptiveLocalSpeechSession:
             * self.bytes_per_second
         )
         self.boundary_overlap_seconds = min(
-            1.6,
+            1.0,
             max(
-                0.3,
-                float(os.getenv("VAD_BOUNDARY_OVERLAP_SECONDS", "1.2")),
+                0.45,
+                float(os.getenv("VAD_BOUNDARY_OVERLAP_SECONDS", "0.65")),
             ),
         )
         self.final_deadline_seconds = max(
             4.0, float(os.getenv("ASR_FINAL_DEADLINE_SECONDS", "12"))
         )
         self.final_comparison_grace_seconds = max(
-            0.2, float(os.getenv("ASR_FINAL_COMPARISON_GRACE_SECONDS", "1.4"))
+            0.2,
+            float(
+                os.getenv(
+                    "ASR_FINAL_COMPARISON_GRACE_SECONDS",
+                    "3.0" if session.asr_engine == "adaptive" else "1.4",
+                )
+            ),
         )
 
     async def start(self) -> None:
@@ -2542,9 +2737,7 @@ class AdaptiveLocalSpeechSession:
         except Exception as exc:
             self._pcm_stream = None
             self._stream_mode = False
-            await self.callbacks.on_degraded(
-                f"local_asr_stream:{type(exc).__name__}"
-            )
+            await self.callbacks.on_degraded(f"local_asr_stream:{type(exc).__name__}")
 
     @property
     def buffered_seconds(self) -> float:
@@ -2628,13 +2821,20 @@ class AdaptiveLocalSpeechSession:
             )
             if removed_stable_words and hypothesis.stable_tokens:
                 hypothesis.stable_tokens = hypothesis.stable_tokens[
-                    min(removed_stable_words, len(hypothesis.stable_tokens)):
+                    min(removed_stable_words, len(hypothesis.stable_tokens)) :
                 ]
             if not hypothesis.text and not stable_text:
                 # The new manager has decoded only the deliberately replayed
                 # boundary tail. It is not new live speech.
                 return
-            self._handoff_awaiting_voice = False
+            if stable_text.strip():
+                self._handoff_awaiting_voice = False
+                self._handoff_started_at = None
+                self._handoff_seed_bytes = 0
+                self._handoff_post_signal_seen = False
+                self._handoff_no_text_recoveries = 0
+                if self.callbacks.on_handoff_state is not None:
+                    await self.callbacks.on_handoff_state(False)
         hypothesis.stable_text = stable_text
         hypothesis.utterance_id = utterance_id
         self._stream_partial_text = hypothesis.text
@@ -2684,9 +2884,15 @@ class AdaptiveLocalSpeechSession:
             self._stream_processed_bytes,
             int(audio_milliseconds * self.bytes_per_second / 1000),
         )
+        self._stream_progress_event.set()
         if self._stream_recovering:
             self._stream_recovering = False
             await self.callbacks.on_recovered("local_asr")
+        if self.callbacks.on_capture_progress is not None:
+            await self.callbacks.on_capture_progress(
+                audio_milliseconds,
+                self._handoff_awaiting_voice,
+            )
 
     @classmethod
     def _join_recovered_text(cls, prefix: str, suffix: str) -> str:
@@ -2699,7 +2905,11 @@ class AdaptiveLocalSpeechSession:
         trimmed = cls._trim_text_overlap(prefix, suffix)
         return " ".join(part for part in (prefix, trimmed) if part).strip()
 
-    async def _recover_stalled_stream(self) -> None:
+    async def _recover_stalled_stream(
+        self,
+        *,
+        replay_from_start: bool = False,
+    ) -> None:
         """Replace a decoder stream without dropping accepted capture audio."""
 
         if (
@@ -2714,7 +2924,15 @@ class AdaptiveLocalSpeechSession:
         prefix = self._stream_stable_text
         processed = min(len(self.buffer), self._stream_processed_bytes)
         replay_overlap = int(self.boundary_overlap_seconds * self.bytes_per_second)
-        replay_start = max(0, processed - replay_overlap)
+        # A decoder that has emitted no text has not established ownership of
+        # any linguistic content, even if it acknowledged every audio frame.
+        # Replaying only from its processed offset silently discarded the
+        # beginning of a textless handoff. Preserve the whole owned buffer.
+        replay_start = (
+            0
+            if replay_from_start or not (prefix or self._stream_partial_text)
+            else max(0, processed - replay_overlap)
+        )
         try:
             await self.callbacks.on_degraded("local_asr_stream:stalled_recovering")
             await self._pcm_stream.discard(previous_id)
@@ -2725,8 +2943,7 @@ class AdaptiveLocalSpeechSession:
                 on_partial=self._stream_partial,
                 on_progress=self._stream_progress,
                 started_at=(
-                    self.speech_started_at
-                    + replay_start / self.bytes_per_second
+                    self.speech_started_at + replay_start / self.bytes_per_second
                 ),
             )
             self._stream_utterance_id = replacement_id
@@ -2735,6 +2952,9 @@ class AdaptiveLocalSpeechSession:
             self._stream_sent_bytes = len(self.buffer)
             self._stream_processed_bytes = replay_start
             self._stream_progress_at = time.monotonic()
+            if replay_from_start:
+                self._handoff_started_at = self._elapsed_seconds
+                self._handoff_seed_bytes = len(self.buffer)
             replay = bytes(self.buffer[replay_start:])
             if replay:
                 await self._pcm_stream.append(replacement_id, replay)
@@ -2763,15 +2983,31 @@ class AdaptiveLocalSpeechSession:
             self._stream_processed_bytes = 0
         if len(self.buffer) <= self._stream_sent_bytes:
             return
-        pending = bytes(self.buffer[self._stream_sent_bytes :])
-        self._stream_sent_bytes = len(self.buffer)
+        maximum_unacknowledged = int(3 * 0.56 * self.bytes_per_second)
+        unprocessed = max(0, self._stream_sent_bytes - self._stream_processed_bytes)
+        if self._stream_processed_bytes > 0 and unprocessed >= maximum_unacknowledged:
+            self._stream_progress_event.clear()
+            try:
+                await asyncio.wait_for(
+                    self._stream_progress_event.wait(),
+                    timeout=self.stream_stall_seconds,
+                )
+            except TimeoutError:
+                await self._recover_stalled_stream()
+                return
+            unprocessed = max(0, self._stream_sent_bytes - self._stream_processed_bytes)
+        allowance = max(0, maximum_unacknowledged - unprocessed)
+        if allowance <= 0:
+            return
+        send_through = min(len(self.buffer), self._stream_sent_bytes + allowance)
+        pending = bytes(self.buffer[self._stream_sent_bytes : send_through])
+        self._stream_sent_bytes = send_through
         await self._pcm_stream.append(self._stream_utterance_id, pending)
         unprocessed = max(0, self._stream_sent_bytes - self._stream_processed_bytes)
         if (
             unprocessed >= int(1.12 * self.bytes_per_second)
             and self._stream_progress_at > 0
-            and time.monotonic() - self._stream_progress_at
-            >= self.stream_stall_seconds
+            and time.monotonic() - self._stream_progress_at >= self.stream_stall_seconds
         ):
             await self._recover_stalled_stream()
 
@@ -2819,20 +3055,19 @@ class AdaptiveLocalSpeechSession:
                     or self._elapsed_seconds - self.speech_started_at <= 1.2
                 )
             )
-            energy_voiced = bool(
-                energy_high
-                and (recent_silero or bootstrap_energy)
-            )
+            energy_voiced = bool(energy_high and (recent_silero or bootstrap_energy))
         voiced = silero_voiced or energy_voiced
+        if self._handoff_awaiting_voice and (voiced or rms > 2.0):
+            # A VAD-negative packet is not proof of silence.  Once the standby
+            # owns any non-trivial PCM after its overlap seed, that audio must
+            # remain recoverable until a transcript claims it.  Only true
+            # digital silence may use the cheap empty-handoff discard path.
+            self._handoff_post_signal_seen = True
         if not voiced and silero_signal is not False:
             self.noise_floor = self.noise_floor * 0.96 + rms * 0.04
 
         packet_started_at = max(0.0, self._elapsed_seconds - packet_seconds)
         if voiced:
-            if self._handoff_awaiting_voice:
-                # VAD saw the continuation while the second manager was
-                # already receiving the replay tail.
-                self._handoff_awaiting_voice = False
             if (
                 self.speech_started_at is not None
                 and self._pause_candidate_started_at is not None
@@ -2879,9 +3114,7 @@ class AdaptiveLocalSpeechSession:
                     # Semantic cadence uses the detected physical onset, not
                     # the ASR buffer start which intentionally includes
                     # overlap/pre-roll from before this utterance.
-                    await self.callbacks.on_speech_started(
-                        packet_started_at
-                    )
+                    await self.callbacks.on_speech_started(packet_started_at)
             self.last_voice_at = self._elapsed_seconds
             self.buffer.extend(pcm)
         elif self.speech_started_at is not None:
@@ -2898,9 +3131,7 @@ class AdaptiveLocalSpeechSession:
                 if self._pre_roll_overlap_bytes > 0
                 else 0.0
             )
-            max_pre_roll = int(
-                max_pre_roll_seconds * self.bytes_per_second
-            )
+            max_pre_roll = int(max_pre_roll_seconds * self.bytes_per_second)
             if len(self.pre_roll) > max_pre_roll:
                 removed = len(self.pre_roll) - max_pre_roll
                 del self.pre_roll[:removed]
@@ -2923,14 +3154,10 @@ class AdaptiveLocalSpeechSession:
 
         if (
             not self._stream_mode
-            and
-            self.speech_started_at is not None
+            and self.speech_started_at is not None
             and self.buffered_seconds >= 0.8
             and now - self.last_partial_at >= 0.9
-            and (
-                self._partial_task is None
-                or self._partial_task.done()
-            )
+            and (self._partial_task is None or self._partial_task.done())
             and self._final_queue.empty()
         ):
             self.last_partial_at = now
@@ -2951,17 +3178,14 @@ class AdaptiveLocalSpeechSession:
             if self.last_voice_at is not None
             else 0
         )
-        if (
-            self._handoff_awaiting_voice
-            and not self._stream_stable_text.strip()
-            and silence
-            >= max(self.early_endpoint_silence_seconds, self.stream_stall_seconds)
-            and not self._stream_recovering
-        ):
-            # Nothing beyond the replay tail was speech. Release the standby
-            # manager without generating an empty/duplicate acoustic final.
-            await self._discard_empty_handoff()
-            return
+        # Do not discard an apparently empty standby stream here. Nemotron can
+        # lag VAD by several frames, and quiet continuation words may have no
+        # VAD-positive packet at all. The previous implementation measured the
+        # watchdog from the *old* stream's last voiced packet and erased the
+        # new stream (including already accepted continuation audio) before its
+        # first stable token arrived. A silent standby is cheap and bounded by
+        # the emergency audio capacity; it is finalized on close or at that
+        # capacity, so accepted audio always has a decoder owner.
         has_stable_text = bool(self._stream_stable_text.strip())
         boundary_text = self._stream_stable_text
         sacred_probe_text = self._stream_stable_text
@@ -2988,9 +3212,39 @@ class AdaptiveLocalSpeechSession:
         # Twelve seconds is the bounded safeguard for continuous speech; it
         # waits one final 560 ms frame if the decoder still owns a revisable
         # token suffix.
+        cadence_pause = max(
+            0.65,
+            min(1.0, self._typical_pause() * 1.35),
+        )
+        completed_sacred_text = False
+        if self.semantic_completion_probe is not None and boundary_text.strip():
+            try:
+                completed_sacred_text = bool(
+                    self.semantic_completion_probe(boundary_text)
+                )
+            except Exception:
+                completed_sacred_text = False
+        content_boundary = score_boundary(
+            boundary_text,
+            pause_seconds=silence,
+            typical_pause=self._typical_pause(),
+            completed_sacred_text=completed_sacred_text,
+        )
+        content_sensitive_endpoint = bool(
+            utterance_seconds >= 4.0
+            and utterance_seconds < self.pause_sensitive_target_seconds
+            and silence >= cadence_pause
+            and content_boundary.score >= 0.80
+            and (content_boundary.token_count >= 10 or completed_sacred_text)
+            and not content_boundary.incomplete
+            and not content_boundary.continuation_likely
+        )
         early_endpoint = bool(
             utterance_seconds < self.pause_sensitive_target_seconds
-            and silence >= self.early_endpoint_silence_seconds
+            and (
+                silence >= self.early_endpoint_silence_seconds
+                or content_sensitive_endpoint
+            )
         )
         target_endpoint = bool(
             utterance_seconds >= self.pause_sensitive_target_seconds
@@ -3006,10 +3260,7 @@ class AdaptiveLocalSpeechSession:
             endpoint_candidate
             and self._semantic_continuation_expected(sacred_probe_text)
         )
-        natural_endpoint = bool(
-            endpoint_candidate
-            and not continuing_sacred_text
-        )
+        natural_endpoint = bool(endpoint_candidate and not continuing_sacred_text)
         if (
             utterance_seconds >= self.forced_boundary_seconds
             and self._forced_boundary_eligible_at is None
@@ -3023,7 +3274,10 @@ class AdaptiveLocalSpeechSession:
         forced_boundary = bool(
             self.speech_started_at is not None
             and self._forced_boundary_eligible_at is not None
-            and silence >= self.target_endpoint_silence_seconds
+            and (
+                silence >= self.target_endpoint_silence_seconds
+                or self._checkpoint_requested
+            )
             and not unstable_tail
             and (has_stable_text or not self._stream_mode)
             and not self._semantic_continuation_expected(sacred_probe_text)
@@ -3041,11 +3295,57 @@ class AdaptiveLocalSpeechSession:
             and boundary.token_count >= self.semantic_soft_tokens
         )
         emergency_boundary = self.buffered_seconds >= self.emergency_buffer_seconds
+        handoff_age = (
+            self._elapsed_seconds - self._handoff_started_at
+            if self._handoff_started_at is not None
+            else 0.0
+        )
+        post_handoff_audio_seconds = max(
+            0.0,
+            (len(self.buffer) - self._handoff_seed_bytes) / self.bytes_per_second,
+        )
+        handoff_no_text_boundary = bool(
+            self._handoff_awaiting_voice
+            and self._stream_utterance_id is not None
+            and not self._stream_stable_text.strip()
+            and handoff_age >= self.handoff_finalize_seconds
+            and post_handoff_audio_seconds >= 1.12
+            and not self._stream_recovering
+        )
+        if handoff_no_text_boundary:
+            if not self._handoff_post_signal_seen:
+                # Only the deliberately replayed tail and subsequent silence
+                # exist. The preceding final already owns the tail.
+                await self._discard_empty_handoff()
+                return
+            # A healthy decoder can acknowledge several chunks before its
+            # first Arabic word crosses the stability frontier. Restarting it
+            # merely because text was not stable after 2.4 seconds discarded
+            # that accumulated context and created the visible handoff hole.
+            # Recover only when decoder progress itself has stopped.
+            progress_stalled = bool(
+                self._stream_progress_at > 0
+                and time.monotonic() - self._stream_progress_at
+                >= self.stream_stall_seconds
+                and self._stream_sent_bytes - self._stream_processed_bytes
+                >= int(1.12 * self.bytes_per_second)
+            )
+            if progress_stalled and self._handoff_no_text_recoveries == 0:
+                self._handoff_no_text_recoveries = 1
+                await self._recover_stalled_stream(replay_from_start=True)
+                return
+        handoff_recovery_finalize = bool(
+            handoff_no_text_boundary
+            and self._handoff_post_signal_seen
+            and not voiced
+            and silence >= self.target_endpoint_silence_seconds
+        )
         if self.speech_started_at is not None and (
             natural_endpoint
             or forced_boundary
             or soft_boundary
             or emergency_boundary
+            or handoff_recovery_finalize
         ):
             if not has_stable_text and silero_signal is False and rms > 0:
                 # A false energy-only start with no decoded speech is room
@@ -3068,6 +3368,7 @@ class AdaptiveLocalSpeechSession:
             self._stream_partial_text = ""
             self._pause_candidate_started_at = None
             self._forced_boundary_eligible_at = None
+            self._checkpoint_requested = False
             overlap = b""
             handoff_pre_roll = b""
             if (emergency_boundary or forced_boundary) and voiced:
@@ -3096,7 +3397,7 @@ class AdaptiveLocalSpeechSession:
                 # would push the voiced overlap out of the bounded pre-roll.
                 kept_silence_bytes = min(
                     trailing_silence_bytes,
-                    int(self.pre_roll_seconds * self.bytes_per_second),
+                    int(min(self.pre_roll_seconds, 0.20) * self.bytes_per_second),
                 )
                 handoff_pre_roll = bytes(
                     utterance[handoff_start:voice_end]
@@ -3115,6 +3416,8 @@ class AdaptiveLocalSpeechSession:
             boundary_reason = (
                 "emergency"
                 if emergency_boundary
+                else "handoff_recovery_finalize"
+                if handoff_recovery_finalize
                 else "forced"
                 if forced_boundary
                 else "soft"
@@ -3126,6 +3429,22 @@ class AdaptiveLocalSpeechSession:
                     self._last_voice_ended_at or end,
                     boundary_reason,
                 )
+            will_open_handoff = bool(
+                handoff_pre_roll and self._stream_mode and self._pcm_stream is not None
+            )
+            if will_open_handoff and self.callbacks.on_handoff_state is not None:
+                # Publish ownership before the old final can reach semantic
+                # assembly. This closes the race where its settle timer fired
+                # milliseconds before the standby manager's first partial.
+                await self.callbacks.on_handoff_state(True)
+            elif self._handoff_awaiting_voice:
+                self._handoff_awaiting_voice = False
+                self._handoff_started_at = None
+                self._handoff_seed_bytes = 0
+                self._handoff_post_signal_seen = False
+                self._handoff_no_text_recoveries = 0
+                if self.callbacks.on_handoff_state is not None:
+                    await self.callbacks.on_handoff_state(False)
             await self._enqueue_final(
                 utterance,
                 start=start,
@@ -3136,6 +3455,7 @@ class AdaptiveLocalSpeechSession:
                 stream_utterance_id=stream_utterance_id,
                 utterance_id=utterance_id,
                 boundary_pause_seconds=silence,
+                fallback_text=handoff_prefix,
             )
             if emergency_boundary:
                 await self.callbacks.on_degraded("semantic_audio_capacity")
@@ -3152,21 +3472,29 @@ class AdaptiveLocalSpeechSession:
                 if self._stream_mode and self._pcm_stream is not None:
                     # Do not return to an idle VAD gate between managers. Seed
                     # the standby manager immediately with the voiced tail and
-                    # keep feeding it while the first manager flushes. If no
-                    # speech follows, `_discard_empty_handoff` releases it.
+                    # keep feeding it while the first manager flushes. The
+                    # standby remains the owner until it emits or is finalized;
+                    # lack of an early partial is never permission to erase it.
                     self.buffer.extend(handoff_pre_roll)
-                    overlap_seconds = (
-                        len(handoff_pre_roll) / self.bytes_per_second
-                    )
+                    overlap_seconds = len(handoff_pre_roll) / self.bytes_per_second
                     self.speech_started_at = max(0.0, end - overlap_seconds)
-                    self.last_voice_at = self._last_voice_ended_at or max(
-                        0.0,
-                        end - min(silence, overlap_seconds),
-                    )
+                    # This stream's endpoint/stall clocks start at ownership
+                    # transfer. Reusing the preceding VAD timestamp gave a new
+                    # manager only a fraction of its intended grace period.
+                    self.last_voice_at = end
                     self._current_has_overlap = True
                     self._active_utterance_id = str(uuid4())
                     self._handoff_prefix = handoff_prefix
                     self._handoff_awaiting_voice = True
+                    self._handoff_started_at = end
+                    self._handoff_seed_bytes = len(handoff_pre_roll)
+                    self._handoff_post_signal_seen = False
+                    self._handoff_no_text_recoveries = 0
+                    # Start and seed the standby manager now. Waiting for the
+                    # next browser packet let queued capture grow behind a
+                    # manager checkout and delayed the first continuation by
+                    # multiple decoder frames.
+                    await self._push_stream_buffer()
                 else:
                     # Legacy/file adapters have no second streaming manager;
                     # preserve their VAD-owned pre-roll behavior.
@@ -3189,14 +3517,21 @@ class AdaptiveLocalSpeechSession:
         self._stream_recovering = False
         self._handoff_awaiting_voice = False
         self._handoff_prefix = ""
+        self._handoff_started_at = None
+        self._handoff_seed_bytes = 0
+        self._handoff_post_signal_seen = False
+        self._handoff_no_text_recoveries = 0
         self._pause_candidate_started_at = None
         self._forced_boundary_eligible_at = None
+        self._checkpoint_requested = False
         self.speech_started_at = None
         self.last_voice_at = None
         self._current_has_overlap = False
         self._erase_audio(self.buffer)
         self.vad.reset()
         self._last_silero_voice_at = None
+        if self.callbacks.on_handoff_state is not None:
+            await self.callbacks.on_handoff_state(False)
 
     @staticmethod
     def _stream_tail_is_unstable(partial_text: str, stable_text: str) -> bool:
@@ -3211,8 +3546,31 @@ class AdaptiveLocalSpeechSession:
     async def close(self) -> None:
         self._closed = True
         await self._cancel_partial()
+        replay_only_handoff = bool(
+            self._handoff_awaiting_voice
+            and self._stream_utterance_id is None
+            and self._handoff_seed_bytes > 0
+            and len(self.buffer) <= self._handoff_seed_bytes
+        )
         if self._handoff_awaiting_voice:
-            await self._discard_empty_handoff()
+            # Closing is also an ownership boundary. Finalize the pending
+            # stream below instead of erasing its unresolved continuation.
+            self._handoff_awaiting_voice = False
+            self._handoff_started_at = None
+            self._handoff_seed_bytes = 0
+            self._handoff_post_signal_seen = False
+            self._handoff_no_text_recoveries = 0
+            if self.callbacks.on_handoff_state is not None:
+                await self.callbacks.on_handoff_state(False)
+        if replay_only_handoff:
+            # No packet arrived after the known overlap seed and therefore no
+            # new audio is at risk. The preceding final already owns these
+            # bytes; avoid invoking a legacy/file decoder for duplicate audio.
+            self._erase_audio(self.buffer)
+            self.speech_started_at = None
+            self.last_voice_at = None
+            self._active_utterance_id = None
+            self._current_has_overlap = False
         if self.buffer and self.speech_started_at is not None:
             utterance = bytearray(self.buffer)
             stream_utterance_id = self._stream_utterance_id
@@ -3237,6 +3595,7 @@ class AdaptiveLocalSpeechSession:
                 stream_utterance_id=stream_utterance_id,
                 utterance_id=utterance_id,
                 boundary_pause_seconds=None,
+                fallback_text=self._stream_stable_text or self._stream_partial_text,
             )
         if self._final_worker_task is not None:
             drain_timed_out = False
@@ -3244,8 +3603,7 @@ class AdaptiveLocalSpeechSession:
                 45.0,
                 max(
                     self.final_deadline_seconds + 2.0,
-                    self.final_deadline_seconds * self._final_queue.qsize()
-                    + 2.0,
+                    self.final_deadline_seconds * self._final_queue.qsize() + 2.0,
                 ),
             )
             try:
@@ -3255,9 +3613,7 @@ class AdaptiveLocalSpeechSession:
                 )
             except TimeoutError:
                 drain_timed_out = True
-                await self.callbacks.on_degraded(
-                    "asr_final_queue:drain_timeout"
-                )
+                await self.callbacks.on_degraded("asr_final_queue:drain_timeout")
             if drain_timed_out and self._final_worker_task is not None:
                 self._final_worker_task.cancel()
             await self._stop_final_worker()
@@ -3276,12 +3632,63 @@ class AdaptiveLocalSpeechSession:
         self._stream_processed_bytes = 0
         self._handoff_awaiting_voice = False
         self._handoff_prefix = ""
+        self._handoff_started_at = None
+        self._handoff_seed_bytes = 0
+        self._handoff_post_signal_seen = False
+        self._handoff_no_text_recoveries = 0
+
+    async def abort_for_replay(self) -> None:
+        """Release a failed decoder without draining it for up to 45 seconds.
+
+        The capture owner retains the unfinalized PCM for replay. Therefore
+        cancellation must not acknowledge/erase that owner's packet ring.
+        """
+        self._closed = True
+        await self._cancel_partial()
+        task = self._final_worker_task
+        self._final_worker_task = None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        while not self._final_queue.empty():
+            job = self._final_queue.get_nowait()
+            if isinstance(job, self.FinalJob):
+                self._erase_audio(job.pcm)
+            self._final_queue.task_done()
+        self._final_queued_bytes = 0
+        self._erase_audio(self.buffer)
+        self._erase_audio(self.pre_roll)
+        if self._pcm_stream is not None:
+            await self._pcm_stream.close()
+            self._pcm_stream = None
+        self._stream_utterance_id = None
+        self._active_utterance_id = None
+        self._stream_recovery_prefixes.clear()
+        self.vad.reset()
+
+    async def request_checkpoint(self) -> None:
+        """Finalize at the next stable word while a standby stream takes over."""
+
+        if self._closed or self.speech_started_at is None:
+            return
+        unprocessed = max(0, self._stream_sent_bytes - self._stream_processed_bytes)
+        if (
+            unprocessed >= int(1.12 * self.bytes_per_second)
+            and self._stream_progress_at > 0
+            and time.monotonic() - self._stream_progress_at >= self.stream_stall_seconds
+        ):
+            await self._recover_stalled_stream()
+            return
+        self._forced_boundary_eligible_at = self._elapsed_seconds
+        self._checkpoint_requested = True
+        # Drive the endpoint state machine even if capture stopped immediately
+        # after its last voiced packet. This is control padding in RAM only;
+        # it is never persisted or reported as accepted venue audio.
+        await self.push(b"\x00" * 3_200, self._last_seq)
 
     def _ensure_final_worker(self) -> None:
         if self._final_worker_task is None:
-            self._final_worker_task = asyncio.create_task(
-                self._run_final_worker()
-            )
+            self._final_worker_task = asyncio.create_task(self._run_final_worker())
 
     async def _enqueue_final(
         self,
@@ -3295,6 +3702,7 @@ class AdaptiveLocalSpeechSession:
         boundary_pause_seconds: float | None = None,
         stream_utterance_id: str | None = None,
         utterance_id: str | None = None,
+        fallback_text: str = "",
     ) -> None:
         self._ensure_final_worker()
         job = self.FinalJob(
@@ -3307,18 +3715,17 @@ class AdaptiveLocalSpeechSession:
             boundary_pause_seconds=boundary_pause_seconds,
             stream_utterance_id=stream_utterance_id,
             utterance_id=utterance_id,
+            fallback_text=fallback_text,
         )
         try:
             if self._final_queued_bytes + len(pcm) > self._final_queue_max_bytes:
                 raise asyncio.QueueFull
             self._final_queue.put_nowait(job)
             self._final_queued_bytes += len(pcm)
-            # The ordered final queue now owns its own in-memory copy, so the
-            # outer reconnect ring can erase packets through this boundary
-            # immediately instead of retaining duplicate audio while inference
-            # runs.
-            if self.callbacks.on_audio_finalized is not None:
-                await self.callbacks.on_audio_finalized(end_seq)
+            # Do not acknowledge this interval to the reconnect owner yet.
+            # Queue admission is not successful transcription: native finish,
+            # specialist recovery, or the preserved-live fallback still has
+            # to claim the audio before its replay copy can be erased.
         except asyncio.QueueFull:
             dropped_bytes = len(pcm)
             self._erase_audio(pcm)
@@ -3337,8 +3744,9 @@ class AdaptiveLocalSpeechSession:
             if job is None:
                 self._final_queue.task_done()
                 return
+            delivered = False
             try:
-                await self._transcribe(
+                delivered = await self._transcribe(
                     bytes(job.pcm),
                     final=True,
                     start=job.start,
@@ -3348,6 +3756,7 @@ class AdaptiveLocalSpeechSession:
                     boundary_pause_seconds=job.boundary_pause_seconds,
                     stream_utterance_id=job.stream_utterance_id,
                     utterance_id=job.utterance_id,
+                    fallback_text=job.fallback_text,
                 )
             finally:
                 self._final_queued_bytes = max(
@@ -3356,6 +3765,14 @@ class AdaptiveLocalSpeechSession:
                 )
                 self._erase_audio(job.pcm)
                 self._final_queue.task_done()
+                if delivered and self.callbacks.on_audio_finalized is not None:
+                    try:
+                        await self.callbacks.on_audio_finalized(job.end_seq)
+                    except Exception:
+                        # Accounting callbacks cannot kill the ordered worker;
+                        # the outer bounded ring will retain the interval and
+                        # safely age it out or replay it during recovery.
+                        pass
 
     async def _stop_final_worker(self) -> None:
         task = self._final_worker_task
@@ -3429,9 +3846,10 @@ class AdaptiveLocalSpeechSession:
         boundary_pause_seconds: float | None = None,
         stream_utterance_id: str | None = None,
         utterance_id: str | None = None,
-    ) -> None:
+        fallback_text: str = "",
+    ) -> bool:
         if stream_utterance_id and self._pcm_stream is not None:
-            await self._transcribe_inner(
+            return await self._transcribe_inner(
                 pcm,
                 final=final,
                 start=start,
@@ -3441,11 +3859,11 @@ class AdaptiveLocalSpeechSession:
                 boundary_pause_seconds=boundary_pause_seconds,
                 stream_utterance_id=stream_utterance_id,
                 utterance_id=utterance_id or stream_utterance_id,
+                fallback_text=fallback_text,
             )
-            return
         # Compatibility path for Docker/tests and older Argmax file servers.
         async with self._inference_lock:
-            await self._transcribe_inner(
+            return await self._transcribe_inner(
                 pcm,
                 final=final,
                 start=start,
@@ -3455,6 +3873,7 @@ class AdaptiveLocalSpeechSession:
                 boundary_pause_seconds=boundary_pause_seconds,
                 stream_utterance_id=None,
                 utterance_id=utterance_id,
+                fallback_text=fallback_text,
             )
 
     async def _transcribe_inner(
@@ -3469,22 +3888,84 @@ class AdaptiveLocalSpeechSession:
         boundary_pause_seconds: float | None,
         stream_utterance_id: str | None,
         utterance_id: str | None,
-    ) -> None:
+        fallback_text: str,
+    ) -> bool:
         try:
             prompt = self._prompt()
             if final and self.final_client is not None:
-                hypothesis, engine_failures = await self._hybrid_final(
-                    pcm,
-                    prompt,
-                    stream_utterance_id=stream_utterance_id,
-                )
+                try:
+                    hypothesis, engine_failures = await self._hybrid_final(
+                        pcm,
+                        prompt,
+                        stream_utterance_id=stream_utterance_id,
+                    )
+                except Exception as exc:
+                    detail = " ".join(str(exc).split())[:120]
+                    reason = f"asr_final:{type(exc).__name__}"
+                    if detail:
+                        reason = f"{reason}:{detail}"
+                    await self.callbacks.on_degraded(reason)
+                    preserved = " ".join(fallback_text.split()).strip()
+                    if not preserved:
+                        if self.callbacks.on_audio_gap is not None:
+                            await self.callbacks.on_audio_gap(
+                                "asr_unrecoverable_final", len(pcm)
+                            )
+                        return True
+                    hypothesis = EngineHypothesis(
+                        text=preserved,
+                        stable_text=preserved,
+                        final=True,
+                        provider=(
+                            f"{getattr(self.client, 'model', 'local-asr')}:"
+                            "preserved-live"
+                        ),
+                        checkpoint_verification="timed_out",
+                        uncertainty_reasons=["asr_final_recovery_required"],
+                    )
+                    engine_failures = [reason]
                 if hypothesis is None:
-                    return
+                    return True
             elif stream_utterance_id and self._pcm_stream is not None:
-                hypothesis = await self._pcm_stream.finalize(
-                    stream_utterance_id,
-                    timeout=self.final_deadline_seconds,
-                )
+                try:
+                    hypothesis = await self._pcm_stream.finalize(
+                        stream_utterance_id,
+                        timeout=self.final_deadline_seconds,
+                    )
+                except Exception as exc:
+                    if not isinstance(exc, NoSpeechDetected):
+                        detail = " ".join(str(exc).split())[:120]
+                        reason = f"local_asr_stream_final:{type(exc).__name__}"
+                        if detail:
+                            reason = f"{reason}:{detail}"
+                        await self.callbacks.on_degraded(reason)
+                    hypothesis = await self._recover_empty_stream_final(
+                        pcm,
+                        prompt,
+                    )
+                    if hypothesis is None:
+                        preserved = " ".join(fallback_text.split()).strip()
+                        if not preserved:
+                            if self.callbacks.on_audio_gap is not None:
+                                await self.callbacks.on_audio_gap(
+                                    "asr_unrecoverable_final",
+                                    len(pcm),
+                                )
+                            return True
+                        # The ordered live hypothesis is weaker than a final
+                        # decode, but it is real accepted speech. Preserve it
+                        # as a held/reviewable checkpoint instead of silently
+                        # erasing the entire failed interval.
+                        hypothesis = EngineHypothesis(
+                            text=preserved,
+                            stable_text=preserved,
+                            final=True,
+                            provider=(
+                                f"{getattr(self.client, 'model', 'local-asr')}:"
+                                "preserved-live"
+                            ),
+                            uncertainty_reasons=["asr_final_recovery_required"],
+                        )
                 engine_failures = []
             else:
                 hypothesis = await self.client.transcribe(
@@ -3515,20 +3996,53 @@ class AdaptiveLocalSpeechSession:
                     )
                     if removed_words and hypothesis.stable_tokens:
                         hypothesis.stable_tokens = hypothesis.stable_tokens[
-                            min(removed_words, len(hypothesis.stable_tokens)):
+                            min(removed_words, len(hypothesis.stable_tokens)) :
                         ]
-                self._last_final_text = raw_text
+                    if (
+                        not hypothesis.text.strip()
+                        and "asr_native_empty_final_recovered"
+                        not in hypothesis.uncertainty_reasons
+                        and len(pcm)
+                        > int(
+                            (self.boundary_overlap_seconds + 0.6)
+                            * self.bytes_per_second
+                        )
+                    ):
+                        # The native final decoded only the deliberately
+                        # replayed prefix even though it owned additional PCM.
+                        # Decode that exact buffer with the Arabic recovery
+                        # adapter before erasing it.  This is an ownership
+                        # recovery, not the later semantic verification pass.
+                        recovered = await self._recover_empty_stream_final(
+                            pcm,
+                            prompt,
+                            emit_gap=False,
+                        )
+                        if recovered is not None:
+                            recovered_raw = recovered.text
+                            recovered.text = self._trim_text_overlap(
+                                self._last_final_text,
+                                recovered.text,
+                            )
+                            if recovered.text.strip():
+                                hypothesis = recovered
+                                raw_text = recovered_raw
                 if not hypothesis.text.strip():
-                    return
+                    if deduplicate_overlap and len(pcm) > int(
+                        (self.boundary_overlap_seconds + 0.6) * self.bytes_per_second
+                    ):
+                        await self.callbacks.on_degraded(
+                            "local_asr_overlap_only_final:unresolved"
+                        )
+                    return False
+                self._last_final_text = raw_text
             hypothesis.final = final
             hypothesis.start_seconds = start
             hypothesis.end_seconds = end
             hypothesis.boundary_reason = boundary_reason
             hypothesis.boundary_pause_seconds = boundary_pause_seconds
             hypothesis.utterance_id = (
-                utterance_id
-                or stream_utterance_id
-                or hypothesis.utterance_id
+                utterance_id or stream_utterance_id or hypothesis.utterance_id
             )
             if final:
                 risk_reasons = list(hypothesis.uncertainty_reasons)
@@ -3550,10 +4064,7 @@ class AdaptiveLocalSpeechSession:
                 if self.callbacks.on_final_audio is not None:
                     await self.callbacks.on_final_audio(hypothesis, pcm)
             await self.callbacks.on_hypothesis(hypothesis)
-            if not any(
-                failure.startswith("local_asr:")
-                for failure in engine_failures
-            ):
+            if not any(failure.startswith("local_asr:") for failure in engine_failures):
                 await self.callbacks.on_recovered("local_asr")
             if final and self.final_client is not None:
                 if not any(
@@ -3563,8 +4074,9 @@ class AdaptiveLocalSpeechSession:
                     await self.callbacks.on_recovered("cohere_finalizer")
                 for failure in engine_failures:
                     await self.callbacks.on_degraded(failure)
+            return True
         except NoSpeechDetected:
-            return
+            return True
         except Exception as exc:
             detail = " ".join(str(exc).split())[:160]
             component = "asr_final" if final else "local_asr"
@@ -3572,8 +4084,61 @@ class AdaptiveLocalSpeechSession:
             if detail:
                 reason = f"{reason}:{detail}"
             await self.callbacks.on_degraded(reason)
+            return False
         finally:
             pcm = b""
+
+    async def _recover_empty_stream_final(
+        self,
+        pcm: bytes,
+        prompt: str | None,
+        *,
+        emit_gap: bool = True,
+    ) -> EngineHypothesis | None:
+        """Decode PCM once with the unloaded recovery adapter before erasure."""
+
+        clients = [
+            client
+            for client in (self.recovery_client, self.secondary_recovery_client)
+            if client is not None
+        ]
+        if not clients:
+            await self.callbacks.on_degraded(
+                "local_asr_empty_final:no_recovery_adapter"
+            )
+            return None
+        last_error: Exception | None = None
+        for client in clients:
+            try:
+                recovered = await asyncio.wait_for(
+                    client.transcribe(
+                        pcm,
+                        self.session.source_locale,
+                        prompt,
+                    ),
+                    timeout=self.final_deadline_seconds,
+                )
+                if not recovered.text.strip():
+                    raise NoSpeechDetected("Recovery ASR returned no speech")
+                recovered.uncertainty_reasons = list(
+                    dict.fromkeys(
+                        [
+                            *recovered.uncertainty_reasons,
+                            "asr_native_empty_final_recovered",
+                        ]
+                    )
+                )
+                await self.callbacks.on_recovered("local_asr")
+                return recovered
+            except Exception as exc:
+                last_error = exc
+        assert last_error is not None
+        detail = " ".join(str(last_error).split())[:120]
+        reason = f"local_asr_empty_final:{type(last_error).__name__}"
+        if detail:
+            reason = f"{reason}:{detail}"
+        await self.callbacks.on_degraded(reason)
+        return None
 
     async def _hybrid_final(
         self,
@@ -3629,8 +4194,7 @@ class AdaptiveLocalSpeechSession:
                     results[component] = exc
 
             usable_first = any(
-                isinstance(result, EngineHypothesis)
-                for result in results.values()
+                isinstance(result, EngineHypothesis) for result in results.values()
             )
             remaining = max(0.0, deadline - loop.time())
             followup_timeout = (
@@ -3645,9 +4209,7 @@ class AdaptiveLocalSpeechSession:
                 )
                 for task in more_done:
                     component = next(
-                        name
-                        for name, candidate in tasks.items()
-                        if candidate is task
+                        name for name, candidate in tasks.items() if candidate is task
                     )
                     try:
                         results[component] = task.result()
@@ -3661,17 +4223,14 @@ class AdaptiveLocalSpeechSession:
 
         for component, task in tasks.items():
             if component not in results:
-                results[component] = TimeoutError(
-                    "ASR comparison deadline exceeded"
-                )
+                results[component] = TimeoutError("ASR comparison deadline exceeded")
 
         whisper = results["local_asr"]
         cohere = results["cohere_finalizer"]
         usable = {
             component: result
             for component, result in results.items()
-            if isinstance(result, EngineHypothesis)
-            and result.text.strip()
+            if isinstance(result, EngineHypothesis) and result.text.strip()
         }
         failures = [
             self._engine_failure(component, result)
@@ -3682,8 +4241,7 @@ class AdaptiveLocalSpeechSession:
 
         if not usable:
             if all(
-                isinstance(result, NoSpeechDetected)
-                for result in (whisper, cohere)
+                isinstance(result, NoSpeechDetected) for result in (whisper, cohere)
             ):
                 return None, []
             real_failure = next(
@@ -3694,8 +4252,7 @@ class AdaptiveLocalSpeechSession:
                     and not isinstance(result, NoSpeechDetected)
                     and not (
                         isinstance(result, TimeoutError)
-                        and str(result)
-                        == "ASR comparison deadline exceeded"
+                        and str(result) == "ASR comparison deadline exceeded"
                     )
                 ),
                 None,
@@ -3704,10 +4261,7 @@ class AdaptiveLocalSpeechSession:
                 raise real_failure
             raise TimeoutError("Final ASR deadline exceeded")
 
-        selected = (
-            usable.get("cohere_finalizer")
-            or usable.get("local_asr")
-        )
+        selected = usable.get("cohere_finalizer") or usable.get("local_asr")
         assert isinstance(selected, EngineHypothesis)
         # Missing the short comparison grace is not a live-pipeline failure
         # when Cohere already produced the selected final. WhisperKit may still
@@ -3751,11 +4305,37 @@ class AdaptiveLocalSpeechSession:
             for result in (whisper, cohere)
             if isinstance(result, EngineHypothesis) and result.text.strip()
         ]
+        selected_is_cohere = selected is cohere
+        normalized_equal = bool(
+            isinstance(whisper, EngineHypothesis)
+            and isinstance(cohere, EngineHypothesis)
+            and self._normalized_tokens(whisper.text)
+            == self._normalized_tokens(cohere.text)
+        )
+        verification_status = (
+            "review_required"
+            if uncertainty
+            else "confirmed"
+            if selected_is_cohere and normalized_equal
+            else "replaced"
+            if selected_is_cohere and isinstance(whisper, EngineHypothesis)
+            else "confirmed"
+            if selected_is_cohere
+            else "timed_out"
+        )
+        verified_tokens = selected.stable_tokens
+        if selected_is_cohere and isinstance(whisper, EngineHypothesis):
+            verified_tokens = self._retime_verified_tokens(
+                whisper,
+                selected.text,
+            )
         return (
             selected.model_copy(
                 update={
                     "candidates": candidates,
                     "uncertainty_reasons": uncertainty,
+                    "checkpoint_verification": verification_status,
+                    "stable_tokens": verified_tokens,
                 }
             ),
             failures,
@@ -3821,6 +4401,90 @@ class AdaptiveLocalSpeechSession:
             reasons.append("asr_number_disagreement")
         return list(dict.fromkeys(reasons))
 
+    @classmethod
+    def _retime_verified_tokens(
+        cls,
+        live: EngineHypothesis,
+        verified_text: str,
+    ) -> list[StableAsrToken]:
+        """Project Cohere corrections onto Nemotron's acoustic word clock.
+
+        Cohere supplies stronger Arabic wording but no timestamps. Exact words
+        keep their native timings; replacements and recovered omissions are
+        distributed only inside the neighboring timestamped Nemotron span.
+        This preserves a monotonic boundary clock without pretending Cohere
+        produced independent timing information.
+        """
+
+        source_words = live.text.split()
+        target_words = verified_text.split()
+        source_tokens = live.stable_tokens
+        if not source_words or not target_words or not source_tokens:
+            return source_tokens
+        available = min(len(source_words), len(source_tokens))
+        source_words = source_words[:available]
+        source_tokens = source_tokens[:available]
+        source_normalized = [
+            cls._normalized_tokens(word)[0]
+            if cls._normalized_tokens(word)
+            else ""
+            for word in source_words
+        ]
+        target_normalized = [
+            cls._normalized_tokens(word)[0]
+            if cls._normalized_tokens(word)
+            else ""
+            for word in target_words
+        ]
+        matcher = difflib.SequenceMatcher(
+            None,
+            source_normalized,
+            target_normalized,
+            autojunk=False,
+        )
+        projected: list[StableAsrToken] = []
+        for tag, source_start, source_end, target_start, target_end in matcher.get_opcodes():
+            target_group = target_words[target_start:target_end]
+            if not target_group:
+                continue
+            if tag == "equal":
+                for offset, word in enumerate(target_group):
+                    original = source_tokens[source_start + offset]
+                    projected.append(original.model_copy(update={"text": word}))
+                continue
+
+            if source_start < source_end:
+                interval_start = source_tokens[source_start].start_seconds
+                interval_end = source_tokens[source_end - 1].end_seconds
+            else:
+                left = source_tokens[source_start - 1] if source_start > 0 else None
+                right = source_tokens[source_start] if source_start < len(source_tokens) else None
+                interval_start = (
+                    left.end_seconds
+                    if left is not None
+                    else right.start_seconds
+                    if right is not None
+                    else live.start_seconds
+                )
+                interval_end = (
+                    right.start_seconds
+                    if right is not None
+                    else min(live.end_seconds, interval_start + 0.24 * len(target_group))
+                )
+            interval_end = max(interval_start + 0.04 * len(target_group), interval_end)
+            step = (interval_end - interval_start) / len(target_group)
+            for offset, word in enumerate(target_group):
+                projected.append(
+                    StableAsrToken(
+                        text=word,
+                        start_seconds=interval_start + step * offset,
+                        end_seconds=interval_start + step * (offset + 1),
+                        stable=True,
+                        posterior=None,
+                    )
+                )
+        return projected or source_tokens
+
     @staticmethod
     def _normalized_tokens(text: str) -> list[str]:
         text = re.sub(r"[\u064b-\u065f\u0670]", "", text)
@@ -3875,22 +4539,67 @@ class AdaptiveLocalSpeechSession:
                 )
                 if left != right
             ]
+            truncated_completion = bool(
+                len(differences) == 1
+                and differences[0] == size - 1
+                and len(previous_tail[differences[0]]) >= 4
+                and abs(
+                    len(previous_tail[differences[0]])
+                    - len(current_head[differences[0]])
+                )
+                <= 2
+                and current_head[differences[0]].startswith(
+                    previous_tail[differences[0]]
+                )
+            )
             fuzzy_handoff = bool(
                 len(differences) == 1
-                and any(left == right for left, right in zip(previous_tail, current_head, strict=True))
+                and any(
+                    left == right
+                    for left, right in zip(previous_tail, current_head, strict=True)
+                )
                 and len(previous_tail[differences[0]]) >= 4
-                and len(previous_tail[differences[0]])
-                == len(current_head[differences[0]])
-                and difflib.SequenceMatcher(
-                    None,
-                    previous_tail[differences[0]],
-                    current_head[differences[0]],
-                    autojunk=False,
-                ).ratio()
-                >= 0.75
+                and (
+                    (
+                        len(previous_tail[differences[0]])
+                        == len(current_head[differences[0]])
+                        and difflib.SequenceMatcher(
+                            None,
+                            previous_tail[differences[0]],
+                            current_head[differences[0]],
+                            autojunk=False,
+                        ).ratio()
+                        >= 0.75
+                    )
+                    or truncated_completion
+                    or (
+                        # A manager often commits a word-piece such as
+                        # ``الملائك`` and the overlap manager completes it as
+                        # ``الملائكة``. Other agreeing words make this a known
+                        # replay revision rather than a genuine repetition.
+                        abs(
+                            len(previous_tail[differences[0]])
+                            - len(current_head[differences[0]])
+                        )
+                        <= 2
+                        and (
+                            previous_tail[differences[0]].startswith(
+                                current_head[differences[0]]
+                            )
+                            or current_head[differences[0]].startswith(
+                                previous_tail[differences[0]]
+                            )
+                        )
+                    )
+                )
             )
             if (exact or fuzzy_handoff) and all(previous_tail):
-                return " ".join(current_tokens[size:]).strip()
+                # Keep a completed final overlap word (``الملائكة`` after
+                # ``الملائك``) so semantic reconciliation can replace the
+                # clipped earlier token. Exact/revised complete overlaps are
+                # still removed in full.
+                trim_count = size - 1 if truncated_completion else size
+                return " ".join(current_tokens[trim_count:]).strip()
         return current.strip()
 
     @staticmethod
@@ -3928,9 +4637,9 @@ class SpeechProviderFactory:
                 client = self.nemotron_client
             elif session.asr_engine == "adaptive":
                 if not whisper_status["available"]:
-                    whisper_status["available"] = (
-                        await self.whisper_client.ensure_recovery_running()
-                    )
+                    whisper_status[
+                        "available"
+                    ] = await self.whisper_client.ensure_recovery_running()
                 if whisper_status["available"]:
                     await callbacks.on_degraded(
                         "nemotron:unavailable:whisperkit_recovery_active"
@@ -3944,10 +4653,10 @@ class SpeechProviderFactory:
                 raise RuntimeError("WhisperKit recovery ASR is not ready")
 
         final_client = None
-        # The legacy stored-session mode retains its old behavior. Adaptive
-        # sessions invoke Cohere selectively after a healthy Nemotron final;
-        # they never race both engines for every utterance.
-        if session.asr_engine == "cohere_arabic":
+        # Verified sessions start Cohere at every bounded acoustic checkpoint,
+        # in parallel with native finalization. The standby Nemotron manager
+        # remains independent and continues accepting live speech meanwhile.
+        if session.asr_engine in {"adaptive", "cohere_arabic"}:
             if cohere_status["available"]:
                 final_client = self.cohere_client
             else:
@@ -3957,6 +4666,27 @@ class SpeechProviderFactory:
             client,
             callbacks,
             final_client=final_client,
+            recovery_client=(
+                self.cohere_client
+                if (
+                    client is self.nemotron_client
+                    and session.asr_engine == "adaptive"
+                    and cohere_status["available"]
+                )
+                else self.whisper_client
+                if client is self.nemotron_client and whisper_status["available"]
+                else None
+            ),
+            secondary_recovery_client=(
+                self.whisper_client
+                if (
+                    client is self.nemotron_client
+                    and session.asr_engine == "adaptive"
+                    and cohere_status["available"]
+                    and whisper_status["available"]
+                )
+                else None
+            ),
             semantic_completion_probe=self.semantic_completion_probe,
             semantic_continuation_probe=self.semantic_continuation_probe,
         )

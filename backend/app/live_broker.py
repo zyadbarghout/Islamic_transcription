@@ -37,10 +37,15 @@ class LiveEventBroker:
         return subscription
 
     def unsubscribe(self, subscription: Subscription) -> None:
-        self._subscriptions[subscription.session_id].pop(subscription.id, None)
+        subscriptions = self._subscriptions.get(subscription.session_id)
+        if subscriptions is None:
+            return
+        subscriptions.pop(subscription.id, None)
+        if not subscriptions:
+            self._subscriptions.pop(subscription.session_id, None)
 
     def metrics(self, session_id: UUID) -> dict[str, int]:
-        subscriptions = list(self._subscriptions[session_id].values())
+        subscriptions = list(self._subscriptions.get(session_id, {}).values())
         return {
             "subscriber_count": len(subscriptions),
             "queued_events": sum(item.queue.qsize() for item in subscriptions),
@@ -67,8 +72,10 @@ class LiveEventBroker:
             revision=revision,
             audience_visible=audience_visible,
         )
-        for subscription in list(self._subscriptions[session_id].values()):
-            if subscription.role == "audience" and not audience_visible:
+        for subscription in list(self._subscriptions.get(session_id, {}).values()):
+            if subscription.role in {"audience", "output"} and not audience_visible:
+                continue
+            if subscription.role == "output" and event_type not in {"caption.published", "caption.updated", "segments.discarded", "session.ended", "session.output_settings_changed"}:
                 continue
             if subscription.queue.full():
                 try:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import inspect
 import ipaddress
 import os
@@ -8,22 +10,28 @@ import re
 import socket
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
+from threading import RLock
 from typing import Any
 from urllib.parse import urlsplit
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi.concurrency import run_in_threadpool
 
-from .asr_selection import AsrSelectionPolicy
+from .asr_selection import AsrSelectionPolicy, trim_previous_verification_overlap
+from .caption_outputs import CaptionOutputs, source_key
+from .caption_boundaries import choose_caption_boundaries
+from .review_corrections import rebase_candidates
 from .live_broker import LiveEventBroker
 from .live_models import (
     AsrCandidate,
     CaptionTextRun,
     EngineHypothesis,
+    LiveDraft,
     LiveReference,
     LiveSegment,
     LiveSession,
@@ -52,6 +60,7 @@ from .semantic_boundaries import (
     score_boundary,
     starts_new_discourse,
     reconcile_token_boundary,
+    rank_token_boundary_candidates,
     right_context_continues,
     right_context_confirms_boundary,
     typical_pause_seconds,
@@ -168,7 +177,8 @@ def join_semantic_arabic(left: str, right: str) -> str:
             and completed.startswith(fragment)
             and extension > 0
             and (
-                len(fragment) >= 3 and extension >= 2
+                len(fragment) >= 3
+                and extension >= 2
                 or size >= 2
                 or known_short_fragment
                 or len(fragment) == 1
@@ -207,8 +217,7 @@ def join_semantic_arabic(left: str, right: str) -> str:
                 )
             )
             and len(left_tokens[differences[0]]) >= 4
-            and len(left_tokens[differences[0]])
-            == len(right_tokens[differences[0]])
+            and len(left_tokens[differences[0]]) == len(right_tokens[differences[0]])
             and SequenceMatcher(
                 None,
                 left_tokens[differences[0]],
@@ -217,9 +226,7 @@ def join_semantic_arabic(left: str, right: str) -> str:
             ).ratio()
             >= 0.75
         )
-        if all(left_tokens) and (
-            left_tokens == right_tokens or fuzzy_handoff
-        ):
+        if all(left_tokens) and (left_tokens == right_tokens or fuzzy_handoff):
             overlap = size
             break
     return " ".join(left_words + right_words[overlap:])
@@ -234,15 +241,11 @@ def asr_signal_timings(hypothesis: EngineHypothesis) -> dict[str, int]:
         "asr_audio_coverage_milli": hypothesis.audio_coverage_ratio,
         "asr_revision_rate_milli": hypothesis.transcript_revision_rate,
         "asr_tail_token_posterior_milli": (
-            hypothesis.stable_tokens[-1].posterior
-            if hypothesis.stable_tokens
-            else None
+            hypothesis.stable_tokens[-1].posterior if hypothesis.stable_tokens else None
         ),
     }
     return {
-        key: round(value * 1000)
-        for key, value in values.items()
-        if value is not None
+        key: round(value * 1000) for key, value in values.items() if value is not None
     }
 
 
@@ -435,18 +438,28 @@ class LivePipeline:
         self.translations = translations
         self.relay = relay
         self.adaptive_finalizer = adaptive_finalizer
+        self.outputs = CaptionOutputs(store, broker)
+        self._reference_cache: OrderedDict[tuple, list] = OrderedDict()
+        self._reference_cache_lock = RLock()
+        self._pending_final_audio_start: dict[tuple[UUID, str], float] = {}
+        self._early_translation_tasks: dict[tuple[UUID, int], asyncio.Task] = {}
         self.asr_selector = AsrSelectionPolicy()
         self._pending_final_audio: dict[tuple[UUID, str], bytearray] = {}
         self._semantic_audio: dict[UUID, bytearray] = {}
+        self._semantic_audio_start_seconds: dict[UUID, float] = {}
+        self._checkpoint_tails: dict[tuple[UUID, int], tuple[float, bytearray, str]] = {}
+        self.checkpoint_verification_enabled = os.getenv("COHERE_CHECKPOINT_VERIFICATION", "true").lower() == "true"
         # Adaptive verification consumes a continuous copy of accepted PCM.
         # It is deliberately independent of VAD so quiet speech that the live
         # endpoint detector missed is still available to the specialist.
-        self._continuous_audio: dict[UUID, bytearray] = {}
-        self._continuous_audio_start_sample: dict[UUID, int] = {}
-        self._continuous_audio_total_samples: dict[UUID, int] = {}
-        self._continuous_audio_consumed_samples: dict[UUID, int] = {}
+        self._continuous_audio: dict[tuple[UUID, int], bytearray] = {}
+        self._continuous_audio_start_sample: dict[tuple[UUID, int], int] = {}
+        self._continuous_audio_total_samples: dict[tuple[UUID, int], int] = {}
+        self._continuous_audio_consumed_samples: dict[tuple[UUID, int], int] = {}
         self._enrichment_tasks: set[asyncio.Task] = set()
+        self._supervisor_tasks: set[asyncio.Task] = set()
         self._background_reference_tasks: set[asyncio.Task] = set()
+        self._background_reference_segments: dict[asyncio.Task, UUID] = {}
         # Deep alternate discovery is deliberately off the publication path,
         # but every completed segment must get a turn. The former "two active
         # or drop" policy silently skipped later Quran/Hadith quotations when
@@ -458,15 +471,18 @@ class LivePipeline:
         )
         self._task_sessions: dict[asyncio.Task, UUID] = {}
         self._task_segments: dict[asyncio.Task, UUID] = {}
+        self._task_generations: dict[asyncio.Task, int] = {}
+        self._task_registry: dict[tuple[UUID, UUID, int, str], asyncio.Task] = {}
         self._segment_locks: dict[UUID, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # Processing serialization is deliberately distinct from the short
+        # mutation lock: model inference must never block reviewer edits.
+        self._processing_locks: dict[UUID, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._bundle_locks: dict[UUID, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._publication_locks: dict[UUID, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._semantic_locks: dict[UUID, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._semantic_pending: dict[UUID, UUID] = {}
         self._semantic_candidates: dict[UUID, SemanticBoundaryDecision] = {}
-        self._semantic_best_token_boundary: dict[
-            UUID, TokenBoundaryReconciliation
-        ] = {}
+        self._semantic_best_token_boundary: dict[UUID, TokenBoundaryReconciliation] = {}
         self._semantic_settle_tasks: dict[UUID, asyncio.Task] = {}
         self._semantic_hard_deadline_tasks: dict[UUID, asyncio.Task] = {}
         self._semantic_wait_degraded: set[UUID] = set()
@@ -477,20 +493,38 @@ class LivePipeline:
             lambda: deque(maxlen=48)
         )
         self._stable_token_ledgers: dict[UUID, list[StableAsrToken]] = defaultdict(list)
+        # A forced active-speech handoff can end with a decoder word-piece that
+        # only the overlapping manager can complete. It remains transient and
+        # may not authorize a semantic caption or appear as a clipped word.
+        self._edge_tail_pending: set[UUID] = set()
+        # A native manager handoff owns accepted overlap/continuation audio
+        # before its first stable token exists. Semantic timers may not commit
+        # the preceding caption during that unresolved ownership interval.
+        self._acoustic_handoff_pending: set[UUID] = set()
         self._auto_publish_tasks: dict[UUID, asyncio.Task] = {}
         self._latest_speech_started: dict[UUID, float] = {}
         self._latest_speech_ended: dict[UUID, float] = {}
         self._sessions_with_audio_gap: set[UUID] = set()
         self._last_partial_event_at: dict[tuple[UUID, str], float] = {}
         self.semantic_soft_tokens = max(
-            24, int(os.getenv("SEMANTIC_SOFT_TOKENS", "48"))
+            24, int(os.getenv("SEMANTIC_SOFT_TOKENS", "36"))
         )
         self.semantic_max_tokens = max(
             self.semantic_soft_tokens + 12,
-            int(os.getenv("SEMANTIC_MAX_TOKENS", "80")),
+            int(os.getenv("SEMANTIC_MAX_TOKENS", "64")),
         )
         self.semantic_natural_min_tokens = max(
-            10, int(os.getenv("SEMANTIC_NATURAL_MIN_TOKENS", "20"))
+            10, int(os.getenv("SEMANTIC_NATURAL_MIN_TOKENS", "16"))
+        )
+        # Token reconciliation may repair ownership at an acoustic seam, but
+        # it must never visibly repartition most of an already stable passage.
+        # Only a short dependent tail is allowed to move into Live. Exact
+        # completed-Quran splitting remains a separate, canonical operation.
+        self.semantic_reassignment_max_tail_tokens = max(
+            2, int(os.getenv("SEMANTIC_REASSIGNMENT_MAX_TAIL_TOKENS", "6"))
+        )
+        self.semantic_reassignment_min_left_tokens = max(
+            6, int(os.getenv("SEMANTIC_REASSIGNMENT_MIN_LEFT_TOKENS", "8"))
         )
         # Acoustic pauses create chunks; this fixed, cancellable grace joins
         # adjacent chunks into a thought. It replaces cadence-derived delays,
@@ -518,6 +552,7 @@ class LivePipeline:
             0.2,
             float(os.getenv("REFERENCE_LIVE_BUDGET_SECONDS", "0.3")),
         )
+        self.acoustic_checkpoint_request = None
 
     async def retain_final_audio(
         self,
@@ -536,12 +571,19 @@ class LivePipeline:
         # compatibility fallback for tests and non-v2 adapters. Because the
         # boundary timestamp is measured on the same 16 kHz session clock,
         # this slice includes pauses, VAD false negatives and boundary words.
+        capture_key = (session_id, hypothesis.capture_generation)
+        retained_start = max(
+            self._continuous_audio_start_sample.get(capture_key, 0),
+            self._continuous_audio_consumed_samples.get(capture_key, 0),
+        ) / 16_000
         retained = self._consume_continuous_audio(
             session_id,
+            hypothesis.capture_generation,
             through_sample=max(0, round(hypothesis.end_seconds * 16_000)),
         )
-        if not retained and pcm:
+        if not retained and pcm and capture_key not in self._continuous_audio_total_samples:
             retained = bytearray(pcm[-maximum:])
+            retained_start = max(0, hypothesis.end_seconds - len(retained) / 32_000)
         if not retained:
             return
         elif len(retained) > maximum:
@@ -549,14 +591,27 @@ class LivePipeline:
             for index in range(excess):
                 retained[index] = 0
             del retained[:excess]
+            retained_start += excess / 32_000
+            self._sessions_with_audio_gap.add(session_id)
         key = (session_id, hypothesis.utterance_id)
         previous = self._pending_final_audio.pop(key, None)
         if previous is not None:
             self._erase_audio(previous)
         self._pending_final_audio[key] = retained
+        self._pending_final_audio_start[key] = retained_start
 
-    def retain_stream_audio(self, session_id: UUID, pcm: bytes) -> None:
+    def retain_stream_audio(
+        self,
+        session_id: UUID,
+        capture_generation: int | bytes,
+        pcm: bytes | None = None,
+        *,
+        origin_seconds: float = 0.0,
+    ) -> None:
         """Retain bounded accepted PCM without waiting for ASR or VAD."""
+        if pcm is None:
+            pcm = bytes(capture_generation)
+            capture_generation = 0
         if not pcm:
             return
         try:
@@ -565,14 +620,16 @@ class LivePipeline:
             return
         if session.asr_engine != "adaptive":
             return
-        audio = self._continuous_audio.setdefault(session_id, bytearray())
+        key = (session_id, capture_generation)
+        audio = self._continuous_audio.setdefault(key, bytearray())
         audio.extend(pcm)
         samples = len(pcm) // 2
-        self._continuous_audio_total_samples[session_id] = (
-            self._continuous_audio_total_samples.get(session_id, 0) + samples
+        origin_sample = max(0, round(origin_seconds * 16_000))
+        self._continuous_audio_total_samples[key] = (
+            self._continuous_audio_total_samples.get(key, origin_sample) + samples
         )
-        self._continuous_audio_start_sample.setdefault(session_id, 0)
-        self._continuous_audio_consumed_samples.setdefault(session_id, 0)
+        self._continuous_audio_start_sample.setdefault(key, origin_sample)
+        self._continuous_audio_consumed_samples.setdefault(key, origin_sample)
         maximum = int(self.semantic_audio_capacity_seconds * 16_000 * 2)
         if len(audio) > maximum:
             excess = len(audio) - maximum
@@ -580,28 +637,31 @@ class LivePipeline:
             for index in range(excess):
                 audio[index] = 0
             del audio[:excess]
-            self._continuous_audio_start_sample[session_id] += excess // 2
+            self._continuous_audio_start_sample[key] += excess // 2
+            self._sessions_with_audio_gap.add(session_id)
 
     def _consume_continuous_audio(
         self,
         session_id: UUID,
+        capture_generation: int,
         *,
         through_sample: int,
     ) -> bytearray:
-        audio = self._continuous_audio.get(session_id)
+        key = (session_id, capture_generation)
+        audio = self._continuous_audio.get(key)
         if not audio:
             return bytearray()
-        start_sample = self._continuous_audio_start_sample.get(session_id, 0)
+        start_sample = self._continuous_audio_start_sample.get(key, 0)
         consumed = max(
             start_sample,
-            self._continuous_audio_consumed_samples.get(session_id, start_sample),
+            self._continuous_audio_consumed_samples.get(key, start_sample),
         )
         available_end = start_sample + len(audio) // 2
         end_sample = min(max(consumed, through_sample), available_end)
         start_offset = max(0, (consumed - start_sample) * 2)
         end_offset = max(start_offset, (end_sample - start_sample) * 2)
         retained = bytearray(audio[start_offset:end_offset])
-        self._continuous_audio_consumed_samples[session_id] = end_sample
+        self._continuous_audio_consumed_samples[key] = end_sample
         # Erase acknowledged prefix while retaining a small continuity tail.
         keep_from_sample = max(start_sample, end_sample - int(0.75 * 16_000))
         trim_bytes = max(0, (keep_from_sample - start_sample) * 2)
@@ -609,37 +669,171 @@ class LivePipeline:
             for index in range(trim_bytes):
                 audio[index] = 0
             del audio[:trim_bytes]
-            self._continuous_audio_start_sample[session_id] = keep_from_sample
+            self._continuous_audio_start_sample[key] = keep_from_sample
         return retained
 
-    def release_stream_audio(self, session_id: UUID) -> None:
-        audio = self._continuous_audio.pop(session_id, None)
+    def release_stream_audio(
+        self,
+        session_id: UUID,
+        capture_generation: int | None = None,
+    ) -> None:
+        keys = [
+            key
+            for key in self._continuous_audio
+            if key[0] == session_id
+            and (capture_generation is None or key[1] == capture_generation)
+        ]
+        for key in keys:
+            audio = self._continuous_audio.pop(key, None)
+            if audio is not None:
+                self._erase_audio(audio)
+            self._continuous_audio_start_sample.pop(key, None)
+            self._continuous_audio_total_samples.pop(key, None)
+            self._continuous_audio_consumed_samples.pop(key, None)
+        for key in list(self._checkpoint_tails):
+            if key[0] == session_id and (capture_generation is None or key[1] == capture_generation):
+                _end, tail, _text = self._checkpoint_tails.pop(key)
+                self._erase_audio(tail)
+
+    async def verify_acoustic_checkpoint(self, session_id: UUID, hypothesis: EngineHypothesis) -> EngineHypothesis:
+        """Verify bounded acoustic subparts before waiting for a semantic caption.
+
+        The native final worker preserves checkpoint order; streaming partials
+        from the next manager remain independent while this request is running.
+        No caption or semantic boundary is created by verification itself.
+        """
+        session = self.store.session(session_id)
+        if not self.checkpoint_verification_enabled or session.asr_engine != "adaptive":
+            return hypothesis
+        if hypothesis.checkpoint_verification is not None:
+            # Adaptive provider finalization starts Cohere beside Nemotron at
+            # the acoustic boundary. Reuse that result instead of submitting
+            # the same PCM for a second, later specialist pass.
+            self.broker.publish(session_id, "asr.checkpoint_verified", {
+                "utterance_id": hypothesis.utterance_id,
+                "status": hypothesis.checkpoint_verification,
+                "provider": hypothesis.provider,
+                "elapsed_ms": hypothesis.asr_latency_ms,
+            })
+            return hypothesis
+        if "cohere" in hypothesis.provider.lower():
+            return hypothesis.model_copy(update={"checkpoint_verification": "confirmed"})
+        key = (session_id, hypothesis.utterance_id or "")
+        audio = self._pending_final_audio.get(key)
+        start = self._pending_final_audio_start.get(key, hypothesis.start_seconds)
+        if not audio or self.adaptive_finalizer is None:
+            return hypothesis.model_copy(update={"checkpoint_verification": "timed_out"})
+        retained = bytearray(audio)
+        tail_key = (session_id, hypothesis.capture_generation)
+        previous = self._checkpoint_tails.pop(tail_key, None)
+        previous_text = ""
+        if previous is not None:
+            end, tail, previous_text = previous
+            if abs(end - start) < 0.03:
+                retained[:0] = tail
+            self._erase_audio(tail)
+        next_tail = bytearray(audio[-20800:])  # 650 ms, never an extra caption
+        self._checkpoint_tails[tail_key] = (start + len(audio) / 32000, next_tail, hypothesis.text)
+        started = time.perf_counter()
+        self.broker.publish(session_id, "asr.checkpoint_verifying", {
+            "utterance_id": hypothesis.utterance_id, "start_seconds": start,
+            "end_seconds": hypothesis.end_seconds,
+        })
+        result = hypothesis.model_copy(update={"checkpoint_verification": "timed_out"})
+        try:
+            cohere = await self.adaptive_finalizer.transcribe(bytes(retained), session.source_locale, None)
+            text = sanitize_asr_transcript(cohere.text)
+            if previous_text:
+                text = trim_previous_verification_overlap(previous_text, text, hypothesis.text, max_tokens=3)
+            if not text or is_non_speech_transcript(text) or verifier_repetition_hallucination(text):
+                return result
+            baseline = LiveSegment(session_id=session_id, arabic_text=hypothesis.text,
+                asr_provider=hypothesis.provider, start_seconds=hypothesis.start_seconds,
+                end_seconds=hypothesis.end_seconds)
+            decision = self.asr_selector.choose_candidate(baseline, text, risk_score=0.6)
+            identical = normalize_arabic(text) == normalize_arabic(hypothesis.text)
+            selected = text if decision.use_cohere else hypothesis.text
+            status = "review_required" if decision.hold and not identical else "confirmed" if identical else "replaced" if decision.use_cohere else "confirmed"
+            reasons = [reason for reason in hypothesis.uncertainty_reasons
+                       if not decision.use_cohere or reason in {"asr_audio_gap", "audio_gap"}]
+            if decision.hold and not identical:
+                reasons.append("asr_disagreement")
+            result = hypothesis.model_copy(update={
+                "text": selected, "stable_text": selected,
+                "provider": cohere.provider if decision.use_cohere else hypothesis.provider,
+                "confidence": cohere.confidence if decision.use_cohere else hypothesis.confidence,
+                "checkpoint_verification": status,
+                "uncertainty_reasons": list(dict.fromkeys(reasons)),
+                "candidates": [] if identical else [
+                    AsrCandidate(text=hypothesis.text, provider=hypothesis.provider, selected=not decision.use_cohere),
+                    AsrCandidate(text=text, provider=cohere.provider, selected=decision.use_cohere,
+                        latency_ms=round((time.perf_counter() - started) * 1000)),
+                ],
+            })
+            self._checkpoint_tails[tail_key] = (start + len(audio) / 32000, next_tail, selected)
+            return result
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A verification failure keeps the live words and the next window
+            # still gets a fresh attempt. It never kills speech capture.
+            return result
+        finally:
+            self._erase_audio(retained)
+            self.broker.publish(session_id, "asr.checkpoint_verified", {
+                "utterance_id": hypothesis.utterance_id,
+                "status": result.checkpoint_verification,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000),
+            })
+
+    def release_final_audio(
+        self,
+        session_id: UUID,
+        utterance_id: str | None,
+    ) -> None:
+        if not utterance_id:
+            return
+        audio = self._pending_final_audio.pop((session_id, utterance_id), None)
+        self._pending_final_audio_start.pop((session_id, utterance_id), None)
         if audio is not None:
             self._erase_audio(audio)
-        self._continuous_audio_start_sample.pop(session_id, None)
-        self._continuous_audio_total_samples.pop(session_id, None)
-        self._continuous_audio_consumed_samples.pop(session_id, None)
 
     def mark_audio_gap(self, session_id: UUID) -> None:
         self._sessions_with_audio_gap.add(session_id)
 
-    @staticmethod
     def _detect_references_bounded(
+        self,
         text: str,
         confidence: float,
         deadline_seconds: float,
+        allow_internal_gap_recovery: bool = False,
+        internal_gap_after_token: int | None = None,
     ):
         detector = references.detect_local
         if getattr(detector, "__self__", None) is not references:
             return detector(text, confidence)
+        corpus_path = getattr(references.local_store, "db_path", None)
+        corpus_version = corpus_path.stat().st_mtime_ns if corpus_path and corpus_path.exists() else 0
+        key = (text, corpus_version, deadline_seconds < 0.1)
+        with self._reference_cache_lock:
+            cached = self._reference_cache.get(key)
+        if cached is not None:
+            return cached
         # The critical path retrieves only resident Quran postings and the
         # pre-clustered Hadith representatives. Comprehensive alternate-source
         # discovery remains outside publication.
-        return references.detect_sacred_fast(
+        result = references.detect_sacred_fast(
             text,
             confidence,
             deadline_seconds,
+            allow_internal_gap_recovery=False,
+            internal_gap_after_token=internal_gap_after_token,
         )
+        with self._reference_cache_lock:
+            self._reference_cache[key] = result
+            while len(self._reference_cache) > 64:
+                self._reference_cache.popitem(last=False)
+        return result
 
     @staticmethod
     def _erase_audio(audio: bytearray) -> None:
@@ -652,13 +846,21 @@ class LivePipeline:
         session_id: UUID,
         segment_id: UUID,
         utterance_id: str | None,
+        *,
+        start_seconds: float | None = None,
     ) -> None:
         if not utterance_id:
             return
         audio = self._pending_final_audio.pop((session_id, utterance_id), None)
+        start_seconds = self._pending_final_audio_start.pop((session_id, utterance_id), start_seconds)
         if audio is None:
             return
         target = self._semantic_audio.setdefault(segment_id, bytearray())
+        if start_seconds is not None:
+            self._semantic_audio_start_seconds.setdefault(
+                segment_id,
+                max(0.0, start_seconds),
+            )
         target.extend(audio)
         self._erase_audio(audio)
         maximum = int(self.semantic_audio_capacity_seconds * 16_000 * 2)
@@ -667,6 +869,776 @@ class LivePipeline:
             for index in range(excess):
                 target[index] = 0
             del target[:excess]
+            self._semantic_audio_start_seconds[segment_id] = self._semantic_audio_start_seconds.get(segment_id, 0) + excess / 32_000
+            self._sessions_with_audio_gap.add(session_id)
+
+    @staticmethod
+    def _draft_display_text(draft: LiveDraft | None) -> str:
+        if draft is None:
+            return ""
+        combined = " ".join(draft.finalized_text.split())
+        for active in draft.active_utterances.values():
+            combined = " ".join(part for part in (combined, active.strip()) if part)
+        return combined.strip()
+
+    @staticmethod
+    def _uncommitted_text(text: str, prefix: str) -> str:
+        if not prefix:
+            return text
+        words, owned = text.split(), prefix.split()
+        # Same-utterance snapshots are cumulative. This is ownership trimming,
+        # not fuzzy deduplication of two separately spoken phrases.
+        normalized = [normalize_arabic(word) for word in words]
+        previous = [normalize_arabic(word) for word in owned]
+        matcher = SequenceMatcher(None, previous, normalized, autojunk=False)
+        matches = [b for b in matcher.get_matching_blocks() if b.size and b.a + b.size == len(previous)]
+        if matches:
+            boundary = matches[-1].b + matches[-1].size
+            return " ".join(words[boundary:])
+        # A corrected final word in the owned prefix still has a deterministic
+        # edit-alignment boundary when its immediate left anchor survived.
+        for tag, left, right, start, end in matcher.get_opcodes():
+            if (tag == "replace" and right == len(previous) and right - left <= 2
+                    and end - start <= right - left + 1 and left > 0
+                    and previous[left - 1] == normalized[start - 1]):
+                return " ".join(words[end:])
+        # Stable text normally matches exactly. A radically revised prefix
+        # cannot be safely re-owned; retain the current live view until final.
+        return ""
+
+    def _draft_payload(self, draft: LiveDraft | None) -> dict[str, Any] | None:
+        if draft is None:
+            return None
+        display_text = self._draft_display_text(draft)
+        if draft.session_id in self._edge_tail_pending and display_text:
+            display_text = " ".join(display_text.split()[:-1])
+        return {
+            **draft.model_dump(mode="json"),
+            "text": display_text,
+        }
+
+    @staticmethod
+    def _draft_projection(draft: LiveDraft) -> LiveSegment:
+        """Expose existing token/pause helpers to the text-only live draft."""
+
+        return LiveSegment(
+            id=draft.id,
+            session_id=draft.session_id,
+            arabic_text=draft.finalized_text,
+            stage="assembling",
+            asr_provider=draft.asr_provider,
+            asr_candidates=draft.asr_candidates,
+            asr_uncertainty_reasons=draft.asr_uncertainty_reasons,
+            review_reasons=draft.asr_uncertainty_reasons,
+            confidence=draft.confidence,
+            start_seconds=draft.start_seconds,
+            end_seconds=draft.end_seconds,
+            asr_latency_ms=draft.asr_latency_ms,
+            stage_timings_ms=draft.stage_timings_ms,
+        )
+
+    def _save_partial_draft_locked(
+        self,
+        session_id: UUID,
+        hypothesis: EngineHypothesis,
+    ) -> LiveDraft | None:
+        stable = " ".join((hypothesis.stable_text or "").split()).strip()
+        if not stable:
+            return self.store.live_draft(session_id)
+        current = self.store.live_draft(session_id)
+        utterance_id = hypothesis.utterance_id or "legacy-active"
+        if current is None:
+            current = LiveDraft(
+                session_id=session_id,
+                asr_provider=hypothesis.provider,
+                start_seconds=(
+                    hypothesis.stable_tokens[0].start_seconds
+                    if hypothesis.stable_tokens
+                    else hypothesis.start_seconds
+                ),
+                end_seconds=hypothesis.end_seconds,
+            )
+        previous_revision = current.active_revisions.get(utterance_id, -1)
+        stable = self._uncommitted_text(stable, current.committed_prefixes.get(utterance_id, ""))
+        if hypothesis.stream_revision < previous_revision:
+            return current
+        previous = current.active_utterances.get(utterance_id, "")
+        if previous and stable.startswith(previous):
+            chosen = stable
+        elif previous and previous.startswith(stable):
+            chosen = previous
+        elif previous:
+            # Streaming revisions may disagree at the unstable edge. Retain
+            # the longer stable view until the acoustic final resolves it.
+            chosen = (
+                previous if len(previous.split()) >= len(stable.split()) else stable
+            )
+        else:
+            chosen = stable
+        active = dict(current.active_utterances)
+        active[utterance_id] = chosen
+        active_revisions = dict(current.active_revisions)
+        active_revisions[utterance_id] = hypothesis.stream_revision
+        tokens = self._stable_token_ledgers[session_id]
+        updated = current.model_copy(
+            update={
+                "active_utterances": active,
+                "active_revisions": active_revisions,
+                "stable_tokens": tokens,
+                "end_seconds": max(current.end_seconds, hypothesis.end_seconds),
+            }
+        )
+        saved = self.store.save_live_draft(
+            updated,
+            expected_revision=current.revision
+            if self.store.live_draft(session_id)
+            else 0,
+        )
+        self._semantic_pending[session_id] = saved.id
+        return saved
+
+    def _save_final_draft_locked(
+        self,
+        session_id: UUID,
+        hypothesis: EngineHypothesis,
+        text: str,
+    ) -> LiveDraft:
+        current = self.store.live_draft(session_id)
+        if current is None:
+            current = LiveDraft(
+                session_id=session_id,
+                asr_provider=hypothesis.provider,
+                start_seconds=(
+                    hypothesis.stable_tokens[0].start_seconds
+                    if hypothesis.stable_tokens
+                    else hypothesis.start_seconds
+                ),
+                end_seconds=hypothesis.end_seconds,
+            )
+        owned_prefix = current.committed_prefixes.get(hypothesis.utterance_id or "", "")
+        remaining_text = self._uncommitted_text(text, owned_prefix)
+        if owned_prefix and not remaining_text and current.active_utterances.get(hypothesis.utterance_id or ""):
+            # Never erase the last visible tail merely because a radically
+            # different final cannot be anchored to already committed words.
+            remaining_text = current.active_utterances[hypothesis.utterance_id]
+        text = remaining_text
+        finalized_through = current.stage_timings_ms.get("asr_finalized_through", 0) / 1000
+        if not owned_prefix and finalized_through and current.finalized_text:
+            # Active partials extend draft.end_seconds; that is NOT evidence
+            # that a repeated word belongs to the preceding acoustic final.
+            projection = self._draft_projection(current).model_copy(update={
+                "arabic_text": current.finalized_text, "end_seconds": finalized_through,
+            })
+            text = self._trim_timed_single_word_replay(projection, text, hypothesis)
+        active = dict(current.active_utterances)
+        active_revisions = dict(current.active_revisions)
+        if hypothesis.utterance_id:
+            active.pop(hypothesis.utterance_id, None)
+            active_revisions.pop(hypothesis.utterance_id, None)
+        candidates_by_provider = {
+            candidate.provider: candidate for candidate in current.asr_candidates
+        }
+        for candidate in hypothesis.candidates:
+            earlier = candidates_by_provider.get(candidate.provider)
+            candidates_by_provider[candidate.provider] = candidate.model_copy(
+                update={
+                    "text": join_semantic_arabic(
+                        earlier.text if earlier else "",
+                        candidate.text,
+                    ),
+                    "latency_ms": (
+                        (earlier.latency_ms or 0) + (candidate.latency_ms or 0)
+                        if earlier
+                        else candidate.latency_ms
+                    ),
+                    "selected": bool(
+                        candidate.selected or (earlier and earlier.selected)
+                    ),
+                }
+            )
+        confidences = [
+            value
+            for value in (current.confidence, hypothesis.confidence)
+            if value is not None
+        ]
+        merged_text = " ".join(part for part in (current.finalized_text, text) if part)
+        checkpoint_states = [value for value in (current.checkpoint_verification, hypothesis.checkpoint_verification) if value]
+        if current.finalized_text and current.checkpoint_verification is None:
+            checkpoint_states.append("timed_out")
+        checkpoint_state = next((value for value in ("review_required", "timed_out", "pending", "replaced", "confirmed") if value in checkpoint_states), None)
+        updated = current.model_copy(
+            update={
+                "finalized_text": merged_text,
+                "checkpoint_verification": checkpoint_state,
+                "checkpoint_count": current.checkpoint_count + int(hypothesis.checkpoint_verification is not None),
+                "active_utterances": active,
+                "active_revisions": active_revisions,
+                "committed_prefixes": {key: value for key, value in current.committed_prefixes.items() if key != hypothesis.utterance_id},
+                "stable_tokens": self._stable_token_ledgers[session_id],
+                "asr_provider": (
+                    current.asr_provider
+                    if current.finalized_text
+                    and current.asr_provider == hypothesis.provider
+                    else hypothesis.provider
+                    if not current.finalized_text
+                    else f"{current.asr_provider} + {hypothesis.provider}"
+                ),
+                "asr_candidates": list(candidates_by_provider.values()),
+                "asr_uncertainty_reasons": list(
+                    dict.fromkeys(
+                        [
+                            *current.asr_uncertainty_reasons,
+                            *hypothesis.uncertainty_reasons,
+                        ]
+                    )
+                ),
+                "confidence": min(confidences) if confidences else None,
+                "end_seconds": max(current.end_seconds, hypothesis.end_seconds),
+                "asr_latency_ms": (
+                    (current.asr_latency_ms or 0) + (hypothesis.asr_latency_ms or 0)
+                )
+                or None,
+                "stage_timings_ms": {
+                    **merge_asr_signal_timings(
+                        current.stage_timings_ms,
+                        asr_signal_timings(hypothesis),
+                    ),
+                    "asr_finalized_through": int(max(finalized_through, hypothesis.end_seconds) * 1000),
+                    **{
+                        key: value
+                        for key, value in {
+                            "asr_first_token": hypothesis.first_token_ms,
+                            "asr_first_stable_token": hypothesis.first_stable_token_ms,
+                            "asr_chunk_inference": hypothesis.chunk_inference_ms,
+                            "asr_endpoint_to_final": hypothesis.endpoint_to_final_ms,
+                        }.items()
+                        if value is not None
+                    },
+                },
+            }
+        )
+        saved = self.store.save_live_draft(
+            updated,
+            expected_revision=current.revision
+            if self.store.live_draft(session_id)
+            else 0,
+        )
+        self._semantic_pending[session_id] = saved.id
+        return saved
+
+    def _rank_draft_boundaries(
+        self,
+        session_id: UUID,
+        draft: LiveDraft,
+        hypothesis: EngineHypothesis,
+        *,
+        acoustic_seam: int | None = None,
+        acoustic_checkpoint: bool = False,
+    ) -> tuple[list[TokenBoundaryReconciliation], dict[int, float]]:
+        """Return only current, semantically meaningful commit candidates."""
+
+        combined_text = self._draft_display_text(draft)
+        if self.store.session(session_id).caption_delivery == "early" and not (
+            self.checkpoint_verification_enabled and self.store.session(session_id).asr_engine == "adaptive"
+        ):
+            projection = self._draft_projection(draft).model_copy(update={"arabic_text": combined_text})
+            pauses, times = self._token_pause_indices(session_id, projection, hypothesis, len(draft.finalized_text.split()))
+            quran = references.completed_quran_prefix_split(combined_text)
+            ranked = choose_caption_boundaries(
+                combined_text, pauses, times,
+                typical_pause=typical_pause_seconds(self._pause_profiles[session_id]),
+                quran_prefix_count=len(quran[0].split()) if quran else None,
+            )
+            if ranked:
+                # Only actual indexed quotation spans protect a boundary. A
+                # suspected attribution must not shelter unlimited commentary.
+                try:
+                    matches = self._detect_references_bounded(combined_text, 0.8, 0.045)
+                    protected = [(match.start_char, match.end_char) for match in matches
+                                 if match.confidence >= 0.96 and match.start_char is not None and match.end_char is not None
+                                 and len(normalize_arabic(match.detected_text or "").split()) >= 6]
+                    positions = [match.start() for match in re.finditer(r"\S+", combined_text)]
+                    ranked = [candidate for candidate in ranked if not any(
+                        start < positions[candidate.split_index] < end for start, end in protected
+                    )]
+                except Exception:
+                    pass  # Retrieval is advisory; linguistic ownership remains valid.
+            if quran:
+                ranked = [TokenBoundaryReconciliation(
+                    split_index=c.split_index, left_text=c.left_text, right_text=c.right_text,
+                    score=c.score, margin=c.margin, confirmed=c.confirmed,
+                    reason=f"completed_quran_verse:{quran[2]}" if c.split_index == len(quran[0].split()) else c.reason,
+                ) for c in ranked]
+            return ranked, times
+        finalized_count = len(draft.finalized_text.split())
+        if finalized_count < 2 or len(combined_text.split()) < 4:
+            return [], {}
+        # Include active stable right context in the transient projection.
+        # Using finalized_text alone made the pause immediately before an
+        # active utterance unmappable, so a clearly new discourse partial
+        # could not commit the completed prefix until another acoustic final.
+        projection = self._draft_projection(draft).model_copy(
+            update={"arabic_text": combined_text}
+        )
+        seam = finalized_count if acoustic_seam is None else acoustic_seam
+        pauses, boundary_times = self._token_pause_indices(
+            session_id,
+            projection,
+            hypothesis,
+            seam,
+        )
+        words = combined_text.split()
+        total = len(words)
+        # A native final can deliver ten or more stable words atomically. The
+        # former six-word horizon then expired a genuine pause before Python
+        # ever had a chance to observe it. Rank around the *real* pre-final
+        # seam as well as the current tail and every recent timestamped pause.
+        # This keeps the horizon short during partials while ensuring a single
+        # checkpoint cannot skip it altogether.
+        scan_seams = {max(2, min(finalized_count, seam)), finalized_count}
+        scan_seams.update(
+            index
+            for index in pauses
+            if 2 <= index <= finalized_count and index >= max(2, finalized_count - 32)
+        )
+        ranked_by_index: dict[int, TokenBoundaryReconciliation] = {}
+        typical_pause = typical_pause_seconds(self._pause_profiles[session_id])
+        for scan_seam in scan_seams:
+            for candidate in rank_token_boundary_candidates(
+                combined_text,
+                acoustic_seam=scan_seam,
+                pause_candidates=pauses,
+                window_tokens=24,
+                min_right_tokens=2,
+                typical_pause=typical_pause,
+            ):
+                previous = ranked_by_index.get(candidate.split_index)
+                if previous is None or candidate.score > previous.score:
+                    ranked_by_index[candidate.split_index] = candidate
+        ranked = list(ranked_by_index.values())
+        quran_prefix = references.completed_quran_prefix_split(combined_text)
+        quran_prefix_count = (
+            len(quran_prefix[0].split()) if quran_prefix is not None else None
+        )
+        eligible: list[TokenBoundaryReconciliation] = []
+        for candidate in ranked:
+            left_count = candidate.split_index
+            right_count = total - left_count
+            if left_count > finalized_count or right_count < 2:
+                continue
+            completed_quran_prefix = bool(
+                quran_prefix_count is not None
+                and candidate.split_index == quran_prefix_count
+            )
+            explicit = bool(
+                "terminal_punctuation" in candidate.reason
+                or completed_quran_prefix
+                or references.has_complete_quran_ending(candidate.left_text)
+            )
+            meaningful = bool(
+                candidate.split_index in pauses
+                or explicit
+                or starts_new_discourse(candidate.right_text)
+                or "independent_right_clause" in candidate.reason
+            )
+            if not meaningful:
+                continue
+            if references.has_likely_quran_continuation(
+                candidate.left_text
+            ) and not references.has_complete_quran_ending(candidate.left_text):
+                continue
+            left_decision = score_boundary(candidate.left_text)
+            short_complete = bool(
+                explicit
+                or (
+                    left_count >= 8
+                    and left_decision.score >= 0.90
+                    and not left_decision.incomplete
+                    and starts_new_discourse(candidate.right_text)
+                )
+            )
+            if left_count < 12 and not short_complete:
+                continue
+            long_safeguard = total > self.semantic_soft_tokens
+            emergency_safeguard = total > self.semantic_max_tokens
+            near_tail = right_count <= (28 if emergency_safeguard else 20)
+            observed_in_checkpoint = bool(
+                acoustic_checkpoint
+                and acoustic_seam is not None
+                and acoustic_seam - 24 <= candidate.split_index <= finalized_count
+                and right_count <= 18
+            )
+            # Partials retain the strict 2-6-word confirmation horizon. A
+            # completed native checkpoint may reveal the same horizon in one
+            # atomic update, so permit that first observation up to 18 words.
+            # Once a draft is unusually long, only a recent near-tail clause
+            # can be selected; an old pause can never create a tiny caption.
+            if right_count > 6 and not observed_in_checkpoint and not (
+                long_safeguard and near_tail
+            ):
+                continue
+            if long_safeguard and not near_tail:
+                continue
+            # Clear boundaries need only a short look-ahead.  A close runner-
+            # up means ownership is still ambiguous, so wait for one extra
+            # stable word (four rather than three) before committing.
+            required_right = 2 if explicit else 3 if candidate.margin >= 0.12 else 4
+            candidate_score = max(
+                candidate.score,
+                0.99 if completed_quran_prefix else 0.0,
+            )
+            required_score = (
+                0.60
+                if emergency_safeguard
+                else 0.68
+                if long_safeguard
+                else 0.78
+            )
+            if right_count < required_right or candidate_score < required_score:
+                continue
+            if left_decision.incomplete or left_decision.continuation_likely:
+                continue
+            # Interior semantic ownership also owns verification audio. Never
+            # estimate that cut from word counts; wait until token timing gives
+            # us an exact boundary.
+            if right_count and candidate.split_index not in boundary_times:
+                continue
+            eligible.append(
+                TokenBoundaryReconciliation(
+                    split_index=candidate.split_index,
+                    left_text=candidate.left_text,
+                    right_text=candidate.right_text,
+                    score=candidate_score,
+                    margin=candidate.margin,
+                    confirmed=True,
+                    reason=(
+                        f"completed_quran_verse:{quran_prefix[2]}"
+                        if completed_quran_prefix and quran_prefix is not None
+                        else (
+                            "long_unit_tail_break:"
+                            if long_safeguard
+                            else "commit_horizon:"
+                        )
+                        + candidate.reason
+                    ),
+                )
+            )
+        # Semantic score decides. Near-equal candidates prefer a useful body
+        # close to twenty words. Once the draft has crossed the preferred
+        # range, prefer the newest safe candidate so only a small tail remains
+        # Live instead of moving an old passage backwards.
+        eligible.sort(
+            key=lambda item: (
+                round(item.score / 0.04),
+                (item.split_index if total > 28 else -abs(item.split_index - 20)),
+                item.split_index,
+            ),
+            reverse=True,
+        )
+        if len(eligible) > 1 and eligible[0].score - eligible[1].score < 0.06:
+            comparable = [
+                item for item in eligible if eligible[0].score - item.score < 0.06
+            ]
+            comparable.sort(
+                key=(
+                    (lambda item: (-item.split_index,))
+                    if total > 28
+                    else (lambda item: (abs(item.split_index - 20), -item.split_index))
+                )
+            )
+            eligible = [
+                comparable[0],
+                *[item for item in eligible if item != comparable[0]],
+            ]
+        return eligible, boundary_times
+
+    def _move_draft_audio_to_segment(
+        self,
+        session_id: UUID,
+        segment_id: UUID,
+        *,
+        boundary_seconds: float,
+        has_remainder: bool,
+    ) -> None:
+        audio = self._semantic_audio.pop(session_id, None)
+        audio_start = self._semantic_audio_start_seconds.pop(session_id, None)
+        if audio is None:
+            return
+        if not has_remainder:
+            self._semantic_audio[segment_id] = audio
+            if audio_start is not None:
+                self._semantic_audio_start_seconds[segment_id] = audio_start
+            return
+        if audio_start is None or boundary_seconds <= audio_start:
+            # An interior commit without an absolute cut point is forbidden by
+            # the caller. Preserve all audio with the live suffix as the safest
+            # privacy/verification behavior.
+            self._semantic_audio[session_id] = audio
+            return
+        cut = round((boundary_seconds - audio_start) * 16_000 * 2)
+        cut = max(2, min(len(audio) - 2, cut - (cut % 2)))
+        bridge = int(0.35 * 16_000 * 2)
+        prefix = bytearray(audio[: min(len(audio), cut + bridge)])
+        suffix_start = max(0, cut - bridge)
+        suffix = bytearray(audio[suffix_start:])
+        self._erase_audio(audio)
+        if prefix:
+            self._semantic_audio[segment_id] = prefix
+            self._semantic_audio_start_seconds[segment_id] = audio_start
+        if suffix:
+            self._semantic_audio[session_id] = suffix
+            self._semantic_audio_start_seconds[session_id] = (
+                audio_start + suffix_start / (16_000 * 2)
+            )
+
+    def _commit_draft_locked(
+        self,
+        session_id: UUID,
+        *,
+        split_index: int,
+        decision: SemanticBoundaryDecision,
+        boundary_seconds: float | None = None,
+        hold_incomplete: bool = False,
+    ) -> tuple[LiveSegment, LiveDraft | None] | None:
+        draft = self.store.live_draft(session_id)
+        if draft is None:
+            return None
+        session = self.store.session(session_id)
+        early = session.caption_delivery == "early" and not (self.checkpoint_verification_enabled and session.asr_engine == "adaptive")
+        words = (self._draft_display_text(draft) if early else draft.finalized_text).split()
+        if split_index <= 0 or split_index > len(words):
+            return None
+        prefix = " ".join(words[:split_index]).strip()
+        suffix = " ".join(words[split_index:]).strip()
+        if not prefix:
+            return None
+        if suffix and (
+            boundary_seconds is None
+            or boundary_seconds <= draft.start_seconds
+            or boundary_seconds >= draft.end_seconds
+        ):
+            # Never estimate an interior media boundary by token count.
+            return None
+        boundary_seconds = boundary_seconds or draft.end_seconds
+        session = self.store.session(session_id)
+        remainder_tokens = [
+            token
+            for token in draft.stable_tokens
+            if token.start_seconds >= boundary_seconds - 0.02
+        ]
+        stage_timings = dict(draft.stage_timings_ms)
+        if draft.checkpoint_count:
+            stage_timings["cohere_checkpoint_count"] = draft.checkpoint_count
+        (
+            unexplained_gap_ms,
+            unexplained_gap_after_token,
+        ) = self._largest_unexplained_stable_gap(
+            session_id,
+            draft,
+            boundary_seconds,
+        )
+        if unexplained_gap_ms:
+            stage_timings["asr_unexplained_stable_gap_ms"] = unexplained_gap_ms
+        if unexplained_gap_after_token is not None:
+            stage_timings[
+                "asr_unexplained_gap_after_token"
+            ] = unexplained_gap_after_token
+        segment = LiveSegment(
+            id=draft.id,
+            session_id=session_id,
+            arabic_text=prefix,
+            stage="review_required" if hold_incomplete else "final",
+            bundle_status="held" if hold_incomplete else "preparing",
+            asr_provider=draft.asr_provider,
+            asr_candidates=draft.asr_candidates,
+            asr_uncertainty_reasons=draft.asr_uncertainty_reasons,
+            review_reasons=(
+                list(
+                    dict.fromkeys(
+                        [*draft.asr_uncertainty_reasons, "incomplete_session_end"]
+                    )
+                )
+                if hold_incomplete
+                else draft.asr_uncertainty_reasons
+            ),
+            verification_status=(
+                "review_required"
+                if hold_incomplete
+                else draft.checkpoint_verification
+                if draft.checkpoint_verification is not None
+                else "pending"
+                if session.asr_engine == "adaptive"
+                else "confirmed"
+            ),
+            verification_provider=draft.asr_provider if draft.checkpoint_verification else None,
+            confidence=draft.confidence,
+            start_seconds=draft.start_seconds,
+            end_seconds=boundary_seconds,
+            asr_latency_ms=draft.asr_latency_ms,
+            stage_timings_ms=stage_timings,
+            boundary_reason=decision.reason,
+            boundary_confidence=decision.score,
+            boundary_kind=decision.kind,
+        )
+        active = dict(draft.active_utterances)
+        active_revisions = dict(draft.active_revisions)
+        committed_prefixes = dict(draft.committed_prefixes)
+        if early:
+            remaining_to_claim = max(0, split_index - len(draft.finalized_text.split()))
+            for utterance_id, live_text in active.items():
+                live_words = live_text.split()
+                claim = min(remaining_to_claim, len(live_words))
+                if claim:
+                    committed_prefixes[utterance_id] = " ".join(filter(None, (
+                        committed_prefixes.get(utterance_id, ""), " ".join(live_words[:claim])
+                    )))
+                    active[utterance_id] = " ".join(live_words[claim:])
+                    remaining_to_claim -= claim
+            suffix = " ".join(draft.finalized_text.split()[split_index:])
+        remainder: LiveDraft | None = None
+        if suffix or active:
+            remainder = draft.model_copy(
+                update={
+                    "id": uuid4(),
+                    "token_cursor": draft.token_cursor + split_index,
+                    "finalized_text": suffix,
+                    "active_utterances": active,
+                    "active_revisions": active_revisions,
+                    "committed_prefixes": committed_prefixes,
+                    "stable_tokens": remainder_tokens,
+                    "start_seconds": boundary_seconds,
+                    "stage_timings_ms": {
+                        key: value
+                        for key, value in draft.stage_timings_ms.items()
+                        if key.startswith("asr_")
+                    },
+                }
+            )
+        committed, saved_remainder = self.store.commit_live_draft(
+            expected_revision=draft.revision,
+            segment=segment,
+            remainder=remainder,
+        )
+        if saved_remainder is None:
+            self._semantic_pending.pop(session_id, None)
+        else:
+            self._semantic_pending[session_id] = saved_remainder.id
+        self._move_draft_audio_to_segment(
+            session_id,
+            committed.id,
+            boundary_seconds=boundary_seconds,
+            has_remainder=saved_remainder is not None,
+        )
+        self._retire_token_timeline(session_id, boundary_seconds)
+        self._semantic_candidates.pop(session_id, None)
+        self._semantic_best_token_boundary.pop(session_id, None)
+        self._cancel_semantic_settle(session_id)
+        self._cancel_semantic_hard_deadline(session_id)
+        payload = {
+            "segment": committed.model_dump(mode="json"),
+            "boundary": {
+                "reason": decision.reason,
+                "confidence": decision.score,
+                "kind": decision.kind,
+            },
+            "committed_token_range": {
+                "start": draft.token_cursor,
+                "end": draft.token_cursor + split_index,
+            },
+            "live_draft": self._draft_payload(saved_remainder),
+            "draft_revision": (
+                saved_remainder.revision
+                if saved_remainder is not None
+                else draft.revision + 1
+            ),
+        }
+        self.broker.publish(
+            session_id,
+            "semantic.unit_ready",
+            payload,
+            segment_id=committed.id,
+            revision=committed.revision,
+        )
+        self.broker.publish(
+            session_id,
+            "semantic.ready",
+            payload,
+            segment_id=committed.id,
+            revision=committed.revision,
+        )
+        return committed, saved_remainder
+
+    def _largest_unexplained_stable_gap(
+        self,
+        session_id: UUID,
+        draft: LiveDraft,
+        boundary_seconds: float,
+    ) -> tuple[int, int | None]:
+        """Measure decoder silence that was not an acoustic pause.
+
+        This content-free signal distinguishes a speaker omitting words from a
+        streaming decoder failing to emit words while voiced audio continued.
+        It is used only to unlock strict, bracketed corpus recovery.
+        """
+
+        tokens = sorted(
+            (
+                token
+                for token in draft.stable_tokens
+                if token.stable
+                and token.end_seconds >= draft.start_seconds - 0.05
+                and token.start_seconds <= boundary_seconds + 0.05
+            ),
+            key=lambda token: (token.start_seconds, token.end_seconds),
+        )
+        largest = 0.0
+        largest_after_token: int | None = None
+        pauses = self._pause_candidates.get(session_id, ())
+        for index, (left, right) in enumerate(zip(tokens, tokens[1:])):
+            gap_start = left.end_seconds
+            gap_end = right.start_seconds
+            gap = gap_end - gap_start
+            if gap <= 0.15:
+                continue
+            covered = sorted(
+                (
+                    max(gap_start, pause.start_seconds),
+                    min(gap_end, pause.end_seconds),
+                )
+                for pause in pauses
+                if pause.end_seconds > gap_start and pause.start_seconds < gap_end
+            )
+            acoustic_silence = 0.0
+            cursor = gap_start
+            for start, end in covered:
+                if end <= start:
+                    continue
+                start = max(start, cursor)
+                if end > start:
+                    acoustic_silence += end - start
+                    cursor = end
+            unexplained = max(0.0, gap - acoustic_silence)
+            if unexplained > largest:
+                largest = unexplained
+                largest_after_token = sum(
+                    len(normalize_arabic(token.text).split())
+                    for token in tokens[: index + 1]
+                )
+        return round(largest * 1000), largest_after_token
+
+    def _unexplained_stable_gap_ms(
+        self,
+        session_id: UUID,
+        draft: LiveDraft,
+        boundary_seconds: float,
+    ) -> int:
+        """Compatibility accessor for content-free decoder-gap telemetry."""
+
+        return self._largest_unexplained_stable_gap(
+            session_id,
+            draft,
+            boundary_seconds,
+        )[0]
 
     def _track_enrichment(
         self,
@@ -677,11 +1649,35 @@ class LivePipeline:
         self._enrichment_tasks.add(task)
         self._task_sessions[task] = session_id
         self._task_segments[task] = segment_id
+        try:
+            generation = self.store.segment(segment_id).processing_generation
+        except KeyError:
+            generation = 1
+        self._task_generations[task] = generation
+        registry_key = (session_id, segment_id, generation, "enrichment")
+        self._task_registry[registry_key] = task
 
         def finished(completed: asyncio.Task) -> None:
             self._enrichment_tasks.discard(completed)
             self._task_sessions.pop(completed, None)
             self._task_segments.pop(completed, None)
+            self._task_generations.pop(completed, None)
+            if self._task_registry.get(registry_key) is completed:
+                self._task_registry.pop(registry_key, None)
+            if completed.cancelled():
+                return
+            error = completed.exception()
+            if error is not None and not isinstance(error, RevisionConflict):
+                supervisor = asyncio.create_task(
+                    self._hold_after_task_failure(
+                        session_id,
+                        segment_id,
+                        "enrichment",
+                        error,
+                    )
+                )
+                self._supervisor_tasks.add(supervisor)
+                supervisor.add_done_callback(self._supervisor_tasks.discard)
 
         task.add_done_callback(finished)
 
@@ -689,11 +1685,22 @@ class LivePipeline:
         self,
         segment_id: UUID,
         lookup_task: asyncio.Task,
+        *,
+        processing_generation: int | None = None,
+        arabic_fingerprint: str | None = None,
     ) -> None:
         async def finish() -> None:
             try:
                 raw = await lookup_task
                 current = self.store.segment(segment_id)
+                if (
+                    processing_generation is not None
+                    and current.processing_generation != processing_generation
+                ) or (
+                    arabic_fingerprint is not None
+                    and normalize_arabic(current.arabic_text) != arabic_fingerprint
+                ):
+                    return
                 discovered = self._resolve_live_references(
                     current.arabic_text,
                     [
@@ -740,6 +1747,7 @@ class LivePipeline:
                     return
                 updated = self.store.update_segment(
                     current.id,
+                    expected_processing_generation=processing_generation,
                     references=discovered,
                     text_runs=self._text_runs(current.arabic_text, discovered),
                 )
@@ -751,6 +1759,10 @@ class LivePipeline:
                     revision=updated.revision,
                 )
                 if any(item.display_verified for item in discovered):
+                    for output in self.outputs.published(current.session_id):
+                        if output.segment_id == updated.id and output.arabic_text == updated.arabic_text:
+                            self.outputs.offer(updated, output.locale, output.text, status=output.status,
+                                               translation_runs=output.translation_runs)
                     self.broker.publish(
                         current.session_id,
                         "reference.resolved",
@@ -779,7 +1791,15 @@ class LivePipeline:
 
         task = asyncio.create_task(finish())
         self._background_reference_tasks.add(task)
-        task.add_done_callback(self._background_reference_tasks.discard)
+        self._background_reference_segments[task] = segment_id
+
+        def completed(done: asyncio.Task) -> None:
+            self._background_reference_tasks.discard(done)
+            self._background_reference_segments.pop(done, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(completed)
 
     def _schedule_deep_reference_discovery(self, segment: LiveSegment) -> None:
         active = [task for task in self._background_reference_tasks if not task.done()]
@@ -797,7 +1817,12 @@ class LivePipeline:
                 )
 
         lookup = asyncio.create_task(lookup_in_order())
-        self._continue_reference_discovery(segment.id, lookup)
+        self._continue_reference_discovery(
+            segment.id,
+            lookup,
+            processing_generation=segment.processing_generation,
+            arabic_fingerprint=normalize_arabic(segment.arabic_text),
+        )
 
     def _cancel_auto_publish(self, segment_id: UUID) -> None:
         task = self._auto_publish_tasks.pop(segment_id, None)
@@ -818,8 +1843,71 @@ class LivePipeline:
         def finished(completed: asyncio.Task) -> None:
             if self._auto_publish_tasks.get(segment_id) is completed:
                 self._auto_publish_tasks.pop(segment_id, None)
+            if completed.cancelled():
+                return
+            error = completed.exception()
+            if error is not None:
+                supervisor = asyncio.create_task(
+                    self._hold_after_task_failure(
+                        None,
+                        segment_id,
+                        "auto_publication",
+                        error,
+                    )
+                )
+                self._supervisor_tasks.add(supervisor)
+                supervisor.add_done_callback(self._supervisor_tasks.discard)
 
         task.add_done_callback(finished)
+
+    async def _hold_after_task_failure(
+        self,
+        session_id: UUID | None,
+        segment_id: UUID,
+        stage: str,
+        error: BaseException,
+    ) -> None:
+        """Turn an unhandled worker failure into visible, recoverable state."""
+
+        try:
+            initial = self.store.segment(segment_id)
+        except KeyError:
+            return
+        audio = self._semantic_audio.pop(segment_id, None)
+        if audio is not None:
+            self._erase_audio(audio)
+        resolved_session_id = session_id or initial.session_id
+        async with self._publication_locks[resolved_session_id]:
+            async with self._segment_locks[segment_id]:
+                try:
+                    current = self.store.segment(segment_id)
+                except KeyError:
+                    return
+                if current.published:
+                    return
+                reason = f"{stage}_failed"
+                updated = self.store.update_segment(
+                    current.id,
+                    stage="review_required",
+                    bundle_status="held",
+                    auto_publish_at=None,
+                    review_deadline_at=None,
+                    review_reasons=list(
+                        dict.fromkeys([*current.review_reasons, reason])
+                    ),
+                )
+        self.broker.publish(
+            resolved_session_id,
+            "pipeline.degraded",
+            {
+                "segment": updated.model_dump(mode="json"),
+                "stage": stage,
+                "recoverable": True,
+                "error_type": type(error).__name__,
+            },
+            segment_id=updated.id,
+            revision=updated.revision,
+        )
 
     async def _release_auto_publish_after(
         self,
@@ -861,6 +1949,7 @@ class LivePipeline:
 
     async def resume_auto_publish(self, session_id: UUID) -> None:
         """Restore persisted grace-period timers after an edge restart."""
+        self.outputs.flush(session_id)
         for segment in self.store.segments(session_id):
             if (
                 not segment.published
@@ -880,14 +1969,9 @@ class LivePipeline:
     ) -> LiveSession:
         """Persist a new review window and reschedule every active countdown."""
 
-        session = self.store.set_auto_publish_delay(session_id, delay_seconds)
-        changed_at = datetime.now(timezone.utc)
-        self.broker.publish(
-            session_id,
-            "session.publication_settings_changed",
-            {"session": session.model_dump(mode="json")},
-        )
         async with self._publication_locks[session_id]:
+            session = self.store.set_auto_publish_delay(session_id, delay_seconds)
+            changed_at = datetime.now(timezone.utc)
             for segment in self.store.segments(session_id):
                 if segment.published or segment.stage != "auto_pending":
                     continue
@@ -899,6 +1983,7 @@ class LivePipeline:
                 )
                 updated = self.store.update_segment(
                     segment.id,
+                    require_mutable_session=True,
                     stage="auto_pending" if deadline else "queued",
                     auto_publish_at=deadline,
                     review_deadline_at=deadline,
@@ -921,6 +2006,12 @@ class LivePipeline:
                     self._schedule_auto_publish(updated.id, deadline)
             if delay_seconds == 0:
                 await self._flush_publication_queue_locked(session_id)
+        self.broker.publish(
+            session_id,
+            "session.publication_settings_changed",
+            {"session": session.model_dump(mode="json")},
+        )
+        self.outputs.reschedule(session_id, delay_seconds)
         return session
 
     async def drain(self, session_id: UUID, timeout: float = 3.5) -> None:
@@ -934,6 +2025,8 @@ class LivePipeline:
             self._stable_token_ledgers.pop(session_id, None)
             self._pause_candidates.pop(session_id, None)
             self._semantic_best_token_boundary.pop(session_id, None)
+            self._edge_tail_pending.discard(session_id)
+            self._acoustic_handoff_pending.discard(session_id)
             return
         done, pending = await asyncio.wait(tasks, timeout=timeout)
         for task in done:
@@ -941,11 +2034,82 @@ class LivePipeline:
                 task.result()
             except Exception:
                 pass
+        pending_segments = {task: self._task_segments.get(task) for task in pending}
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in pending:
+                segment_id = pending_segments.get(task)
+                if segment_id is not None:
+                    await self._hold_after_task_failure(
+                        session_id,
+                        segment_id,
+                        "session_ending",
+                        TimeoutError("Model work did not quiesce before session end"),
+                    )
         self._stable_token_ledgers.pop(session_id, None)
         self._pause_candidates.pop(session_id, None)
         self._semantic_best_token_boundary.pop(session_id, None)
-        # Pending enrichment continues off the audio critical path and remains
-        # visible as review-required if a provider misses its deadline.
+        self._edge_tail_pending.discard(session_id)
+        self._acoustic_handoff_pending.discard(session_id)
+        # No model task is allowed to outlive the ending transition.
+
+    def clear_session_transient(self, session_id: UUID) -> None:
+        """Erase all RAM-only audio and completed per-session coordination state."""
+
+        self.outputs.close_session(session_id)
+        for task_map in (
+            self._semantic_settle_tasks,
+            self._semantic_hard_deadline_tasks,
+        ):
+            task = task_map.pop(session_id, None)
+            if task is not None and not task.done():
+                task.cancel()
+        for segment in self.store.segments(session_id):
+            self._cancel_auto_publish(segment.id)
+            audio = self._semantic_audio.pop(segment.id, None)
+            self._semantic_audio_start_seconds.pop(segment.id, None)
+            if audio is not None:
+                self._erase_audio(audio)
+        draft_audio = self._semantic_audio.pop(session_id, None)
+        self._semantic_audio_start_seconds.pop(session_id, None)
+        if draft_audio is not None:
+            self._erase_audio(draft_audio)
+        for key in [key for key in self._pending_final_audio if key[0] == session_id]:
+            audio = self._pending_final_audio.pop(key)
+            self._pending_final_audio_start.pop(key, None)
+            self._erase_audio(audio)
+        self.release_stream_audio(session_id)
+        self._semantic_pending.pop(session_id, None)
+        self._semantic_candidates.pop(session_id, None)
+        self._semantic_best_token_boundary.pop(session_id, None)
+        self._semantic_wait_degraded.discard(session_id)
+        self._pause_profiles.pop(session_id, None)
+        self._pause_candidates.pop(session_id, None)
+        self._stable_token_ledgers.pop(session_id, None)
+        self._edge_tail_pending.discard(session_id)
+        self._acoustic_handoff_pending.discard(session_id)
+        self._latest_speech_started.pop(session_id, None)
+        self._latest_speech_ended.pop(session_id, None)
+        self._sessions_with_audio_gap.discard(session_id)
+        for key in [key for key in self._last_partial_event_at if key[0] == session_id]:
+            self._last_partial_event_at.pop(key, None)
+        segment_ids = {segment.id for segment in self.store.segments(session_id)}
+        for task, segment_id in list(self._background_reference_segments.items()):
+            if segment_id in segment_ids and not task.done():
+                task.cancel()
+        if not self._publication_locks[session_id].locked():
+            self._publication_locks.pop(session_id, None)
+        if not self._semantic_locks[session_id].locked():
+            self._semantic_locks.pop(session_id, None)
+        if not self._bundle_locks[session_id].locked():
+            self._bundle_locks.pop(session_id, None)
+        for segment_id in segment_ids:
+            if not self._segment_locks[segment_id].locked():
+                self._segment_locks.pop(segment_id, None)
+            if not self._processing_locks[segment_id].locked():
+                self._processing_locks.pop(segment_id, None)
 
     async def speech_started(
         self,
@@ -965,17 +2129,17 @@ class LivePipeline:
                 pending_id = self._semantic_pending.get(session_id)
                 candidate = self._semantic_candidates.get(session_id)
                 if pending_id is not None and candidate is not None:
-                    current = self.store.segment(pending_id)
+                    draft = self.store.live_draft(session_id)
+                    if draft is None or draft.id != pending_id:
+                        return
                     confirmed = score_boundary(
-                        current.arabic_text,
+                        draft.finalized_text,
                         pause_seconds=pause,
                         typical_pause=typical_pause_seconds(
                             self._pause_profiles[session_id]
                         ),
                         boundary_reason=(
-                            "emergency"
-                            if candidate.kind == "emergency"
-                            else None
+                            "emergency" if candidate.kind == "emergency" else None
                         ),
                     )
                     self._semantic_candidates[session_id] = confirmed
@@ -992,6 +2156,19 @@ class LivePipeline:
     ) -> None:
         async with self._semantic_locks[session_id]:
             self._latest_speech_ended[session_id] = ended_at
+
+    async def acoustic_handoff_state(
+        self,
+        session_id: UUID,
+        pending: bool,
+    ) -> None:
+        """Gate semantic commit while the standby decoder owns new audio."""
+
+        if pending:
+            self._acoustic_handoff_pending.add(session_id)
+            self._cancel_semantic_settle(session_id)
+        else:
+            self._acoustic_handoff_pending.discard(session_id)
 
     async def pause_candidate(
         self,
@@ -1031,6 +2208,22 @@ class LivePipeline:
             maxlen=48,
         )
 
+    @staticmethod
+    def _final_display_text(
+        segment: LiveSegment,
+        hypothesis: EngineHypothesis,
+    ) -> tuple[str, bool]:
+        """Return only words safe to expose at an acoustic handoff."""
+
+        active_edge = bool(
+            hypothesis.boundary_reason in {"forced", "emergency"}
+            and (hypothesis.boundary_pause_seconds or 0.0) < 0.35
+        )
+        words = segment.arabic_text.split()
+        if not active_edge or not words:
+            return segment.arabic_text, False
+        return " ".join(words[:-1]), True
+
     def _finalize_semantic_locked(
         self,
         session_id: UUID,
@@ -1040,6 +2233,7 @@ class LivePipeline:
         self._cancel_semantic_settle(session_id)
         self._cancel_semantic_hard_deadline(session_id)
         self._semantic_pending.pop(session_id, None)
+        self._edge_tail_pending.discard(session_id)
         self._semantic_candidates.pop(session_id, None)
         self._semantic_best_token_boundary.pop(session_id, None)
         current = self.store.segment(segment_id)
@@ -1049,8 +2243,7 @@ class LivePipeline:
         semantic_wait_ms = max(
             0,
             int(
-                (datetime.now(timezone.utc) - current.created_at).total_seconds()
-                * 1000
+                (datetime.now(timezone.utc) - current.created_at).total_seconds() * 1000
             ),
         )
         segment = self.store.update_segment(
@@ -1068,11 +2261,7 @@ class LivePipeline:
                 **current.stage_timings_ms,
                 "semantic_unit_wait": semantic_wait_ms,
                 **(
-                    {
-                        "semantic_boundary_pause": int(
-                            decision.pause_seconds * 1000
-                        )
-                    }
+                    {"semantic_boundary_pause": int(decision.pause_seconds * 1000)}
                     if decision.pause_seconds is not None
                     else {}
                 ),
@@ -1131,6 +2320,12 @@ class LivePipeline:
         prefix, suffix, ayah_reference = split
         total_tokens = max(1, len(boundary_tokens(current.arabic_text)))
         suffix_tokens = max(1, len(boundary_tokens(suffix)))
+        quran_tail_limit = min(8, max(2, int(total_tokens * 0.40)))
+        if suffix_tokens > quran_tail_limit:
+            # Even a canonical ayah boundary should not make most of a stable
+            # live passage jump backwards. Keep the combined text and let the
+            # next near-tail boundary close it naturally.
+            return None
         prefix_ratio = max(
             0.05,
             min(0.95, (total_tokens - suffix_tokens) / total_tokens),
@@ -1209,9 +2404,7 @@ class LivePipeline:
         self._semantic_pending[session_id] = continuation.id
         continuation_decision = score_boundary(
             suffix,
-            continuing_sacred_text=references.has_likely_quran_continuation(
-                suffix
-            ),
+            continuing_sacred_text=references.has_likely_quran_continuation(suffix),
         )
         self._semantic_candidates[session_id] = continuation_decision
         self._ensure_semantic_hard_deadline(session_id, continuation.id)
@@ -1228,6 +2421,8 @@ class LivePipeline:
                 "semantic_pending": True,
                 "utterance_id": utterance_id,
                 "carried_after_quran": ayah_reference,
+                "display_stable_text": continuation.arabic_text,
+                "edge_tail_pending": False,
             },
             segment_id=continuation.id,
             revision=continuation.revision,
@@ -1280,7 +2475,9 @@ class LivePipeline:
             bridge = int(0.35 * 16_000 * 2)
             cut = max(2, min(len(retained_audio) - 2, int(len(retained_audio) * ratio)))
             cut -= cut % 2
-            prefix_audio = bytearray(retained_audio[: min(len(retained_audio), cut + bridge)])
+            prefix_audio = bytearray(
+                retained_audio[: min(len(retained_audio), cut + bridge)]
+            )
             suffix_audio = bytearray(retained_audio[max(0, cut - bridge) :])
             self._erase_audio(retained_audio)
             if prefix_audio:
@@ -1298,9 +2495,7 @@ class LivePipeline:
             score=reconciliation.score,
             reason=reconciliation.reason,
             kind=(
-                "soft"
-                if reconciliation.reason.startswith("long_unit_")
-                else "natural"
+                "soft" if reconciliation.reason.startswith("long_unit_") else "natural"
             ),
             incomplete=scored.incomplete,
             token_count=scored.token_count,
@@ -1353,11 +2548,53 @@ class LivePipeline:
                 "semantic_pending": True,
                 "utterance_id": utterance_id,
                 "token_timeline_reconciled": True,
+                "display_stable_text": continuation.arabic_text,
+                "edge_tail_pending": False,
             },
             segment_id=continuation.id,
             revision=continuation.revision,
         )
         return completed, continuation
+
+    def _reconciliation_keeps_completed_body(
+        self,
+        reconciliation: TokenBoundaryReconciliation,
+        total_tokens: int,
+        *,
+        safeguard: bool = False,
+        acoustic_seam: int | None = None,
+    ) -> bool:
+        """Allow ownership repair only when a small tail moves forward.
+
+        The token scorer searches a wide window because the correct seam can
+        precede an acoustic final. That search must not become permission to
+        erase most of the stable text the reviewer has already read. Short or
+        balanced utterances simply remain together when no near-tail boundary
+        exists; later context can supply a safer split.
+        """
+
+        if total_tokens <= 0:
+            return False
+        left_count = reconciliation.split_index
+        right_count = total_tokens - left_count
+        if left_count < self.semantic_reassignment_min_left_tokens:
+            return False
+        if (
+            acoustic_seam is not None
+            and reconciliation.split_index == acoustic_seam
+            and starts_new_discourse(reconciliation.right_text)
+        ):
+            # This is not backward reassignment: the previous acoustic body is
+            # kept intact and a newly decoded explicit discourse opening stays
+            # live. It is safe as long as the new side is not most of the text.
+            return 0 < right_count <= left_count
+        tail_limit = self.semantic_reassignment_max_tail_tokens + (
+            2 if safeguard else 0
+        )
+        # Even for short units, moving two fifths of what was visible is not a
+        # tail repair. This also prevents three-word review tabs.
+        proportional_limit = max(2, int(total_tokens * 0.40))
+        return 0 < right_count <= min(tail_limit, proportional_limit)
 
     def _cancel_semantic_settle(self, session_id: UUID) -> None:
         task = self._semantic_settle_tasks.pop(session_id, None)
@@ -1404,7 +2641,11 @@ class LivePipeline:
                             and latest_end >= latest_start
                             and current.end_seconds < latest_end - 0.05
                         )
-                        if acoustic_continuation_active or acoustic_final_not_attached:
+                        if (
+                            session_id in self._acoustic_handoff_pending
+                            or acoustic_continuation_active
+                            or acoustic_final_not_attached
+                        ):
                             # The deadline protects liveness; it is not
                             # permission to publish behind a live decoder. Wait
                             # until the active acoustic stream's final has been
@@ -1458,6 +2699,11 @@ class LivePipeline:
                                     bounded,
                                 )
                     if wait_for_acoustic_final:
+                        if self.acoustic_checkpoint_request is not None:
+                            try:
+                                await self.acoustic_checkpoint_request(session_id)
+                            except Exception:
+                                pass
                         await asyncio.sleep(0.12)
                         continue
                     break
@@ -1483,12 +2729,18 @@ class LivePipeline:
         decision: SemanticBoundaryDecision,
     ) -> None:
         self._cancel_semantic_settle(session_id)
+        if session_id in self._edge_tail_pending:
+            # The overlapping manager, not a timer, must resolve a word-piece
+            # cut at an active acoustic handoff.
+            return
+        if session_id in self._acoustic_handoff_pending:
+            # The standby stream has accepted audio but has not exposed its
+            # first non-overlap stable token. Waiting here is required for
+            # lossless token ownership, not a heuristic semantic delay.
+            return
         segment = self.store.segment(segment_id)
         latest_start = self._latest_speech_started.get(session_id)
-        if (
-            latest_start is not None
-            and latest_start >= segment.end_seconds - 0.05
-        ):
+        if latest_start is not None and latest_start >= segment.end_seconds - 0.05:
             # A later acoustic phrase has already begun. Its final transcript
             # must be considered before the earlier candidate can be closed;
             # otherwise a quick ASR final can publish behind active speech.
@@ -1498,9 +2750,7 @@ class LivePipeline:
             # construction. Right-hand stable tokens or the bounded semantic
             # safeguard must resolve it.
             return
-        tail_posterior = segment.stage_timings_ms.get(
-            "asr_tail_token_posterior_milli"
-        )
+        tail_posterior = segment.stage_timings_ms.get("asr_tail_token_posterior_milli")
         if tail_posterior is not None and tail_posterior < 450:
             # A low-posterior final word is often a syllable-level fragment
             # that Nemotron happened to mark stable at the manager handoff.
@@ -1559,7 +2809,10 @@ class LivePipeline:
             except asyncio.CancelledError:
                 return
             finally:
-                if self._semantic_settle_tasks.get(session_id) is asyncio.current_task():
+                if (
+                    self._semantic_settle_tasks.get(session_id)
+                    is asyncio.current_task()
+                ):
                     self._semantic_settle_tasks.pop(session_id, None)
 
         self._semantic_settle_tasks[session_id] = asyncio.create_task(settle())
@@ -1572,6 +2825,57 @@ class LivePipeline:
         decision: SemanticBoundaryDecision | None = None,
     ) -> LiveSegment | None:
         segment: LiveSegment | None = None
+        draft = self.store.live_draft(session_id)
+        if draft is not None:
+            async with self._semantic_locks[session_id]:
+                current = self.store.live_draft(session_id)
+                if current is None:
+                    return None
+                if (
+                    expected_segment_id is not None
+                    and expected_segment_id != session_id
+                ):
+                    return None
+                # Capture close should normally have supplied an acoustic
+                # final. Preserve any remaining stable active hypothesis as a
+                # held caption instead of silently deleting it.
+                display_text = self._draft_display_text(current)
+                if current.active_utterances and display_text:
+                    current = self.store.save_live_draft(
+                        current.model_copy(
+                            update={
+                                "finalized_text": display_text,
+                                "active_utterances": {},
+                                "active_revisions": {},
+                                "checkpoint_verification": "timed_out" if current.checkpoint_count else None,
+                            }
+                        ),
+                        expected_revision=current.revision,
+                    )
+                if not current.finalized_text:
+                    self.store.delete_live_draft(session_id)
+                    return None
+                chosen = decision or score_boundary(
+                    current.finalized_text,
+                    boundary_reason="close",
+                    completed_sacred_text=references.has_complete_quran_ending(
+                        current.finalized_text
+                    ),
+                )
+                hold_incomplete = bool(chosen.incomplete or chosen.continuation_likely)
+                result = self._commit_draft_locked(
+                    session_id,
+                    split_index=len(current.finalized_text.split()),
+                    decision=chosen,
+                    hold_incomplete=hold_incomplete,
+                )
+                if result is None:
+                    return None
+                segment = result[0]
+            if segment.stage != "review_required":
+                task = asyncio.create_task(self.enrich(segment.id))
+                self._track_enrichment(task, session_id, segment.id)
+            return segment
         async with self._semantic_locks[session_id]:
             segment_id = self._semantic_pending.get(session_id)
             if segment_id is None:
@@ -1623,9 +2927,17 @@ class LivePipeline:
             self._track_enrichment(task, session_id, segment.id)
 
     async def _publish_ready_segment(self, segment: LiveSegment) -> LiveSegment:
+        if self.store.session(segment.session_id).output_paused:
+            return segment
+        if self.store.session(segment.session_id).status in {"ending", "ended"}:
+            raise RuntimeError("This session is ending or has ended")
+        if segment.ready_generation != segment.processing_generation:
+            raise RuntimeError("This caption changed and is not ready to publish")
         self._cancel_auto_publish(segment.id)
         updated = self.store.update_segment(
             segment.id,
+            expected_processing_generation=segment.processing_generation,
+            require_mutable_session=True,
             published=True,
             stage="published",
             bundle_status="published",
@@ -1642,6 +2954,9 @@ class LivePipeline:
             audience_visible=True,
         )
         await self.relay.publish(event.model_dump(mode="json"))
+        for locale, text in updated.translations.items():
+            self.outputs.offer(updated, locale, text, status=self._output_status(updated), manual=True,
+                               translation_runs=updated.translation_runs.get(locale))
         return updated
 
     async def discard_segment(
@@ -1649,29 +2964,42 @@ class LivePipeline:
         segment_id: UUID,
         expected_revision: int,
     ) -> None:
-        segment = self.store.segment(segment_id)
-        if segment.revision != expected_revision:
-            raise RevisionConflict(
-                f"Expected revision {expected_revision}, " f"found {segment.revision}"
+        initial = self.store.segment(segment_id)
+        async with self._publication_locks[initial.session_id]:
+            segment = self.store.segment(segment_id)
+            if segment.revision != expected_revision:
+                raise RevisionConflict(
+                    f"Expected revision {expected_revision}, "
+                    f"found {segment.revision}"
+                )
+            self._cancel_auto_publish(segment_id)
+            removed = self.store.delete_segment(
+                segment_id,
+                expected_revision=expected_revision,
             )
-        self._cancel_auto_publish(segment_id)
+        # The row is gone before cancellation, so even a provider request that
+        # ignores task cancellation has nowhere to commit a late result.
         tasks = [
             task
             for task in self._enrichment_tasks
             if self._task_segments.get(task) == segment_id
         ]
-        for task in tasks:
+        reference_tasks = [
+            task
+            for task, mapped_segment in self._background_reference_segments.items()
+            if mapped_segment == segment_id
+        ]
+        for task in [*tasks, *reference_tasks]:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks or reference_tasks:
+            await asyncio.gather(*tasks, *reference_tasks, return_exceptions=True)
+        audio = self._semantic_audio.pop(segment_id, None)
+        if audio is not None:
+            self._erase_audio(audio)
         async with self._semantic_locks[segment.session_id]:
             if self._semantic_pending.get(segment.session_id) == segment_id:
                 self._semantic_pending.pop(segment.session_id, None)
                 self._semantic_candidates.pop(segment.session_id, None)
-        removed = self.store.delete_segment(
-            segment_id,
-            expected_revision=expected_revision,
-        )
         self.store.audit(
             removed.session_id,
             "segment.discarded",
@@ -1693,6 +3021,7 @@ class LivePipeline:
         )
         await self.relay.publish(event.model_dump(mode="json"))
         await self._flush_publication_queue(removed.session_id)
+        self.outputs.flush(removed.session_id)
 
     async def hold_auto_publish(
         self,
@@ -1717,6 +3046,7 @@ class LivePipeline:
                 # temporary edit pause into a durable reviewer decision.
                 updated = self.store.update_segment(
                     segment.id,
+                    require_mutable_session=True,
                     review_reasons=list(
                         dict.fromkeys(
                             [
@@ -1738,11 +3068,12 @@ class LivePipeline:
                     revision=updated.revision,
                 )
                 return updated
-            if segment.stage not in {"auto_pending", "queued"}:
+            if segment.stage not in {"final", "translating", "auto_pending", "queued"}:
                 return segment
             self._cancel_auto_publish(segment.id)
             updated = self.store.update_segment(
                 segment.id,
+                require_mutable_session=True,
                 stage="review_required",
                 bundle_status="held",
                 auto_publish_at=None,
@@ -1783,8 +3114,8 @@ class LivePipeline:
     ) -> LiveSegment:
         """Pause a countdown after the first keystroke, without a manual hold.
 
-        Navigation, focusing a field, and selecting text never call this method.
-        A successful revision removes the temporary marker and starts a fresh
+        Focusing an editable field acquires this pause before the first
+        mutation. A successful revision removes the marker and starts a fresh
         review window.  If the browser disappears mid-edit, the caption remains
         safely paused instead of publishing an incomplete local draft.
         """
@@ -1799,18 +3130,16 @@ class LivePipeline:
                 )
             if segment.published:
                 raise RuntimeError("This caption has already been published")
-            if "moderator_hold" in segment.review_reasons:
-                return segment
             if "moderator_editing" in segment.review_reasons:
                 return segment
-            if not (
-                segment.stage == "auto_pending"
-                or (segment.stage == "queued" and segment.auto_publish_at is not None)
-            ):
+            if segment.source_status != "ready":
                 return segment
             self._cancel_auto_publish(segment.id)
             updated = self.store.update_segment(
                 segment.id,
+                require_mutable_session=True,
+                processing_generation=segment.processing_generation + 1,
+                ready_generation=(segment.processing_generation + 1 if segment.ready_generation == segment.processing_generation else None),
                 stage="review_required",
                 bundle_status="held",
                 auto_publish_at=None,
@@ -1854,10 +3183,9 @@ class LivePipeline:
             complete = all(
                 segment.translations.get(locale) for locale in session.target_locales
             )
+            reprocess = segment.ready_generation != segment.processing_generation
             automatic = bool(
-                session.review_policy == "fast_safe_auto"
-                and complete
-                and not reasons
+                session.review_policy == "fast_safe_auto" and complete and not reasons and not reprocess
             )
             deadline = (
                 datetime.now(timezone.utc)
@@ -1867,14 +3195,15 @@ class LivePipeline:
             )
             updated = self.store.update_segment(
                 segment.id,
+                require_mutable_session=True,
                 stage=(
-                    "auto_pending"
+                    "final" if reprocess else "auto_pending"
                     if automatic and deadline is not None
                     else "queued"
                     if automatic
                     else "review_required"
                 ),
-                bundle_status="review_window" if automatic else "held",
+                bundle_status="preparing" if reprocess else "review_window" if automatic else "held",
                 review_reasons=reasons,
                 auto_publish_at=deadline,
                 review_deadline_at=deadline,
@@ -1886,7 +3215,10 @@ class LivePipeline:
                 segment_id=updated.id,
                 revision=updated.revision,
             )
-            if deadline is not None:
+            if reprocess:
+                task = asyncio.create_task(self.enrich(updated.id))
+                self._track_enrichment(task, updated.session_id, updated.id)
+            elif deadline is not None:
                 self._schedule_auto_publish(updated.id, deadline)
             elif automatic:
                 await self._flush_publication_queue_locked(updated.session_id)
@@ -1896,6 +3228,8 @@ class LivePipeline:
         self, session_id: UUID
     ) -> list[LiveSegment]:
         published: list[LiveSegment] = []
+        if self.store.session(session_id).output_paused:
+            return published
         while True:
             pending = [
                 segment
@@ -1944,22 +3278,14 @@ class LivePipeline:
                 None,
             )
             if duplicate_index is None:
-                token_duration = max(
-                    0.04, token.end_seconds - token.start_seconds
-                )
-                token_midpoint = (
-                    token.start_seconds + token.end_seconds
-                ) / 2
+                token_duration = max(0.04, token.end_seconds - token.start_seconds)
+                token_midpoint = (token.start_seconds + token.end_seconds) / 2
                 revised_index = next(
                     (
                         index
                         for index, existing in enumerate(ledger)
                         if abs(
-                            (
-                                existing.start_seconds
-                                + existing.end_seconds
-                            )
-                            / 2
+                            (existing.start_seconds + existing.end_seconds) / 2
                             - token_midpoint
                         )
                         <= 0.12
@@ -1976,8 +3302,7 @@ class LivePipeline:
                                 token_duration,
                                 max(
                                     0.04,
-                                    existing.end_seconds
-                                    - existing.start_seconds,
+                                    existing.end_seconds - existing.start_seconds,
                                 ),
                             )
                         )
@@ -1991,12 +3316,8 @@ class LivePipeline:
                     existing = ledger[revised_index]
                     existing_posterior = existing.posterior or 0.0
                     token_posterior = token.posterior or 0.0
-                    if (
-                        not existing.stable
-                        or (
-                            token.stable
-                            and token_posterior >= existing_posterior + 0.05
-                        )
+                    if not existing.stable or (
+                        token.stable and token_posterior >= existing_posterior + 0.05
                     ):
                         ledger[revised_index] = token
             elif token.stable:
@@ -2081,12 +3402,8 @@ class LivePipeline:
             for ledger_index, caption_index in mapping.items()
             if ledger_index >= timeline_index
         ]
-        left_boundary = (
-            max(before, key=lambda item: item[0])[1] + 1 if before else None
-        )
-        right_boundary = (
-            min(after, key=lambda item: item[0])[1] if after else None
-        )
+        left_boundary = max(before, key=lambda item: item[0])[1] + 1 if before else None
+        right_boundary = min(after, key=lambda item: item[0])[1] if after else None
         if left_boundary is not None and right_boundary is not None:
             if left_boundary == right_boundary:
                 return left_boundary
@@ -2176,10 +3493,52 @@ class LivePipeline:
             # here closes that race and lets the following stable words decide
             # semantic ownership instead of finalizing a clipped prefix.
             self._cancel_semantic_settle(session_id)
-        completed = await self._confirm_semantic_boundary_from_partial(
-            session_id,
-            hypothesis,
-        )
+            # A later stable decode is the evidence that resolves the withheld
+            # active-edge word-piece from the previous manager.
+            self._edge_tail_pending.discard(session_id)
+        completed: LiveSegment | None = None
+        async with self._semantic_locks[session_id]:
+            draft = self._save_partial_draft_locked(session_id, hypothesis)
+            if draft is not None and self._draft_display_text(draft):
+                ranked, boundary_times = self._rank_draft_boundaries(
+                    session_id,
+                    draft,
+                    hypothesis,
+                )
+                if ranked:
+                    candidate = ranked[0]
+                    # Verification owns the same absolute PCM interval even
+                    # when a stable prefix commits before its acoustic final.
+                    if self.store.session(session_id).caption_delivery == "early":
+                        capture_key = (session_id, hypothesis.capture_generation)
+                        start_sample = max(self._continuous_audio_start_sample.get(capture_key, 0), self._continuous_audio_consumed_samples.get(capture_key, 0))
+                        captured = self._consume_continuous_audio(session_id, hypothesis.capture_generation, through_sample=round(hypothesis.end_seconds * 16_000))
+                        if captured:
+                            self._semantic_audio_start_seconds.setdefault(session_id, start_sample / 16_000)
+                            self._semantic_audio.setdefault(session_id, bytearray()).extend(captured)
+                            self._erase_audio(captured)
+                    scored = score_boundary(candidate.left_text)
+                    decision = SemanticBoundaryDecision(
+                        score=candidate.score,
+                        reason=candidate.reason,
+                        kind=(
+                            "soft"
+                            if candidate.reason.startswith("long_unit_")
+                            else "natural"
+                        ),
+                        incomplete=scored.incomplete,
+                        token_count=candidate.split_index,
+                        continuation_likely=False,
+                    )
+                    committed = self._commit_draft_locked(
+                        session_id,
+                        split_index=candidate.split_index,
+                        decision=decision,
+                        boundary_seconds=boundary_times.get(candidate.split_index),
+                    )
+                    if committed is not None:
+                        completed = committed[0]
+                        draft = committed[1]
         self.broker.publish(
             session_id,
             "asr.partial",
@@ -2195,6 +3554,15 @@ class LivePipeline:
                 "first_token_ms": hypothesis.first_token_ms,
                 "first_stable_token_ms": hypothesis.first_stable_token_ms,
                 "chunk_inference_ms": hypothesis.chunk_inference_ms,
+                "stream_generation": hypothesis.capture_generation,
+                "stream_revision": hypothesis.stream_revision,
+                "processed_through_sample": round(hypothesis.end_seconds * 16_000),
+                "stable_tokens": [
+                    token.model_dump(mode="json") for token in hypothesis.stable_tokens
+                ],
+                "draft_revision": draft.revision if draft else 0,
+                "token_cursor": draft.token_cursor if draft else 0,
+                "live_draft": self._draft_payload(draft),
             },
         )
         if completed is not None:
@@ -2250,9 +3618,7 @@ class LivePipeline:
                 acoustic_seam=len(current_words),
                 pause_candidates=pause_indices,
                 window_tokens=24,
-                typical_pause=typical_pause_seconds(
-                    self._pause_profiles[session_id]
-                ),
+                typical_pause=typical_pause_seconds(self._pause_profiles[session_id]),
             )
             if (
                 reconciliation is not None
@@ -2261,6 +3627,11 @@ class LivePipeline:
             ):
                 split_index = reconciliation.split_index
                 if split_index < len(current_words):
+                    if not self._reconciliation_keeps_completed_body(
+                        reconciliation,
+                        len(current_words),
+                    ):
+                        return None
                     # The right-context partial is evidence only.  Carry the
                     # words already owned by the current acoustic finals into
                     # the next assembling unit; its later final will append the
@@ -2310,9 +3681,7 @@ class LivePipeline:
             continuing_quran = references.has_likely_quran_continuation(
                 current.arabic_text
             )
-            completed_quran = references.has_complete_quran_ending(
-                current.arabic_text
-            )
+            completed_quran = references.has_complete_quran_ending(current.arabic_text)
             if not right_context_confirms_boundary(
                 current.arabic_text,
                 stable,
@@ -2352,7 +3721,7 @@ class LivePipeline:
             None,
         )
         if wait_for_continuation:
-            return await self._semantic_final(session_id, hypothesis, text)
+            return await self._semantic_final_commit_only(session_id, hypothesis, text)
         segment = LiveSegment(
             session_id=session_id,
             arabic_text=text,
@@ -2380,12 +3749,21 @@ class LivePipeline:
             },
         )
         self.store.create_segment(segment)
+        display_stable_text, edge_tail_pending = self._final_display_text(
+            segment,
+            hypothesis,
+        )
         self.broker.publish(
             session_id,
             "asr.final",
             {
                 "segment": segment.model_dump(mode="json"),
                 "utterance_id": hypothesis.utterance_id,
+                "display_stable_text": display_stable_text,
+                "edge_tail_pending": edge_tail_pending,
+                "stream_generation": hypothesis.capture_generation,
+                "stream_revision": hypothesis.stream_revision,
+                "processed_through_sample": round(hypothesis.end_seconds * 16_000),
             },
             segment_id=segment.id,
             revision=segment.revision,
@@ -2393,6 +3771,347 @@ class LivePipeline:
         task = asyncio.create_task(self.enrich(segment.id))
         self._track_enrichment(task, session_id, segment.id)
         return segment
+
+    def _schedule_draft_settle(
+        self,
+        session_id: UUID,
+        draft_revision: int,
+        decision: SemanticBoundaryDecision,
+    ) -> None:
+        self._cancel_semantic_settle(session_id)
+        if (
+            session_id in self._edge_tail_pending
+            or session_id in self._acoustic_handoff_pending
+            or decision.incomplete
+            or decision.continuation_likely
+        ):
+            return
+        draft = self.store.live_draft(session_id)
+        if draft is None or draft.active_utterances:
+            return
+        explicit = bool(
+            "terminal_punctuation" in decision.reason
+            or references.has_complete_quran_ending(draft.finalized_text)
+        )
+        if len(draft.finalized_text.split()) < 12 and not explicit:
+            return
+        typical = decision.typical_pause_seconds or typical_pause_seconds(
+            self._pause_profiles[session_id]
+        )
+        observed = decision.pause_seconds or 0.0
+        required = max(0.70, min(1.50, typical * 1.50))
+        if not explicit and observed < required and decision.score < 0.86:
+            return
+        delay = (
+            self.semantic_explicit_grace_seconds
+            if explicit
+            else max(
+                0.25,
+                required - observed,
+            )
+        )
+
+        async def settle() -> None:
+            completed: LiveSegment | None = None
+            try:
+                await asyncio.sleep(delay)
+                async with self._semantic_locks[session_id]:
+                    current = self.store.live_draft(session_id)
+                    if (
+                        current is None
+                        or current.revision != draft_revision
+                        or current.active_utterances
+                        or session_id in self._acoustic_handoff_pending
+                    ):
+                        return
+                    current_decision = score_boundary(
+                        current.finalized_text,
+                        pause_seconds=max(observed, required),
+                        typical_pause=typical,
+                        completed_sacred_text=references.has_complete_quran_ending(
+                            current.finalized_text
+                        ),
+                    )
+                    if current_decision.incomplete or current_decision.score < 0.82:
+                        return
+                    result = self._commit_draft_locked(
+                        session_id,
+                        split_index=len(current.finalized_text.split()),
+                        decision=current_decision,
+                    )
+                    if result is not None:
+                        completed = result[0]
+                if completed is not None:
+                    task = asyncio.create_task(self.enrich(completed.id))
+                    self._track_enrichment(task, session_id, completed.id)
+            except asyncio.CancelledError:
+                return
+            finally:
+                if (
+                    self._semantic_settle_tasks.get(session_id)
+                    is asyncio.current_task()
+                ):
+                    self._semantic_settle_tasks.pop(session_id, None)
+
+        self._semantic_settle_tasks[session_id] = asyncio.create_task(settle())
+
+    def _ensure_draft_progress_watchdog(
+        self,
+        session_id: UUID,
+        draft_id: UUID,
+    ) -> None:
+        existing = self._semantic_hard_deadline_tasks.get(session_id)
+        if existing is not None and not existing.done():
+            return
+
+        async def inspect_progress() -> None:
+            rearm = True
+            try:
+                await asyncio.sleep(self.semantic_hard_deadline_seconds)
+                current = self.store.live_draft(session_id)
+                # Revisions advance whenever another acoustic checkpoint is
+                # appended. The watchdog belongs to the live-draft identity,
+                # not one frozen revision; tying it to the latter made steady
+                # speech cancel its own only liveness safeguard forever.
+                if current is None or current.id != draft_id:
+                    return
+                latest_start = self._latest_speech_started.get(session_id)
+                latest_end = self._latest_speech_ended.get(session_id)
+                speech_active = bool(
+                    latest_start is not None
+                    and (latest_end is None or latest_end < latest_start)
+                )
+                if speech_active or session_id in self._acoustic_handoff_pending:
+                    if self.acoustic_checkpoint_request is not None:
+                        try:
+                            await self.acoustic_checkpoint_request(session_id)
+                        except Exception:
+                            pass
+                    # The checkpoint may arrive after this task exits. Rearm
+                    # below while the same draft still owns the live speech.
+                    return
+                completed_quran = references.has_complete_quran_ending(
+                    current.finalized_text
+                )
+                decision = score_boundary(
+                    current.finalized_text,
+                    completed_sacred_text=completed_quran,
+                    continuing_sacred_text=(
+                        not completed_quran
+                        and references.has_likely_quran_continuation(
+                            current.finalized_text
+                        )
+                    ),
+                )
+                if (
+                    decision.incomplete
+                    or decision.continuation_likely
+                    or current.active_utterances
+                ):
+                    self._semantic_wait_degraded.add(session_id)
+                    self.broker.publish(
+                        session_id,
+                        "pipeline.degraded",
+                        {
+                            "component": "semantic_assembly",
+                            "reason": "incomplete_semantic_unit_waiting_for_continuation",
+                        },
+                    )
+                    return
+                completed: LiveSegment | None = None
+                async with self._semantic_locks[session_id]:
+                    refreshed = self.store.live_draft(session_id)
+                    if refreshed is None or refreshed.id != draft_id:
+                        return
+                    result = self._commit_draft_locked(
+                        session_id,
+                        split_index=len(refreshed.finalized_text.split()),
+                        decision=SemanticBoundaryDecision(
+                            score=max(0.72, decision.score),
+                            reason=f"{decision.reason}+progress_watchdog",
+                            kind="soft",
+                            incomplete=False,
+                            token_count=decision.token_count,
+                            continuation_likely=False,
+                        ),
+                    )
+                    if result is not None:
+                        completed = result[0]
+                if completed is not None:
+                    task = asyncio.create_task(self.enrich(completed.id))
+                    self._track_enrichment(task, session_id, completed.id)
+            except asyncio.CancelledError:
+                rearm = False
+                return
+            except KeyError:
+                rearm = False
+                return
+            finally:
+                if (
+                    self._semantic_hard_deadline_tasks.get(session_id)
+                    is asyncio.current_task()
+                ):
+                    self._semantic_hard_deadline_tasks.pop(session_id, None)
+                current = self.store.live_draft(session_id)
+                if rearm and current is not None and current.id == draft_id:
+                    self._ensure_draft_progress_watchdog(session_id, draft_id)
+
+        self._semantic_hard_deadline_tasks[session_id] = asyncio.create_task(
+            inspect_progress()
+        )
+
+    async def _semantic_final_commit_only(
+        self,
+        session_id: UUID,
+        hypothesis: EngineHypothesis,
+        text: str,
+    ) -> LiveSegment:
+        """Append an acoustic checkpoint and commit only an immutable prefix."""
+
+        self._record_stable_tokens(session_id, hypothesis.stable_tokens)
+        if (
+            hypothesis.boundary_reason in {"forced", "emergency"}
+            and (hypothesis.boundary_pause_seconds or 0.0) < 0.35
+        ):
+            self._edge_tail_pending.add(session_id)
+        else:
+            self._edge_tail_pending.discard(session_id)
+        if session_id in self._sessions_with_audio_gap:
+            hypothesis.uncertainty_reasons = list(
+                dict.fromkeys([*hypothesis.uncertainty_reasons, "asr_audio_gap"])
+            )
+            self._sessions_with_audio_gap.discard(session_id)
+        hypothesis.uncertainty_reasons = [
+            reason
+            for reason in hypothesis.uncertainty_reasons
+            if reason != "asr_forced_boundary"
+        ]
+        completed: LiveSegment | None = None
+        async with self._semantic_locks[session_id]:
+            self._cancel_semantic_settle(session_id)
+            existing_draft = self.store.live_draft(session_id)
+            acoustic_seam = (
+                len(existing_draft.finalized_text.split())
+                if existing_draft is not None
+                else 0
+            )
+            draft = self._save_final_draft_locked(session_id, hypothesis, text)
+            self._attach_semantic_audio(
+                session_id,
+                session_id,
+                hypothesis.utterance_id,
+                start_seconds=draft.start_seconds,
+            )
+            if session_id in self._semantic_wait_degraded:
+                self._semantic_wait_degraded.discard(session_id)
+                self.broker.publish(
+                    session_id,
+                    "pipeline.recovered",
+                    {"component": "semantic_assembly"},
+                )
+            ranked, boundary_times = self._rank_draft_boundaries(
+                session_id,
+                draft,
+                hypothesis,
+                acoustic_seam=acoustic_seam,
+                acoustic_checkpoint=True,
+            )
+            if ranked:
+                candidate = ranked[0]
+                left_decision = score_boundary(candidate.left_text)
+                result = self._commit_draft_locked(
+                    session_id,
+                    split_index=candidate.split_index,
+                    decision=SemanticBoundaryDecision(
+                        score=candidate.score,
+                        reason=candidate.reason,
+                        kind=(
+                            "soft"
+                            if candidate.reason.startswith("long_unit_")
+                            else "natural"
+                        ),
+                        incomplete=left_decision.incomplete,
+                        token_count=candidate.split_index,
+                        continuation_likely=False,
+                    ),
+                    boundary_seconds=boundary_times.get(candidate.split_index),
+                )
+                if result is not None:
+                    completed, draft = result
+            if completed is None:
+                pause_profile = self._pause_profiles[session_id]
+                if hypothesis.boundary_pause_seconds:
+                    pause_profile.append(hypothesis.boundary_pause_seconds)
+                completed_quran = references.has_complete_quran_ending(
+                    draft.finalized_text
+                )
+                decision = score_boundary(
+                    draft.finalized_text,
+                    pause_seconds=hypothesis.boundary_pause_seconds,
+                    typical_pause=typical_pause_seconds(pause_profile),
+                    boundary_reason=hypothesis.boundary_reason,
+                    completed_sacred_text=completed_quran,
+                    continuing_sacred_text=(
+                        not completed_quran
+                        and references.has_likely_quran_continuation(
+                            draft.finalized_text
+                        )
+                    ),
+                )
+                self._semantic_candidates[session_id] = decision
+                if (
+                    hypothesis.boundary_reason == "close"
+                    and not draft.active_utterances
+                    and not decision.incomplete
+                ):
+                    result = self._commit_draft_locked(
+                        session_id,
+                        split_index=len(draft.finalized_text.split()),
+                        decision=decision,
+                    )
+                    if result is not None:
+                        completed, draft = result
+                else:
+                    self._schedule_draft_settle(
+                        session_id,
+                        draft.revision,
+                        decision,
+                    )
+                    self._ensure_draft_progress_watchdog(
+                        session_id,
+                        draft.id,
+                    )
+            projected = (
+                completed if completed is not None else self._draft_projection(draft)
+            )
+            draft_payload = self._draft_payload(draft)
+            display_text = str((draft_payload or {}).get("text", ""))
+            edge_tail_pending = session_id in self._edge_tail_pending
+            self.broker.publish(
+                session_id,
+                "asr.final",
+                {
+                    # Compatibility clients may still inspect `segment`, but
+                    # current clients render the authoritative live draft.
+                    "segment": projected.model_dump(mode="json"),
+                    "semantic_pending": draft is not None,
+                    "utterance_id": hypothesis.utterance_id,
+                    "display_stable_text": display_text,
+                    "edge_tail_pending": edge_tail_pending,
+                    "stream_generation": hypothesis.capture_generation,
+                    "stream_revision": hypothesis.stream_revision,
+                    "processed_through_sample": round(hypothesis.end_seconds * 16_000),
+                    "draft_revision": draft.revision if draft else 0,
+                    "token_cursor": draft.token_cursor if draft else 0,
+                    "live_draft": draft_payload,
+                },
+                segment_id=completed.id if completed else None,
+                revision=completed.revision if completed else None,
+            )
+        if completed is not None:
+            task = asyncio.create_task(self.enrich(completed.id))
+            self._track_enrichment(task, session_id, completed.id)
+        return projected
 
     async def _semantic_final(
         self,
@@ -2407,11 +4126,16 @@ class LivePipeline:
         reconciliation = None
         reconciliation_boundary_times: dict[int, float] = {}
         self._record_stable_tokens(session_id, hypothesis.stable_tokens)
+        if (
+            hypothesis.boundary_reason in {"forced", "emergency"}
+            and (hypothesis.boundary_pause_seconds or 0.0) < 0.35
+        ):
+            self._edge_tail_pending.add(session_id)
+        else:
+            self._edge_tail_pending.discard(session_id)
         if session_id in self._sessions_with_audio_gap:
             hypothesis.uncertainty_reasons = list(
-                dict.fromkeys(
-                    [*hypothesis.uncertainty_reasons, "asr_audio_gap"]
-                )
+                dict.fromkeys([*hypothesis.uncertainty_reasons, "asr_audio_gap"])
             )
             self._sessions_with_audio_gap.discard(session_id)
         hypothesis.uncertainty_reasons = [
@@ -2591,80 +4315,131 @@ class LivePipeline:
                 acoustic_seam=acoustic_seam,
                 pause_candidates=pause_indices,
                 window_tokens=24,
-                typical_pause=typical_pause_seconds(
-                    self._pause_profiles[session_id]
-                ),
+                typical_pause=typical_pause_seconds(self._pause_profiles[session_id]),
             )
             if (
                 reconciliation is not None
-                and references.has_likely_quran_continuation(
-                    reconciliation.left_text
-                )
-                and not references.has_complete_quran_ending(
-                    reconciliation.left_text
-                )
+                and references.has_likely_quran_continuation(reconciliation.left_text)
+                and not references.has_complete_quran_ending(reconciliation.left_text)
             ):
                 reconciliation = None
             combined_token_count = len(boundary_tokens(segment.arabic_text))
-            previous_best = self._semantic_best_token_boundary.get(session_id)
             if (
                 reconciliation is not None
-                and (
-                    previous_best is None
-                    or reconciliation.score > previous_best.score
+                and reconciliation.confirmed
+                and not self._reconciliation_keeps_completed_body(
+                    reconciliation,
+                    combined_token_count,
+                    safeguard=(combined_token_count >= self.semantic_max_tokens),
+                    acoustic_seam=acoustic_seam,
                 )
             ):
-                self._semantic_best_token_boundary[session_id] = reconciliation
-                previous_best = reconciliation
-            if (
-                previous_best is not None
-                and not previous_best.confirmed
-                and combined_token_count >= self.semantic_soft_tokens
-            ):
-                words = segment.arabic_text.split()
-                if 2 <= previous_best.split_index <= len(words) - 3:
-                    reconciliation = TokenBoundaryReconciliation(
-                        split_index=previous_best.split_index,
-                        left_text=" ".join(
-                            words[: previous_best.split_index]
-                        ).strip(),
-                        right_text=" ".join(
-                            words[previous_best.split_index :]
-                        ).strip(),
-                        score=previous_best.score,
-                        margin=previous_best.margin,
-                        confirmed=False,
-                        reason=previous_best.reason,
-                    )
-            if (
-                reconciliation is not None
-                and not reconciliation.confirmed
-                and not looks_incomplete(reconciliation.left_text)
-                and (
-                    (
-                        combined_token_count >= self.semantic_soft_tokens
-                        and reconciliation.score >= 0.64
-                    )
-                    or (
-                        combined_token_count >= self.semantic_max_tokens
-                        and reconciliation.score >= 0.56
-                    )
-                )
-            ):
+                # A valid early pause may still be the wrong presentation
+                # boundary. Keep the passage intact until later context
+                # exposes a near-tail split instead of moving a large body of
+                # text backwards into the next caption.
                 reconciliation = TokenBoundaryReconciliation(
                     split_index=reconciliation.split_index,
                     left_text=reconciliation.left_text,
                     right_text=reconciliation.right_text,
                     score=reconciliation.score,
                     margin=reconciliation.margin,
-                    confirmed=True,
-                    reason=(
-                        "long_unit_best_available_break:"
-                        if combined_token_count >= self.semantic_max_tokens
-                        else "long_unit_best_break:"
-                    )
-                    + reconciliation.reason,
+                    confirmed=False,
+                    reason=reconciliation.reason,
                 )
+            previous_best = self._semantic_best_token_boundary.get(session_id)
+            if reconciliation is not None and (
+                previous_best is None
+                or reconciliation.score > previous_best.score + 0.08
+                or (
+                    reconciliation.split_index > previous_best.split_index
+                    and reconciliation.score >= previous_best.score - 0.12
+                )
+            ):
+                # A growing unit needs the newest *safe* pause, not the
+                # numerically strongest pause from the beginning of the
+                # paragraph.  Retaining the old maximum created five-word
+                # captions once the 48-token guard fired and carried almost
+                # the whole useful body forward.
+                self._semantic_best_token_boundary[session_id] = reconciliation
+                previous_best = reconciliation
+            words = segment.arabic_text.split()
+            minimum_useful_left = min(
+                self.semantic_natural_min_tokens,
+                max(10, combined_token_count - 3),
+            )
+            if (
+                reconciliation is not None
+                and reconciliation.confirmed
+                and combined_token_count >= self.semantic_soft_tokens
+                and reconciliation.split_index < minimum_useful_left
+                and "terminal_punctuation" not in reconciliation.reason
+                and "completed_quran" not in reconciliation.reason
+            ):
+                # Do not turn a late-discovered early pause into a tiny tab.
+                # Keep listening for a useful later clause boundary instead.
+                reconciliation = TokenBoundaryReconciliation(
+                    split_index=reconciliation.split_index,
+                    left_text=reconciliation.left_text,
+                    right_text=reconciliation.right_text,
+                    score=reconciliation.score,
+                    margin=reconciliation.margin,
+                    confirmed=False,
+                    reason=reconciliation.reason,
+                )
+
+            if combined_token_count >= self.semantic_soft_tokens:
+                at_safeguard = combined_token_count >= self.semantic_max_tokens
+                candidates: list[TokenBoundaryReconciliation] = []
+                for candidate in (reconciliation, previous_best):
+                    if candidate is None or any(
+                        item.split_index == candidate.split_index for item in candidates
+                    ):
+                        continue
+                    if not (
+                        minimum_useful_left <= candidate.split_index <= len(words) - 3
+                    ):
+                        continue
+                    left_text = " ".join(words[: candidate.split_index]).strip()
+                    if looks_incomplete(left_text):
+                        continue
+                    if not self._reconciliation_keeps_completed_body(
+                        candidate,
+                        combined_token_count,
+                        safeguard=at_safeguard,
+                        acoustic_seam=acoustic_seam,
+                    ):
+                        # Earlier pauses remain useful evidence but cannot
+                        # visibly pull a large portion out of the caption.
+                        # Wait for a later boundary close to the live tail.
+                        continue
+                    required_score = 0.56 if at_safeguard else 0.64
+                    if candidate.score < required_score:
+                        continue
+                    candidates.append(candidate)
+
+                if candidates:
+                    # Recency is the primary preference once syntax has made
+                    # a candidate safe. This keeps the completed body on the
+                    # left and moves the smallest coherent tail to Live.
+                    chosen = max(
+                        candidates,
+                        key=lambda item: (item.split_index, item.score),
+                    )
+                    reconciliation = TokenBoundaryReconciliation(
+                        split_index=chosen.split_index,
+                        left_text=" ".join(words[: chosen.split_index]).strip(),
+                        right_text=" ".join(words[chosen.split_index :]).strip(),
+                        score=chosen.score,
+                        margin=chosen.margin,
+                        confirmed=True,
+                        reason=(
+                            "long_unit_tail_safeguard:"
+                            if at_safeguard
+                            else "long_unit_tail_break:"
+                        )
+                        + chosen.reason,
+                    )
             quran_split = self._split_completed_quran_suffix_locked(
                 session_id,
                 segment.id,
@@ -2688,6 +4463,10 @@ class LivePipeline:
                     finalized_reconciled, segment = reconciled_split
                     semantic_split_handled = True
             if not semantic_split_handled:
+                display_stable_text, edge_tail_pending = self._final_display_text(
+                    segment,
+                    hypothesis,
+                )
                 self.broker.publish(
                     session_id,
                     "asr.final",
@@ -2695,6 +4474,13 @@ class LivePipeline:
                         "segment": segment.model_dump(mode="json"),
                         "semantic_pending": True,
                         "utterance_id": hypothesis.utterance_id,
+                        "display_stable_text": display_stable_text,
+                        "edge_tail_pending": edge_tail_pending,
+                        "stream_generation": hypothesis.capture_generation,
+                        "stream_revision": hypothesis.stream_revision,
+                        "processed_through_sample": round(
+                            hypothesis.end_seconds * 16_000
+                        ),
                     },
                     segment_id=segment.id,
                     revision=segment.revision,
@@ -2719,12 +4505,15 @@ class LivePipeline:
                 )
                 self._semantic_candidates[session_id] = decision
                 flush_now = bool(
-                    hypothesis.boundary_reason == "close"
-                    or decision.kind == "emergency"
-                    or (
-                        decision.kind == "soft"
-                        and decision.score >= 0.55
-                        and decision.token_count >= self.semantic_soft_tokens
+                    session_id not in self._edge_tail_pending
+                    and (
+                        hypothesis.boundary_reason == "close"
+                        or decision.kind == "emergency"
+                        or (
+                            decision.kind == "soft"
+                            and decision.score >= 0.55
+                            and decision.token_count >= self.semantic_soft_tokens
+                        )
                     )
                 )
                 if not flush_now:
@@ -2753,21 +4542,90 @@ class LivePipeline:
             return self.store.segment(segment.id)
         return segment
 
+    @staticmethod
+    def _aggregate_sacred_support(
+        text: str,
+        candidates: list[LiveReference] | None,
+    ) -> float:
+        """Score unique transcript coverage supported by strong local sources.
+
+        Multiple corpus rows frequently describe the same span. Counting their
+        confidences independently made one short verse outweigh an additional
+        complete verse in the alternate ASR result. This greedily counts each
+        character span once and normalizes by transcript length.
+        """
+
+        source_token_count = max(1, len(normalize_arabic(text).split()))
+        eligible: list[tuple[float, int, int, int]] = []
+        for item in candidates or []:
+            start = item.start_char
+            end = item.end_char
+            if (
+                start is None
+                or end is None
+                or start < 0
+                or end <= start
+                or end > len(text)
+            ):
+                continue
+            token_count = len(normalize_arabic(text[start:end]).split())
+            minimum_tokens = 4 if item.kind == "quran" else 8
+            strong = bool(
+                item.accepted
+                or item.display_verified
+                or (item.status == "verified" and item.confidence >= 0.96)
+            )
+            if not strong or token_count < minimum_tokens:
+                continue
+            eligible.append((item.confidence, token_count, start, end))
+        eligible.sort(key=lambda value: (value[1], value[0]), reverse=True)
+        claimed: list[tuple[int, int]] = []
+        supported = 0.0
+        for confidence, token_count, start, end in eligible:
+            if any(
+                start < current_end and end > current_start
+                for current_start, current_end in claimed
+            ):
+                continue
+            claimed.append((start, end))
+            supported += token_count * confidence
+        return min(1.0, supported / source_token_count)
+
     async def _maybe_adaptive_refine(
         self,
         segment: LiveSegment,
         *,
+        processing_generation: int | None = None,
         sacred_near_match: bool = False,
+        sacred_references: list[LiveReference] | None = None,
         sacred_reference_scores: dict[tuple[str, str], float] | None = None,
     ) -> tuple[LiveSegment, bool]:
         """Verify every completed semantic unit in the Verified mode."""
 
+        processing_generation = (
+            processing_generation
+            if processing_generation is not None
+            else segment.processing_generation
+        )
         audio = self._semantic_audio.pop(segment.id, None)
+        audio_start = self._semantic_audio_start_seconds.pop(segment.id, None)
+        if (
+            segment.stage_timings_ms.get("cohere_checkpoint_count", 0)
+            and segment.verification_status != "timed_out"
+        ):
+            if audio is not None:
+                self._erase_audio(audio)
+            # Reuse the verified subparts. Re-decoding the whole semantic unit
+            # here caused the late second rewrite the reviewer could not inspect.
+            self._publish_verification(segment, similarity=None, changed=False)
+            return segment, False
         if audio is None:
-            if self.store.session(segment.session_id).asr_engine == "adaptive":
+            if (self.store.session(segment.session_id).asr_engine == "adaptive"
+                    and segment.verification_provider != "moderator" and segment.verification_status == "pending"):
                 segment = self.store.update_segment(
                     segment.id,
-                    verification_status="confirmed",
+                    expected_processing_generation=processing_generation,
+                    verification_status="timed_out",
                     verification_provider=segment.asr_provider,
                 )
             return segment, False
@@ -2777,10 +4635,34 @@ class LivePipeline:
                 if session.asr_engine != "adaptive":
                     segment = self.store.update_segment(
                         segment.id,
+                        expected_processing_generation=processing_generation,
                         verification_status="confirmed",
                         verification_provider=segment.asr_provider,
                     )
                 return segment, False
+            # Do not compare a cropped recording to the complete caption and
+            # label it verified. The overlap may extend beyond the caption,
+            # but both speech endpoints must be present in submitted PCM.
+            # Legacy adapters without an absolute clock remain compatible.
+            if audio_start is not None:
+                missing_start = max(0.0, audio_start - segment.start_seconds)
+                missing_end = max(0.0, segment.end_seconds - (audio_start + len(audio) / 32_000))
+                if max(missing_start, missing_end) > 0.25:
+                    current = self.store.update_segment(
+                        segment.id,
+                        expected_processing_generation=processing_generation,
+                        verification_status="review_required",
+                        verification_provider=segment.asr_provider,
+                        asr_uncertainty_reasons=list(dict.fromkeys([*segment.asr_uncertainty_reasons, "asr_audio_gap"])),
+                        review_reasons=list(dict.fromkeys([*segment.review_reasons, "asr_audio_gap"])),
+                        stage_timings_ms={
+                            **segment.stage_timings_ms,
+                            "verification_missing_prefix_ms": round(missing_start * 1000),
+                            "verification_missing_suffix_ms": round(missing_end * 1000),
+                        },
+                    )
+                    self._publish_verification(current, similarity=None, changed=False)
+                    return current, False
             triggers = list(segment.asr_uncertainty_reasons)
             if sacred_near_match:
                 triggers.append("asr_sacred_text_near_match")
@@ -2791,6 +4673,7 @@ class LivePipeline:
             )
             segment = self.store.update_segment(
                 segment.id,
+                expected_processing_generation=processing_generation,
                 stage_timings_ms={
                     **segment.stage_timings_ms,
                     "asr_risk_score_milli": round(risk.risk_score * 1000),
@@ -2800,6 +4683,7 @@ class LivePipeline:
             if not status.get("available"):
                 current = self.store.update_segment(
                     segment.id,
+                    expected_processing_generation=processing_generation,
                     verification_status="timed_out",
                     verification_provider=segment.asr_provider,
                 )
@@ -2823,24 +4707,38 @@ class LivePipeline:
                 # incident and must never replace a healthy Nemotron result.
                 current = self.store.segment(segment.id)
                 updated = self.store.update_segment(
-                        current.id,
-                        verification_status="timed_out",
-                        verification_provider=current.asr_provider,
-                        stage_timings_ms={
-                            **current.stage_timings_ms,
-                            "cohere_invocation": int(
-                                (time.perf_counter() - started) * 1000
-                            ),
-                        },
-                    )
+                    current.id,
+                    expected_processing_generation=processing_generation,
+                    verification_status="timed_out",
+                    verification_provider=current.asr_provider,
+                    stage_timings_ms={
+                        **current.stage_timings_ms,
+                        "cohere_invocation": int(
+                            (time.perf_counter() - started) * 1000
+                        ),
+                    },
+                )
                 self._publish_verification(updated, similarity=None, changed=False)
                 return updated, False
 
             nemo_tokens = normalize_arabic(segment.arabic_text).split()
             cohere_text = sanitize_asr_transcript(cohere.text)
-            if (segment.boundary_reason or "").startswith(
-                "completed_quran_verse:"
-            ):
+            ordered_segments = self.store.segments(segment.session_id)
+            current_index = next(
+                (
+                    index
+                    for index, item in enumerate(ordered_segments)
+                    if item.id == segment.id
+                ),
+                0,
+            )
+            if current_index > 0:
+                cohere_text = trim_previous_verification_overlap(
+                    ordered_segments[current_index - 1].arabic_text,
+                    cohere_text,
+                    segment.arabic_text,
+                )
+            if (segment.boundary_reason or "").startswith("completed_quran_verse:"):
                 # The transient verification audio is divided without word
                 # timestamps, so it deliberately carries a tiny edge overlap.
                 # Never let that overlap move the next ayah/speech words back
@@ -2855,26 +4753,32 @@ class LivePipeline:
                     if cohere_reference == expected_reference:
                         cohere_text = cohere_prefix
             cohere_tokens = normalize_arabic(cohere_text).split()
-            if verifier_repetition_hallucination(cohere_text) or not cohere_tokens or (
-                len(cohere_tokens) < 0.8 * max(1, len(nemo_tokens))
+            if (
+                verifier_repetition_hallucination(cohere_text)
+                or not cohere_tokens
+                or len(cohere_tokens) < 3
             ):
                 current = self.store.segment(segment.id)
                 updated = self.store.update_segment(
-                        current.id,
-                        verification_status="confirmed",
-                        verification_provider=current.asr_provider,
-                        stage_timings_ms={
-                            **current.stage_timings_ms,
-                            "cohere_invocation": int(
-                                (time.perf_counter() - started) * 1000
-                            ),
-                        },
-                    )
+                    current.id,
+                    expected_processing_generation=processing_generation,
+                    verification_status="timed_out",
+                    verification_provider=current.asr_provider,
+                    stage_timings_ms={
+                        **current.stage_timings_ms,
+                        "cohere_invocation": int(
+                            (time.perf_counter() - started) * 1000
+                        ),
+                    },
+                )
                 self._publish_verification(updated, similarity=None, changed=False)
                 return updated, False
-            sacred_reference_score = 0.0
+            sacred_reference_score = self._aggregate_sacred_support(
+                segment.arabic_text,
+                sacred_references,
+            )
             cohere_sacred_score = 0.0
-            if sacred_reference_scores:
+            if sacred_references or sacred_reference_scores:
                 try:
                     cohere_references = await asyncio.wait_for(
                         run_in_threadpool(
@@ -2882,22 +4786,31 @@ class LivePipeline:
                             cohere_text,
                             cohere.confidence if cohere.confidence is not None else 0.8,
                             self.reference_live_budget_seconds * 0.9,
+                            segment.stage_timings_ms.get(
+                                "asr_unexplained_stable_gap_ms", 0
+                            )
+                            >= 800,
+                            segment.stage_timings_ms.get(
+                                "asr_unexplained_gap_after_token"
+                            ),
                         ),
                         timeout=self.reference_live_budget_seconds,
                     )
-                    cohere_scores = {
-                        (item.kind, item.reference): item.confidence
-                        for item in cohere_references
-                        if item.kind in {"quran", "hadith"}
-                    }
-                    strongest_key = max(
-                        sacred_reference_scores,
-                        key=sacred_reference_scores.__getitem__,
+                    cohere_live_references = self._resolve_live_references(
+                        cohere_text,
+                        [
+                            self._to_live_reference(cohere_text, item)
+                            for item in cohere_references
+                            if item.kind in {"quran", "hadith"}
+                        ],
                     )
-                    sacred_reference_score = sacred_reference_scores[strongest_key]
-                    cohere_sacred_score = cohere_scores.get(strongest_key, 0.0)
+                    cohere_sacred_score = self._aggregate_sacred_support(
+                        cohere_text,
+                        cohere_live_references,
+                    )
                 except Exception:
-                    sacred_reference_score = max(sacred_reference_scores.values())
+                    if not sacred_references and sacred_reference_scores:
+                        sacred_reference_score = max(sacred_reference_scores.values())
                     cohere_sacred_score = 0.0
             similarity = SequenceMatcher(
                 None,
@@ -2912,11 +4825,12 @@ class LivePipeline:
                 # here and retain one authoritative transcript.
                 confirmed = self.store.update_segment(
                     segment.id,
+                    expected_processing_generation=processing_generation,
                     asr_candidates=[],
                     asr_uncertainty_reasons=[],
                     review_reasons=[
                         reason
-                        for reason in segment.review_reasons
+                        for reason in self.store.segment(segment.id).review_reasons
                         if not reason.startswith("asr_")
                     ],
                     verification_status="confirmed",
@@ -2978,6 +4892,7 @@ class LivePipeline:
                 )
             refined = self.store.update_segment(
                 segment.id,
+                expected_processing_generation=processing_generation,
                 arabic_text=(
                     cohere_text if selection.use_cohere else segment.arabic_text
                 ),
@@ -2993,7 +4908,7 @@ class LivePipeline:
                         [
                             *[
                                 reason
-                                for reason in segment.review_reasons
+                                for reason in self.store.segment(segment.id).review_reasons
                                 if not reason.startswith("asr_")
                             ],
                             *(["asr_engine_disagreement"] if disagreement else []),
@@ -3017,12 +4932,8 @@ class LivePipeline:
                 ),
                 stage_timings_ms={
                     **segment.stage_timings_ms,
-                    "cohere_invocation": int(
-                        (time.perf_counter() - started) * 1000
-                    ),
-                    "asr_candidate_advantage_milli": round(
-                        selection.advantage * 1000
-                    ),
+                    "cohere_invocation": int((time.perf_counter() - started) * 1000),
+                    "asr_candidate_advantage_milli": round(selection.advantage * 1000),
                 },
             )
             self.store.audit(
@@ -3079,7 +4990,13 @@ class LivePipeline:
                 [normalize_arabic(token) for token in alternative],
                 autojunk=False,
             )
-            for operation, left_start, left_end, right_start, right_end in matcher.get_opcodes():
+            for (
+                operation,
+                left_start,
+                left_end,
+                right_start,
+                right_end,
+            ) in matcher.get_opcodes():
                 if operation == "equal":
                     continue
                 changed_tokens.append(
@@ -3103,6 +5020,92 @@ class LivePipeline:
             revision=segment.revision,
         )
 
+    @staticmethod
+    def _output_status(segment: LiveSegment) -> str:
+        if segment.verification_provider == "moderator":
+            return "reviewed"
+        return "verified" if segment.verification_status in {"confirmed", "replaced"} else "unverified"
+
+    @staticmethod
+    def _reference_translation_sources(text: str, candidates: list[LiveReference], locales: list[TargetLocale]):
+        sources = {}
+        for locale in locales:
+            source = text
+            replacements = {}
+            previous_start = len(text) + 1
+            for item in sorted(candidates, key=lambda r: r.start_char or 0, reverse=True):
+                start, end = item.start_char, item.end_char
+                eligible = item.accepted or (item.display_verified and (item.translation_excerpt_confidence or 0) >= 0.98)
+                if not eligible or start is None or end is None or end > previous_start or end <= start:
+                    continue
+                canonical = item.canonical_translation_replacements.get(locale)
+                if not canonical and normalize_arabic(item.detected_text or "") == normalize_arabic(item.canonical_arabic_text or ""):
+                    canonical = item.canonical_translations.get(locale)
+                if not canonical:
+                    continue
+                marker = f"REFERENCESPAN{len(replacements) + 1}"
+                replacements[marker] = {locale: canonical}
+                source = source[:start] + marker + source[end:]
+                previous_start = start
+            sources[locale] = (source, replacements)
+        return sources
+
+    async def _output_locale_ready(self, source: LiveSegment, locale: TargetLocale, text: str,
+                                   provider: str, elapsed: int, *, status: str) -> None:
+        try:
+            current = self.store.segment(source.id)
+        except KeyError:
+            return
+        if current.processing_generation != source.processing_generation:
+            return
+        if "moderator_editing" in current.review_reasons:
+            return
+        self.outputs.offer(source, locale, text, status=status,
+                           translation_runs=self._translation_runs({locale: text}, source.references).get(locale))
+        # An initial decode can finish after Cohere. It may still be useful as
+        # an output snapshot, but cannot overwrite the newer source's editor.
+        if source_key(current.arabic_text) != source_key(source.arabic_text):
+            return
+        updated = self.store.update_segment(
+            current.id, expected_processing_generation=source.processing_generation,
+            translations={**current.translations, locale: text},
+            translation_providers={**current.translation_providers, locale: provider},
+            translation_latencies_ms={**current.translation_latencies_ms, locale: elapsed},
+        )
+        self.broker.publish(source.session_id, "translation.ready", {
+            "segment": updated.model_dump(mode="json"), "locale": locale,
+        }, segment_id=source.id, revision=updated.revision)
+
+    async def _translate_early_snapshot(self, source: LiveSegment, session: LiveSession,
+                                        candidates: list[LiveReference], previous: dict) -> TranslationBatchResult:
+        snapshot = source.model_copy(update={"references": candidates, "text_runs": self._text_runs(source.arabic_text, candidates)})
+        def resolve_source():
+            nonlocal snapshot
+            current = self.store.segment(source.id)
+            if current.processing_generation != source.processing_generation or "moderator_editing" in current.review_reasons:
+                raise RevisionConflict("Caption changed before translation dispatch")
+            if current.source_status == "ready":
+                snapshot = current
+            return snapshot.arabic_text, self._reference_translation_sources(snapshot.arabic_text, snapshot.references, session.target_locales), snapshot.arabic_text
+        async def ready(locale, text, provider, elapsed):
+            await self._output_locale_ready(snapshot, locale, text, provider, elapsed,
+                                           status=self._output_status(snapshot) if snapshot.source_status == "ready" else "provisional")
+        parameters = inspect.signature(self.translations.translate_many).parameters
+        options = {"usage_text": source.arabic_text}
+        if "locale_sources" in parameters:
+            options["locale_sources"] = self._reference_translation_sources(source.arabic_text, candidates, session.target_locales)
+        if "on_locale_ready" in parameters:
+            options["on_locale_ready"] = ready
+        if "source_resolver" in parameters:
+            options["source_resolver"] = resolve_source
+        result = await self.translations.translate_many(source.arabic_text, session, previous, {}, **options)
+        return replace(result, source_fingerprint=self._translation_fingerprint(snapshot.arabic_text, snapshot.references, session.target_locales))
+
+    def _translation_fingerprint(self, text, candidates, locales):
+        values = self._reference_translation_sources(text, candidates, locales)
+        normalized = {locale: (source_key(value[0]), value[1]) for locale, value in values.items()}
+        return hashlib.sha256(json.dumps(normalized, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
     async def enrich(
         self,
         segment_id: UUID,
@@ -3113,8 +5116,28 @@ class LivePipeline:
         preserve_publication: bool = False,
     ) -> LiveSegment:
         """Process semantic bundles in source order while using both MT slots."""
-        session_id = self.store.segment(segment_id).session_id
+        initial = self.store.segment(segment_id)
+        scheduled_generation = self._task_generations.get(
+            asyncio.current_task(), initial.processing_generation
+        )
+        if initial.processing_generation != scheduled_generation:
+            return initial
+        session_id = initial.session_id
+        if self.store.session(session_id).caption_delivery == "early":
+            try:
+                return await self._enrich_bundle(
+                    segment_id, moderator_translations, requested_locales, announce_start,
+                    approved_reference, preserve_publication,
+                    expected_generation=scheduled_generation,
+                )
+            finally:
+                task = self._early_translation_tasks.pop((segment_id, scheduled_generation), None)
+                if task is not None:
+                    await asyncio.gather(task, return_exceptions=True)
         async with self._bundle_locks[session_id]:
+            current = self.store.segment(segment_id)
+            if current.processing_generation != scheduled_generation:
+                return current
             return await self._enrich_bundle(
                 segment_id,
                 moderator_translations=moderator_translations,
@@ -3122,6 +5145,7 @@ class LivePipeline:
                 announce_start=announce_start,
                 approved_reference=approved_reference,
                 preserve_publication=preserve_publication,
+                expected_generation=scheduled_generation,
             )
 
     async def _enrich_bundle(
@@ -3132,10 +5156,14 @@ class LivePipeline:
         announce_start: bool = True,
         approved_reference: LiveReference | None = None,
         preserve_publication: bool = False,
+        expected_generation: int | None = None,
     ) -> LiveSegment:
-        async with self._segment_locks[segment_id]:
+        async with self._processing_locks[segment_id]:
             enrichment_started = time.perf_counter()
             segment = self.store.segment(segment_id)
+            if expected_generation is not None and segment.processing_generation != expected_generation:
+                return segment
+            processing_generation = segment.processing_generation
             session = self.store.session(segment.session_id)
             if (
                 segment.bundle_status != "preparing"
@@ -3143,6 +5171,7 @@ class LivePipeline:
             ):
                 segment = self.store.update_segment(
                     segment.id,
+                    expected_processing_generation=processing_generation,
                     bundle_status="preparing",
                     review_deadline_at=None,
                 )
@@ -3182,12 +5211,18 @@ class LivePipeline:
                     segment.arabic_text,
                     segment.confidence if segment.confidence is not None else 0.8,
                     self.reference_live_budget_seconds * 0.9,
+                    segment.stage_timings_ms.get("asr_unexplained_stable_gap_ms", 0)
+                    >= 800,
+                    segment.stage_timings_ms.get("asr_unexplained_gap_after_token"),
                 )
             )
             done, _pending = await asyncio.wait(
                 {reference_lookup_task},
                 timeout=self.reference_live_budget_seconds,
             )
+            current = self.store.segment(segment.id)
+            if current.processing_generation != processing_generation:
+                return current
             if done:
                 try:
                     raw_references = reference_lookup_task.result()
@@ -3198,6 +5233,8 @@ class LivePipeline:
                 self._continue_reference_discovery(
                     segment.id,
                     reference_lookup_task,
+                    processing_generation=processing_generation,
+                    arabic_fingerprint=normalize_arabic(segment.arabic_text),
                 )
             reference_latency_ms = int((time.perf_counter() - reference_started) * 1000)
             live_references: list[LiveReference] = []
@@ -3216,15 +5253,25 @@ class LivePipeline:
                 and not item.display_verified
                 for item in live_references
             )
+            early_translation_task = None
+            if (session.caption_delivery == "early" and segment.source_status == "provisional"
+                    and not moderator_translations and requested_locales is None):
+                early_translation_task = asyncio.create_task(
+                    self._translate_early_snapshot(segment, session, live_references, previous)
+                )
+                self._early_translation_tasks[(segment.id, processing_generation)] = early_translation_task
             segment, refined = await self._maybe_adaptive_refine(
                 segment,
+                processing_generation=processing_generation,
                 sacred_near_match=sacred_near_match,
+                sacred_references=live_references,
                 sacred_reference_scores={
                     (item.kind, item.reference): item.confidence
                     for item in live_references
                 },
             )
             if refined:
+                refreshed_reference_started = time.perf_counter()
                 # The Arabic changed materially, so offsets and sacred scores
                 # from the Nemotron candidate are no longer valid. Repeat only
                 # the bounded candidate lookup for this exceptional path.
@@ -3233,8 +5280,17 @@ class LivePipeline:
                         run_in_threadpool(
                             self._detect_references_bounded,
                             segment.arabic_text,
-                            segment.confidence if segment.confidence is not None else 0.8,
+                            segment.confidence
+                            if segment.confidence is not None
+                            else 0.8,
                             self.reference_live_budget_seconds * 0.9,
+                            segment.stage_timings_ms.get(
+                                "asr_unexplained_stable_gap_ms", 0
+                            )
+                            >= 800,
+                            segment.stage_timings_ms.get(
+                                "asr_unexplained_gap_after_token"
+                            ),
                         ),
                         timeout=self.reference_live_budget_seconds,
                     )
@@ -3248,9 +5304,7 @@ class LivePipeline:
                     )
                 except Exception:
                     live_references = []
-                reference_latency_ms = int(
-                    (time.perf_counter() - reference_started) * 1000
-                )
+                reference_latency_ms += int((time.perf_counter() - refreshed_reference_started) * 1000)
             if approved_reference:
                 found_approved = False
                 live_references = [
@@ -3281,34 +5335,63 @@ class LivePipeline:
                         )
                     )
 
-            corrected_arabic, live_references = self._apply_automatic_arabic(
-                segment.arabic_text, live_references
-            )
-            if corrected_arabic != segment.arabic_text:
+            if segment.source_status == "ready" and approved_reference is None:
+                # Once exposed as source-ready, background/retry discovery is
+                # metadata-only. It may style and cite the existing words but
+                # can never silently replace them with canonical Arabic.
+                corrected_arabic = segment.arabic_text
+            else:
+                corrected_arabic, live_references = self._apply_automatic_arabic(
+                    segment.arabic_text, live_references
+                )
+            automatic_source_changed = corrected_arabic != segment.arabic_text
+            source_became_ready = segment.source_status != "ready"
+            if automatic_source_changed or source_became_ready:
                 segment = self.store.update_segment(
                     segment.id,
+                    expected_processing_generation=processing_generation,
                     arabic_text=corrected_arabic,
                     references=live_references,
                     text_runs=self._text_runs(corrected_arabic, live_references),
+                    source_status="ready",
+                    source_ready_at=datetime.now(timezone.utc),
                 )
-                self.store.audit(
-                    segment.session_id,
-                    "reference.auto_applied",
-                    "pipeline",
-                    {
-                        "segment_id": str(segment.id),
-                        "references": [
-                            item.reference for item in live_references if item.accepted
-                        ],
-                    },
-                )
-                self.broker.publish(
-                    segment.session_id,
-                    "segment.revised",
-                    {"segment": segment.model_dump(mode="json")},
-                    segment_id=segment.id,
-                    revision=segment.revision,
-                )
+                if automatic_source_changed:
+                    self.store.audit(
+                        segment.session_id,
+                        "reference.auto_applied",
+                        "pipeline",
+                        {
+                            "segment_id": str(segment.id),
+                            "references": [
+                                item.reference
+                                for item in live_references
+                                if item.accepted
+                            ],
+                        },
+                    )
+                if source_became_ready:
+                    # This is the single presentation commit for the source.
+                    # Verification and automatic reference correction have
+                    # both settled; translation may now proceed without ever
+                    # clearing or independently rewriting the visible Arabic.
+                    self.broker.publish(
+                        segment.session_id,
+                        "segment.source_ready",
+                        {"segment": segment.model_dump(mode="json")},
+                        segment_id=segment.id,
+                        revision=segment.revision,
+                    )
+                elif automatic_source_changed:
+                    # A source that was already ready can change only through
+                    # a deliberate moderator/reference action.
+                    self.broker.publish(
+                        segment.session_id,
+                        "segment.revised",
+                        {"segment": segment.model_dump(mode="json")},
+                        segment_id=segment.id,
+                        revision=segment.revision,
+                    )
 
             requested_scope = set(
                 session.target_locales
@@ -3322,59 +5405,13 @@ class LivePipeline:
                 if not (moderator_translations or {}).get(locale)
             ]
             translation_source = segment.arabic_text
-            approved_replacements: dict[str, dict[str, str]] = {}
-            protected_references = [
-                item
-                for item in live_references
-                if (
-                    item.accepted
-                    or (
-                        item.kind == "quran"
-                        and item.display_verified
-                        and item.confidence >= 0.98
-                        and (item.translation_excerpt_confidence or 0) >= 0.98
-                    )
-                )
-                and item.start_char is not None
-                and item.end_char is not None
-                and all(
-                    item.canonical_translation_replacements.get(locale)
-                    or (
-                        normalize_arabic(item.detected_text or "")
-                        == normalize_arabic(item.canonical_arabic_text or "")
-                        and item.canonical_translations.get(locale)
-                    )
-                    for locale in requested_for_engine
-                )
-            ]
-            for index, item in enumerate(
-                sorted(
-                    protected_references,
-                    key=lambda reference: reference.start_char or 0,
-                    reverse=True,
-                ),
-                start=1,
-            ):
-                placeholder = f"REFERENCESPAN{index + len(approved_replacements)}"
-                start = item.start_char or 0
-                end = item.end_char or start
-                translation_source = (
-                    translation_source[:start] + placeholder + translation_source[end:]
-                )
-                approved_replacements[placeholder] = {
-                    locale: (
-                        item.canonical_translation_replacements.get(locale)
-                        or item.canonical_translations[locale]
-                    )
-                    for locale in requested_for_engine
-                }
-            translation_input, sacred_replacements = references.mask_exact_quran_spans(
-                translation_source
+            translation_input = translation_source
+            sacred_replacements = {}
+            # One reference decision, reused per language. Missing German
+            # reviewed text must not block available reviewed English text.
+            locale_sources = self._reference_translation_sources(
+                translation_source, live_references, requested_for_engine
             )
-            sacred_replacements = {
-                **sacred_replacements,
-                **approved_replacements,
-            }
             retained_translations = {
                 locale: text
                 for locale, text in segment.translations.items()
@@ -3408,6 +5445,7 @@ class LivePipeline:
                 if segment.stage != "translating":
                     segment = self.store.update_segment(
                         segment.id,
+                        expected_processing_generation=processing_generation,
                         stage="translating",
                         bundle_status="preparing",
                         review_deadline_at=None,
@@ -3430,41 +5468,56 @@ class LivePipeline:
                 translation_kwargs: dict[str, Any] = {
                     "usage_text": segment.arabic_text,
                 }
-                if "fallback_translations" in inspect.signature(
-                    translation_method
-                ).parameters:
-                    translation_kwargs["fallback_translations"] = (
-                        retained_translations
-                    )
-                if "recovery_drafts" in inspect.signature(
-                    translation_method
-                ).parameters:
+                parameters = inspect.signature(translation_method).parameters
+                if "locale_sources" in parameters:
+                    translation_kwargs["locale_sources"] = locale_sources
+                if "priority" in parameters:
+                    translation_kwargs["priority"] = 1 if early_translation_task is not None else 0
+                snapshot = segment.model_copy(update={"references": live_references, "text_runs": self._text_runs(segment.arabic_text, live_references)})
+                async def locale_ready(locale, text, provider, elapsed):
+                    if session.caption_delivery == "early":
+                        await self._output_locale_ready(snapshot, locale, text, provider, elapsed, status=self._output_status(snapshot))
+                if "on_locale_ready" in parameters:
+                    translation_kwargs["on_locale_ready"] = locale_ready
+                if (
+                    "fallback_translations"
+                    in inspect.signature(translation_method).parameters
+                ):
+                    translation_kwargs["fallback_translations"] = retained_translations
+                if (
+                    "recovery_drafts"
+                    in inspect.signature(translation_method).parameters
+                ):
                     translation_kwargs["recovery_drafts"] = {
                         locale: segment.translation_drafts[locale]
                         for locale in requested_for_engine
                         if segment.translation_drafts.get(locale)
                     }
-                if "recovery_warnings" in inspect.signature(
-                    translation_method
-                ).parameters:
+                if (
+                    "recovery_warnings"
+                    in inspect.signature(translation_method).parameters
+                ):
                     translation_kwargs["recovery_warnings"] = {
                         locale: segment.translation_warnings[locale]
                         for locale in requested_for_engine
                         if segment.translation_warnings.get(locale)
                     }
-                translation_task = asyncio.create_task(
-                    translation_method(
-                        translation_input,
-                        translation_session,
-                        previous,
-                        sacred_replacements,
-                        **translation_kwargs,
-                    )
-                )
-                result = await asyncio.gather(
-                    translation_task, return_exceptions=True
-                )
-                translation_result = result[0]
+                early_result = (await asyncio.gather(early_translation_task, return_exceptions=True))[0] if early_translation_task is not None else None
+                reusable = isinstance(early_result, TranslationBatchResult) and early_result.source_fingerprint == self._translation_fingerprint(segment.arabic_text, live_references, requested_for_engine)
+                if reusable:
+                    translation_result = early_result
+                    if isinstance(translation_result, TranslationBatchResult):
+                        for locale, text in translation_result.translations.items():
+                            await locale_ready(locale, text, translation_result.providers.get(locale, "local"), translation_result.latencies_ms.get(locale, 0))
+                else:
+                    translation_task = asyncio.create_task(translation_method(
+                        translation_input, translation_session, previous, sacred_replacements, **translation_kwargs,
+                    ))
+                    result = await asyncio.gather(translation_task, return_exceptions=True)
+                    translation_result = result[0]
+                current = self.store.segment(segment.id)
+                if current.processing_generation != processing_generation:
+                    return current
             else:
                 translation_result = TranslationBatchResult({}, {}, {}, {})
 
@@ -3503,6 +5556,8 @@ class LivePipeline:
                     decode_ms=generated.decode_ms,
                 )
 
+            current_for_review = self.store.segment(segment.id)
+            segment = segment.model_copy(update={"review_reasons": current_for_review.review_reasons})
             review_reasons = self._review_reasons(
                 session, segment, live_references, translation_result
             )
@@ -3544,7 +5599,12 @@ class LivePipeline:
                         whole_utterance_reference.canonical_translation_replacements.get(
                             locale
                         )
-                        or whole_utterance_reference.canonical_translations.get(locale)
+                        or (
+                            whole_utterance_reference.canonical_translations.get(locale)
+                            if normalize_arabic(whole_utterance_reference.detected_text or "")
+                            == normalize_arabic(whole_utterance_reference.canonical_arabic_text or "")
+                            else None
+                        )
                     )
                     if canonical:
                         translations[locale] = canonical
@@ -3590,6 +5650,8 @@ class LivePipeline:
                 translation_latencies.setdefault(locale, total_translation_latency)
             updated = self.store.update_segment(
                 segment.id,
+                expected_processing_generation=processing_generation,
+                ready_generation=processing_generation,
                 references=live_references,
                 text_runs=self._text_runs(segment.arabic_text, live_references),
                 translation_runs=self._translation_runs(translations, live_references),
@@ -3656,6 +5718,10 @@ class LivePipeline:
                     segment_id=updated.id,
                     revision=updated.revision,
                 )
+            if session.caption_delivery == "early":
+                for locale, text in translations.items():
+                    self.outputs.offer(updated, locale, text, status="reviewed" if translation_providers.get(locale) == "moderator" else self._output_status(updated),
+                                       translation_runs=updated.translation_runs.get(locale))
             if translations and (not early_locales or whole_utterance_reference):
                 self.broker.publish(
                     session.id,
@@ -3670,7 +5736,9 @@ class LivePipeline:
                 if not translations.get(locale)
             ]
             draft_locales = [
-                locale for locale in missing_translations if translation_drafts.get(locale)
+                locale
+                for locale in missing_translations
+                if translation_drafts.get(locale)
             ]
             if draft_locales:
                 self.broker.publish(
@@ -3780,8 +5848,9 @@ class LivePipeline:
         )
         temporary_edit_pause = "moderator_editing" in original.review_reasons
         explicitly_held = "moderator_hold" in original.review_reasons
-        self._cancel_auto_publish(segment_id)
         changes: dict[str, Any] = {
+            "processing_generation": original.processing_generation + 1,
+            "ready_generation": None,
             "published": False,
             "auto_publish_at": None,
             "review_deadline_at": None,
@@ -3793,26 +5862,24 @@ class LivePipeline:
             changes["arabic_text"] = normalized_arabic
         if arabic_changed:
             changes["stage"] = "final"
+            changes["source_status"] = "provisional"
+            changes["source_ready_at"] = None
             # A normal correction supersedes the uncertain ASR wording and gets
             # a fresh automatic review window after re-enrichment.  Only the
             # reviewer's explicit Hold survives the edit.
-            changes["review_reasons"] = (
-                ["moderator_hold"] if explicitly_held else []
-            )
+            changes["review_reasons"] = ["moderator_hold"] if explicitly_held else []
             changes["references"] = []
             changes["text_runs"] = []
             changes["translation_runs"] = {}
-            changes["asr_candidates"] = []
+            changes["asr_candidates"] = rebase_candidates(original.arabic_text, normalized_arabic or "", original.asr_candidates)
             changes["asr_uncertainty_reasons"] = []
-            changes["translation"] = None
-            changes["translations"] = {}
-            changes["translation_provider"] = None
-            changes["translation_providers"] = {}
+            changes["verification_status"] = "confirmed"
+            changes["verification_provider"] = "moderator"
+            # Keep the last readable text while the new Arabic is translated.
+            # ready_generation prevents stale wording from auto-publishing.
             changes["translation_errors"] = {}
             changes["translation_drafts"] = {}
             changes["translation_warnings"] = {}
-            changes["translation_latency_ms"] = None
-            changes["translation_latencies_ms"] = {}
         if changed_translations:
             revised_translations = {} if arabic_changed else dict(original.translations)
             revised_translations.update(changed_translations)
@@ -3867,9 +5934,7 @@ class LivePipeline:
                     if reason != "translation_unavailable"
                 ]
             revised_reasons = [
-                reason
-                for reason in revised_reasons
-                if reason != "moderator_editing"
+                reason for reason in revised_reasons if reason != "moderator_editing"
             ]
             changes["review_reasons"] = revised_reasons
             if not arabic_changed:
@@ -3909,13 +5974,23 @@ class LivePipeline:
                     changes["bundle_status"] = "held"
                     if explicitly_held:
                         changes["review_reasons"] = list(
-                            dict.fromkeys(
-                                [*revised_reasons, "moderator_hold"]
-                            )
+                            dict.fromkeys([*revised_reasons, "moderator_hold"])
                         )
-        updated = self.store.update_segment(
-            segment_id, expected_revision=expected_revision, **changes
-        )
+        async with self._publication_locks[original.session_id]:
+            async with self._segment_locks[segment_id]:
+                self._cancel_auto_publish(segment_id)
+                updated = self.store.update_segment(
+                    segment_id,
+                    expected_revision=expected_revision,
+                    require_mutable_session=True,
+                    **changes,
+                )
+                if not arabic_changed and original.ready_generation == original.processing_generation:
+                    updated = self.store.update_segment(
+                        updated.id,
+                        require_mutable_session=True,
+                        ready_generation=updated.processing_generation,
+                    )
         self.store.audit(
             updated.session_id,
             "segment.revised",
@@ -3925,11 +6000,14 @@ class LivePipeline:
         self.broker.publish(
             updated.session_id,
             "segment.revised",
-            {"segment": updated.model_dump(mode="json")},
+            {
+                "segment": updated.model_dump(mode="json"),
+                "origin": "moderator",
+            },
             segment_id=updated.id,
             revision=updated.revision,
         )
-        if arabic_changed:
+        if arabic_changed or original.ready_generation != original.processing_generation:
             task = asyncio.create_task(
                 self.enrich(
                     updated.id,
@@ -3943,6 +6021,10 @@ class LivePipeline:
             self._schedule_auto_publish(updated.id, resumed_deadline)
         elif publish_immediately:
             await self._flush_publication_queue(updated.session_id)
+        if not arabic_changed and original.ready_generation == original.processing_generation:
+            for locale, text in updated.translations.items():
+                self.outputs.offer(updated, locale, text, status="reviewed" if locale in changed_translations else self._output_status(updated),
+                                   translation_runs=updated.translation_runs.get(locale), manual=updated.published)
         return self.store.segment(updated.id)
 
     async def retry_translations(
@@ -3957,11 +6039,11 @@ class LivePipeline:
                 f"Expected revision {expected_revision}, found {segment.revision}"
             )
         session = self.store.session(segment.session_id)
-        if session.status == "ended":
-            raise RuntimeError("Translations cannot be retried after the session ends")
+        if session.status in {"ending", "ended"}:
+            raise RuntimeError("Translations cannot be retried while the session ends")
         if (
             segment.stage in {"final", "translating"}
-            or self._segment_locks[segment_id].locked()
+            or self._processing_locks[segment_id].locked()
         ):
             raise RuntimeError("This caption is already being translated")
         missing = [
@@ -3980,6 +6062,9 @@ class LivePipeline:
         updated = self.store.update_segment(
             segment.id,
             expected_revision=expected_revision,
+            require_mutable_session=True,
+            processing_generation=segment.processing_generation + 1,
+            ready_generation=None,
             stage="translating",
             bundle_status="preparing",
             auto_publish_at=None,
@@ -4066,6 +6151,11 @@ class LivePipeline:
             reasons.append(f"translation_{locale}_unavailable")
         updated = self.store.update_segment(
             segment_id,
+            expected_revision=current.revision,
+            expected_processing_generation=current.processing_generation,
+            require_mutable_session=True,
+            processing_generation=current.processing_generation + 1,
+            ready_generation=None,
             stage="review_required",
             bundle_status="held",
             auto_publish_at=None,
@@ -4231,8 +6321,10 @@ class LivePipeline:
             )
         if kind not in {"quran", "hadith"}:
             raise ValueError("kind must be quran or hadith")
-        if start_char < 0 or end_char <= start_char or end_char > len(
-            segment.arabic_text
+        if (
+            start_char < 0
+            or end_char <= start_char
+            or end_char > len(segment.arabic_text)
         ):
             raise ValueError("The selected Arabic range is no longer valid")
         selected_text = segment.arabic_text[start_char:end_char]
@@ -4273,9 +6365,7 @@ class LivePipeline:
                     ),
                     "start_char": absolute_start,
                     "end_char": absolute_end,
-                    "detected_text": segment.arabic_text[
-                        absolute_start:absolute_end
-                    ],
+                    "detected_text": segment.arabic_text[absolute_start:absolute_end],
                 }
             )
             candidates.append(candidate)
@@ -4323,7 +6413,9 @@ class LivePipeline:
         merged = sorted(
             [*retained, *resolved[:6]],
             key=lambda item: (
-                item.start_char if item.start_char is not None else len(segment.arabic_text),
+                item.start_char
+                if item.start_char is not None
+                else len(segment.arabic_text),
                 0 if item.kind == "quran" else 1,
                 -item.confidence,
             ),
@@ -4331,6 +6423,7 @@ class LivePipeline:
         updated = self.store.update_segment(
             segment.id,
             expected_revision=expected_revision,
+            require_mutable_session=True,
             references=merged,
             text_runs=self._text_runs(segment.arabic_text, merged),
             translation_runs=self._translation_runs(segment.translations, merged),
@@ -4429,6 +6522,9 @@ class LivePipeline:
             revised = self.store.update_segment(
                 segment_id,
                 expected_revision=expected_revision,
+                require_mutable_session=True,
+                processing_generation=segment.processing_generation + 1,
+                ready_generation=None,
                 arabic_text=" ".join(corrected_arabic.split()),
                 stage="translating",
                 bundle_status="preparing",
@@ -4537,6 +6633,9 @@ class LivePipeline:
             staged = self.store.update_segment(
                 segment_id,
                 expected_revision=expected_revision,
+                require_mutable_session=True,
+                processing_generation=segment.processing_generation + 1,
+                ready_generation=None,
                 stage="translating",
                 bundle_status="preparing",
                 auto_publish_at=None,
@@ -4617,6 +6716,9 @@ class LivePipeline:
         updated = self.store.update_segment(
             segment_id,
             expected_revision=expected_revision,
+            require_mutable_session=True,
+            processing_generation=segment.processing_generation + 1,
+            ready_generation=segment.processing_generation + 1,
             references=matches,
             text_runs=self._text_runs(segment.arabic_text, matches),
             translation=translations.get("en"),
@@ -4658,7 +6760,9 @@ class LivePipeline:
         canonical = match.canonical_arabic_text or match.excerpt or ""
         detected_norm = normalize_arabic(detected)
         canonical_norm = normalize_arabic(canonical)
-        aligned = LivePipeline._canonical_replacement(detected, canonical)
+        aligned = getattr(
+            match, "canonical_gap_replacement_text", None
+        ) or LivePipeline._canonical_replacement(detected, canonical)
         aligned_norm = normalize_arabic(aligned or "")
         span_similarity = (
             SequenceMatcher(None, detected_norm, aligned_norm).ratio()
@@ -4721,6 +6825,12 @@ class LivePipeline:
             translation_excerpt_confidence=getattr(
                 match, "translation_excerpt_confidence", None
             ),
+            canonical_gap_recovery=bool(
+                getattr(match, "canonical_gap_recovery", False)
+            ),
+            canonical_gap_token_count=int(
+                getattr(match, "canonical_gap_token_count", 0) or 0
+            ),
         )
 
     @staticmethod
@@ -4771,6 +6881,7 @@ class LivePipeline:
         for group in grouped.values():
             group.sort(
                 key=lambda item: (
+                    item.canonical_gap_recovery,
                     bool(item.canonical_translation_replacements),
                     item.source_name.startswith("HadeethEnc reviewed"),
                     item.source_name.startswith("Reviewed corpus · "),
@@ -4810,9 +6921,7 @@ class LivePipeline:
                         for index in range(
                             len(canonical_tokens) - len(replacement_tokens) + 1
                         )
-                        if canonical_tokens[
-                            index : index + len(replacement_tokens)
-                        ]
+                        if canonical_tokens[index : index + len(replacement_tokens)]
                         == replacement_tokens
                     ),
                     None,
@@ -4851,9 +6960,7 @@ class LivePipeline:
                     extended_canonical = primary.canonical_arabic_text[
                         canonical_start:canonical_end
                     ]
-                    extended_detected = text[
-                        primary.start_char : next_source.end()
-                    ]
+                    extended_detected = text[primary.start_char : next_source.end()]
                     detected_tokens = normalize_arabic(extended_detected).split()
                     expected_tokens = normalize_arabic(extended_canonical).split()
                     if (
@@ -4862,7 +6969,10 @@ class LivePipeline:
                         and detected_tokens[-1] != expected_tokens[-1]
                     ):
                         excerpts = dict(primary.canonical_translation_replacements)
-                        for locale, translation in primary.canonical_translations.items():
+                        for (
+                            locale,
+                            translation,
+                        ) in primary.canonical_translations.items():
                             excerpt = references._proportional_clause_excerpt(
                                 extended_canonical,
                                 primary.canonical_arabic_text,
@@ -4892,12 +7002,15 @@ class LivePipeline:
                 for item in group
                 if item.status == "verified"
                 and item.confidence >= 0.96
-                and SequenceMatcher(
-                    None,
-                    normalize_arabic(item.detected_text or ""),
-                    normalize_arabic(item.canonical_replacement_text or ""),
-                ).ratio()
-                >= 0.96
+                and (
+                    item.canonical_gap_recovery
+                    or SequenceMatcher(
+                        None,
+                        normalize_arabic(item.detected_text or ""),
+                        normalize_arabic(item.canonical_replacement_text or ""),
+                    ).ratio()
+                    >= 0.96
+                )
             ]
             exact_evidence = max(
                 evidence_candidates,
@@ -5080,6 +7193,13 @@ class LivePipeline:
                     and not generic
                     and (
                         (
+                            primary.canonical_gap_recovery
+                            and 1 <= primary.canonical_gap_token_count <= 4
+                            and token_count >= 10
+                            and distinct_count >= 6
+                            and bool(primary.canonical_replacement_text)
+                        )
+                        or (
                             token_count >= 8
                             and distinct_count >= 6
                             and similarity >= 0.96
@@ -5128,6 +7248,7 @@ class LivePipeline:
             resolved,
             key=lambda item: (
                 0 if item.kind == "quran" else 1,
+                0 if item.canonical_gap_recovery else 1,
                 -len(normalize_arabic(item.detected_text or "").split()),
                 -item.confidence,
                 item.start_char if item.start_char is not None else len(text),
@@ -5377,7 +7498,7 @@ class LivePipeline:
         translation_result: Any,
     ) -> list[str]:
         reasons: list[str] = [
-            reason for reason in segment.review_reasons if reason == "moderator_hold"
+            reason for reason in segment.review_reasons if reason in {"moderator_hold", "moderator_editing"}
         ]
         reasons.extend(segment.asr_uncertainty_reasons)
         if session.review_policy == "review_all":
@@ -5414,6 +7535,7 @@ class LiveAudioStream:
     class Packet:
         seq: int
         pcm: bytearray
+        start_sample: int
         dropped: bool = False
 
     def __init__(
@@ -5422,11 +7544,18 @@ class LiveAudioStream:
         pipeline: LivePipeline,
         broker: LiveEventBroker,
         factory: SpeechProviderFactory,
+        *,
+        capture_generation: int = 1,
+        timeline_origin_seconds: float = 0.0,
     ) -> None:
         self.session = session
         self.pipeline = pipeline
         self.broker = broker
         self.factory = factory
+        self.capture_generation = capture_generation
+        self.connection_generation = 0
+        self.timeline_origin_seconds = max(0.0, timeline_origin_seconds)
+        self._engine_time_offset = self.timeline_origin_seconds
         self.engine = None
         self.ring: deque[LiveAudioStream.Packet] = deque()
         self._ring_bytes = 0
@@ -5441,6 +7570,7 @@ class LiveAudioStream:
         self._worker: asyncio.Task | None = None
         self._processing_seq: int | None = None
         self._accepting = True
+        self._retired = False
         self.last_seq: int | None = None
         self._reorder: dict[int, bytearray] = {}
         self._packet_lock = asyncio.Lock()
@@ -5449,12 +7579,14 @@ class LiveAudioStream:
         self.reorder_wait_seconds = 0.25
         self._degraded_reasons: set[str] = set()
         self._overflow_reported = False
+        self._last_capture_progress_at = 0.0
         self._accepted_bytes = 0
         self._committed_bytes = 0
         self._dropped_bytes = 0
         self._committed_seq: int | None = None
-        self._accepted_packet_bytes: dict[int, int] = {}
-        self._committed_packets: set[int] = set()
+        self._recovery_requested = False
+        self._recovery_attempts = 0
+        self._recovery_using_backup = False
 
     @property
     def buffered_seconds(self) -> float:
@@ -5474,7 +7606,15 @@ class LiveAudioStream:
             "coverage_ratio": min(1.0, coverage),
             "last_accepted_seq": self.last_seq,
             "last_committed_seq": self._committed_seq,
+            "capture_generation": self.capture_generation,
+            "timeline_end_seconds": self.timeline_end_seconds,
         }
+
+    @property
+    def timeline_end_seconds(self) -> float:
+        return self.timeline_origin_seconds + (
+            self._accepted_bytes / self.bytes_per_second
+        )
 
     async def start(self) -> None:
         callbacks = SpeechSessionCallbacks(
@@ -5487,6 +7627,8 @@ class LiveAudioStream:
             on_speech_ended=self._speech_ended,
             on_pause_candidate=self._pause_candidate,
             on_final_audio=self._final_audio,
+            on_handoff_state=self._handoff_state,
+            on_capture_progress=self._capture_progress,
         )
         self.engine = await self.factory.create(self.session, callbacks)
         self._worker = asyncio.create_task(self._run())
@@ -5523,10 +7665,20 @@ class LiveAudioStream:
 
     def _accept_packet_locked(self, seq: int, pcm: bytes | bytearray) -> None:
         self.last_seq = seq
-        packet = self.Packet(seq=seq, pcm=bytearray(pcm))
+        packet = self.Packet(
+            seq=seq,
+            pcm=bytearray(pcm),
+            start_sample=(
+                round(self.timeline_origin_seconds * 16_000) + self._accepted_bytes // 2
+            ),
+        )
         self._accepted_bytes += len(packet.pcm)
-        self._accepted_packet_bytes[seq] = len(packet.pcm)
-        self.pipeline.retain_stream_audio(self.session.id, bytes(packet.pcm))
+        self.pipeline.retain_stream_audio(
+            self.session.id,
+            self.capture_generation,
+            bytes(packet.pcm),
+            origin_seconds=self.timeline_origin_seconds,
+        )
         self.ring.append(packet)
         self._ring_bytes += len(packet.pcm)
         self._queued_bytes += len(packet.pcm)
@@ -5619,7 +7771,29 @@ class LiveAudioStream:
             await self.engine.close()
             self.engine = None
         self._clear_ring()
-        self.pipeline.release_stream_audio(self.session.id)
+        self.pipeline.release_stream_audio(
+            self.session.id,
+            self.capture_generation,
+        )
+
+    def retire(self) -> None:
+        """Fence a taken-over stream's live callbacks while its final drains."""
+
+        self._retired = True
+        self._accepting = False
+
+    async def request_acoustic_checkpoint(self) -> None:
+        if self._retired or self.engine is None:
+            return
+        checkpoint = getattr(self.engine, "request_checkpoint", None)
+        if checkpoint is not None:
+            await checkpoint()
+
+    def request_recovery(self) -> None:
+        # The worker owns engine replacement. Never race a concurrent push or
+        # throw away browser packets by replacing the engine from an API task.
+        self._recovery_requested = True
+        self._recovery_attempts = max(2, self._recovery_attempts)
 
     async def _run(self) -> None:
         while True:
@@ -5632,24 +7806,33 @@ class LiveAudioStream:
                     continue
                 self._processing_seq = packet.seq
                 self._queued_bytes = max(0, self._queued_bytes - len(packet.pcm))
+                if self._recovery_requested or self.engine is None:
+                    if await self._restart_and_replay():
+                        self._recovery_requested = False
+                    else:
+                        await asyncio.sleep(min(3.0, 0.5 * self._recovery_attempts))
+                    continue  # replay already includes this retained packet
                 await self.engine.push(bytes(packet.pcm), packet.seq)
                 self._record_committed(packet.seq, len(packet.pcm))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 await self._degraded(f"speech_engine:{type(exc).__name__}")
-                await self._restart_and_replay()
+                if not await self._restart_and_replay():
+                    await asyncio.sleep(min(3.0, 0.5 * self._recovery_attempts))
             finally:
                 self._processing_seq = None
                 self._queue.task_done()
 
-    async def _restart_and_replay(self) -> None:
+    async def _restart_and_replay(self) -> bool:
         replay_through = self._processing_seq
+        self._recovery_attempts += 1
         previous = self.engine
         self.engine = None
         if previous is not None:
             try:
-                await previous.close()
+                abort = getattr(previous, "abort_for_replay", previous.close)
+                await abort()
             except Exception:
                 pass
         try:
@@ -5663,33 +7846,71 @@ class LiveAudioStream:
                 on_speech_ended=self._speech_ended,
                 on_pause_candidate=self._pause_candidate,
                 on_final_audio=self._final_audio,
+                on_handoff_state=self._handoff_state,
+                on_capture_progress=self._capture_progress,
             )
-            replacement = await self.factory.create(self.session, callbacks)
+            # Repeated Nemotron recovery failures must not strand a live
+            # venue. The installed local recovery adapter can carry capture
+            # while Cohere continues verifying the audio checkpoints.
+            use_backup = self._recovery_using_backup or self._recovery_attempts >= 3
+            recovery_session = self.session.model_copy(update={"asr_engine": "whisperkit"}) if use_backup else self.session
+            replacement = await self.factory.create(recovery_session, callbacks)
             self.engine = replacement
             retained = [
-                (packet.seq, bytes(packet.pcm))
+                (packet.seq, bytes(packet.pcm), packet.start_sample)
                 for packet in self.ring
                 if not packet.dropped
                 and packet.pcm
                 and replay_through is not None
                 and packet.seq <= replay_through
             ]
-            for seq, pcm in retained:
+            if retained:
+                self._engine_time_offset = retained[0][2] / 16_000
+                # A cancelled checkpoint may already have consumed the
+                # continuous verification copy. Rebuild that copy from the
+                # same retained packet interval, with its absolute origin.
+                self.pipeline.release_stream_audio(self.session.id, self.capture_generation)
+                for key in list(self.pipeline._pending_final_audio):
+                    if key[0] == self.session.id:
+                        self.pipeline.release_final_audio(*key)
+                for accepted in self.ring:
+                    if accepted.dropped or not accepted.pcm:
+                        continue
+                    self.pipeline.retain_stream_audio(self.session.id, self.capture_generation, bytes(accepted.pcm),
+                        origin_seconds=self._engine_time_offset)
+                draft = self.pipeline.store.live_draft(self.session.id)
+                if draft is not None:
+                    # Keep completed words; live hypotheses from the aborted
+                    # decoder are replaced by replay, not appended alongside it.
+                    self.pipeline.store.save_live_draft(draft.model_copy(update={
+                        "active_utterances": {}, "active_revisions": {}, "committed_prefixes": {},
+                    }), expected_revision=draft.revision)
+            else:
+                self._engine_time_offset = self.timeline_end_seconds
+            for seq, pcm, _start_sample in retained:
                 await replacement.push(pcm, seq)
                 self._record_committed(seq, len(pcm))
             await self._recovered("speech_engine")
+            await self._recovered("local_asr", force=True)
+            await self._recovered("local_asr_stream", force=True)
+            if use_backup:
+                self._recovery_using_backup = True
+                self.broker.publish(self.session.id, "pipeline.recovered", {
+                    "component": "speech_engine", "message": "Local backup transcription active",
+                }, audience_visible=True)
+            self._recovery_attempts = 0
+            return True
         except Exception as exc:
+            self.engine = None
             await self._degraded(f"speech_engine:restart:{type(exc).__name__}")
+            return False
 
     def _record_committed(self, seq: int, byte_count: int) -> None:
         """Account each accepted packet once, including successful replay."""
-        if seq in self._committed_packets:
+        if self._committed_seq is not None and seq <= self._committed_seq:
             return
-        self._committed_packets.add(seq)
-        self._committed_bytes += self._accepted_packet_bytes.get(seq, byte_count)
-        self._committed_seq = (
-            seq if self._committed_seq is None else max(self._committed_seq, seq)
-        )
+        self._committed_bytes += byte_count
+        self._committed_seq = seq
 
     def _report_overflow(self, dropped_bytes: int) -> None:
         self._dropped_bytes += max(0, dropped_bytes)
@@ -5722,9 +7943,12 @@ class LiveAudioStream:
         self._ring_bytes = max(0, self._ring_bytes)
 
     async def _hypothesis(self, hypothesis: EngineHypothesis) -> None:
+        if self._retired and not hypothesis.final:
+            return
         # Provider clients already reject known silence/noise annotations, but
         # keep this delivery-boundary guard so no future adapter can publish a
         # model control token as spoken Arabic.
+        hypothesis = self._map_hypothesis_timeline(hypothesis)
         raw_text = hypothesis.text
         hypothesis.text = sanitize_asr_transcript(hypothesis.text)
         if hypothesis.final and hypothesis.text != " ".join(raw_text.split()):
@@ -5744,14 +7968,25 @@ class LiveAudioStream:
             if sanitize_asr_transcript(candidate.text)
         ]
         if is_non_speech_transcript(hypothesis.text):
+            self.pipeline.release_final_audio(
+                self.session.id,
+                hypothesis.utterance_id,
+            )
             return
         if hypothesis.final:
+            hypothesis = await self.pipeline.verify_acoustic_checkpoint(self.session.id, hypothesis)
             await self.pipeline.final(
                 self.session.id,
                 hypothesis,
                 wait_for_continuation=True,
             )
             self._overflow_reported = False
+            completed_sample = round(hypothesis.end_seconds * 16_000)
+            while (self.ring and self._committed_seq is not None and self.ring[0].seq <= self._committed_seq
+                   and self.ring[0].start_sample + len(self.ring[0].pcm) // 2 <= completed_sample):
+                packet = self.ring.popleft()
+                self._ring_bytes -= len(packet.pcm)
+                self._erase(packet.pcm)
         else:
             await self.pipeline.partial(self.session.id, hypothesis)
 
@@ -5760,19 +7995,54 @@ class LiveAudioStream:
         hypothesis: EngineHypothesis,
         pcm: bytes,
     ) -> None:
-        await self.pipeline.retain_final_audio(self.session.id, hypothesis, pcm)
+        await self.pipeline.retain_final_audio(
+            self.session.id,
+            self._map_hypothesis_timeline(hypothesis),
+            pcm,
+        )
+
+    def _map_hypothesis_timeline(
+        self,
+        hypothesis: EngineHypothesis,
+    ) -> EngineHypothesis:
+        if hypothesis.capture_generation == self.capture_generation:
+            return hypothesis
+        offset = self._engine_time_offset
+        return hypothesis.model_copy(
+            update={
+                "capture_generation": self.capture_generation,
+                "start_seconds": max(0.0, hypothesis.start_seconds + offset),
+                "end_seconds": max(0.0, hypothesis.end_seconds + offset),
+                "stable_tokens": [
+                    token.model_copy(
+                        update={
+                            "start_seconds": max(0.0, token.start_seconds + offset),
+                            "end_seconds": max(0.0, token.end_seconds + offset),
+                        }
+                    )
+                    for token in hypothesis.stable_tokens
+                ],
+            }
+        )
 
     async def _speech_started(self, started_at: float) -> None:
-        await self.pipeline.speech_started(self.session.id, started_at)
+        if self._retired:
+            return
+        await self.pipeline.speech_started(
+            self.session.id,
+            started_at + self._engine_time_offset,
+        )
 
     async def _speech_ended(
         self,
         ended_at: float,
         reason: str,
     ) -> None:
+        if self._retired:
+            return
         await self.pipeline.speech_ended(
             self.session.id,
-            ended_at,
+            ended_at + self._engine_time_offset,
             reason,
         )
 
@@ -5781,10 +8051,39 @@ class LiveAudioStream:
         start_seconds: float,
         end_seconds: float,
     ) -> None:
+        if self._retired:
+            return
         await self.pipeline.pause_candidate(
             self.session.id,
-            start_seconds,
-            end_seconds,
+            start_seconds + self._engine_time_offset,
+            end_seconds + self._engine_time_offset,
+        )
+
+    async def _handoff_state(self, pending: bool) -> None:
+        if self._retired:
+            return
+        await self.pipeline.acoustic_handoff_state(self.session.id, pending)
+
+    async def _capture_progress(
+        self,
+        audio_milliseconds: int,
+        handoff_pending: bool,
+    ) -> None:
+        if self._retired:
+            return
+        now = time.monotonic()
+        if now - self._last_capture_progress_at < 0.75:
+            return
+        self._last_capture_progress_at = now
+        self.broker.publish(
+            self.session.id,
+            "asr.progress",
+            {
+                "audio_milliseconds": audio_milliseconds,
+                "status": (
+                    "resolving_boundary" if handoff_pending else "receiving_audio"
+                ),
+            },
         )
 
     async def _audio_finalized(self, through_seq: int | None) -> None:
@@ -5792,6 +8091,8 @@ class LiveAudioStream:
         self._overflow_reported = False
 
     async def _audio_gap(self, reason: str, dropped_bytes: int) -> None:
+        if self._retired:
+            return
         self.pipeline.mark_audio_gap(self.session.id)
         event = self.broker.publish(
             self.session.id,
@@ -5805,6 +8106,22 @@ class LiveAudioStream:
         asyncio.create_task(self.pipeline.relay.publish(event.model_dump(mode="json")))
 
     async def _degraded(self, reason: str) -> None:
+        if self._retired:
+            return
+        # Errors raised inside the provider's ordered final worker do not
+        # escape ``engine.push``. Treat failures that invalidate stream
+        # ownership as recovery requests so the next already-buffered packet
+        # replaces the decoder and replays retained PCM automatically.
+        fatal_asr_failure = (
+            reason.startswith("asr_final:")
+            or reason.startswith("asr_final_queue:drain_timeout")
+            or reason.startswith("local_asr_stream:")
+            or reason.startswith("local_asr_empty_final:")
+            or reason.startswith("local_asr_overlap_only_final:unresolved")
+            or reason.startswith("speech_engine:")
+        )
+        if fatal_asr_failure:
+            self._recovery_requested = True
         if reason not in self._degraded_reasons:
             self._degraded_reasons.add(reason)
             event = self.broker.publish(
@@ -5822,6 +8139,8 @@ class LiveAudioStream:
             )
 
     async def _recovered(self, component: str, *, force: bool = False) -> None:
+        if self._retired:
+            return
         resolved = {
             reason
             for reason in self._degraded_reasons
@@ -5829,6 +8148,23 @@ class LiveAudioStream:
         }
         if resolved:
             self._degraded_reasons.difference_update(resolved)
+        if component == "speech_engine":
+            # A replaced decoder resolves the internal failure names which
+            # caused replacement as well as the public umbrella component.
+            recovered_prefixes = (
+                "asr_final:",
+                "asr_final_queue:",
+                "local_asr_stream:",
+                "local_asr_empty_final:",
+                "local_asr_overlap_only_final:",
+            )
+            recovered_internal = {
+                reason
+                for reason in self._degraded_reasons
+                if reason.startswith(recovered_prefixes)
+            }
+            resolved.update(recovered_internal)
+            self._degraded_reasons.difference_update(recovered_internal)
         if resolved or force:
             event = self.broker.publish(
                 self.session.id,
@@ -5856,6 +8192,7 @@ class ActiveAudioLease:
     owner_label: str
     stream: LiveAudioStream
     generation: int
+    connection_generation: int
     expiry_task: asyncio.Task | None = None
 
 
@@ -5887,15 +8224,48 @@ class LiveRuntime:
             self.relay,
             adaptive_finalizer=self.cohere_asr,
         )
+        self.pipeline.acoustic_checkpoint_request = self.request_acoustic_checkpoint
         self._active_audio: dict[UUID, ActiveAudioLease] = {}
         self._audio_lock = asyncio.Lock()
         self._capture_generation = 0
+        self._connection_generation = 0
+        self._session_audio_seconds: dict[UUID, float] = {}
+        self._ending_sessions: set[UUID] = set()
         self._model_warm_tasks: dict[UUID, asyncio.Task[bool]] = {}
+
+    async def request_acoustic_checkpoint(self, session_id: UUID) -> None:
+        async with self._audio_lock:
+            lease = self._active_audio.get(session_id)
+            stream = lease.stream if lease is not None else None
+        if stream is not None:
+            await stream.request_acoustic_checkpoint()
+
+    async def recover_capture(self, session_id: UUID) -> None:
+        async with self._audio_lock:
+            if self.store.session(session_id).status != "live" or session_id in self._ending_sessions:
+                raise RuntimeError("Start capture before recovering transcription")
+            lease = self._active_audio.get(session_id)
+            if lease is None:
+                raise RuntimeError("No capture is connected; press Go live to reconnect")
+            lease.stream.request_recovery()
+        self.broker.publish(session_id, "pipeline.degraded", {
+            "component": "speech_engine", "reason": "speech_engine:recovering",
+        }, audience_visible=True)
 
     async def reconcile_pipeline_state(self) -> None:
         """Close stale transient ASR incidents after an edge restart."""
+        ending_sessions = [
+            session for session in self.store.sessions() if session.status == "ending"
+        ]
+        for session in ending_sessions:
+            self._ending_sessions.add(session.id)
+            await self.pipeline.drain(session.id, timeout=0.1)
+            await self.release_session_models(session)
+            await self.finish_ending(session.id)
         active_sessions = [
-            session for session in self.store.sessions() if session.status != "ended"
+            session
+            for session in self.store.sessions()
+            if session.status not in {"ending", "ended"}
         ]
         if not active_sessions:
             return
@@ -5993,8 +8363,62 @@ class LiveRuntime:
             await self.local_asr.stop_recovery()
 
     async def shutdown(self) -> None:
+        for session in self.store.sessions():
+            await self.stop_session_audio(session.id)
+            self.pipeline.clear_session_transient(session.id)
         await self.cohere_asr.stop()
         await self.local_asr.stop_recovery()
+
+    async def begin_ending(self, session_id: UUID) -> LiveSession:
+        """Fence new work before any capture/model teardown begins."""
+
+        async with self._audio_lock:
+            session = self.store.session(session_id)
+            if session.status == "ended":
+                return session
+            if session.status == "ending":
+                raise RuntimeError("This session is already ending")
+            self._ending_sessions.add(session_id)
+            for segment in self.store.segments(session_id):
+                self.pipeline._cancel_auto_publish(segment.id)
+            return self.store.set_session_status(session_id, "ending")
+
+    async def finish_ending(self, session_id: UUID) -> LiveSession:
+        session = self.store.set_session_status(session_id, "ended")
+        self.pipeline.clear_session_transient(session_id)
+        self._session_audio_seconds.pop(session_id, None)
+        self._ending_sessions.discard(session_id)
+        return session
+
+    async def delete_ended_session(self, session_id: UUID) -> None:
+        """Delete only after every runtime owner has released the session."""
+
+        async with self._audio_lock:
+            session = self.store.session(session_id)
+            if session.status != "ended":
+                raise RuntimeError("End the session before deleting it")
+            if session_id in self._active_audio:
+                raise RuntimeError("Audio capture is still active")
+            active_model_tasks = [
+                task
+                for task in self.pipeline._enrichment_tasks
+                if self.pipeline._task_sessions.get(task) == session_id
+                and not task.done()
+            ]
+            if active_model_tasks:
+                raise RuntimeError("Session processing is still shutting down")
+            segment_ids = {segment.id for segment in self.store.segments(session_id)}
+            reference_tasks = [
+                task
+                for task, segment_id in self.pipeline._background_reference_segments.items()
+                if segment_id in segment_ids and not task.done()
+            ]
+            for task in reference_tasks:
+                task.cancel()
+            if reference_tasks:
+                await asyncio.gather(*reference_tasks, return_exceptions=True)
+            self.pipeline.clear_session_transient(session_id)
+            self.store.delete_session(session_id)
 
     async def select_engines(self, body: LiveSessionCreate) -> tuple[str, str]:
         nemotron_asr, local_asr, cohere_asr = await asyncio.gather(
@@ -6053,10 +8477,9 @@ class LiveRuntime:
             )
         if not nemotron_asr["available"] and not local_asr["available"]:
             warnings.append("No speech engine is available")
-        elif (
-            not cohere_asr.get("configured")
-            and cohere_asr.get("device_check", {}).get("valid")
-        ):
+        elif not cohere_asr.get("configured") and cohere_asr.get(
+            "device_check", {}
+        ).get("valid"):
             warnings.append(
                 "Accuracy specialist unavailable · Nemotron result remains active"
             )
@@ -6094,29 +8517,67 @@ class LiveRuntime:
     ) -> LiveAudioStream:
         previous: ActiveAudioLease | None = None
         async with self._audio_lock:
+            if session.id in self._ending_sessions or session.status in {
+                "ending",
+                "ended",
+            }:
+                raise RuntimeError("This session is ending or has ended")
             current = self._active_audio.get(session.id)
             if current and current.capture_id == capture_id:
                 if current.expiry_task is not None:
                     current.expiry_task.cancel()
                     current.expiry_task = None
+                self._connection_generation += 1
+                current.connection_generation = self._connection_generation
+                current.stream.connection_generation = current.connection_generation
                 return current.stream
             if current and not takeover:
                 raise CaptureConflict(current.owner_label)
             if current:
                 previous = current
+            self._capture_generation += 1
+            origin = max(
+                self._session_audio_seconds.get(session.id, 0.0),
+                session.audio_sample_cursor / 16_000,
+                current.stream.timeline_end_seconds if current is not None else 0.0,
+                max(
+                    (
+                        segment.end_seconds
+                        for segment in self.store.segments(session.id)
+                    ),
+                    default=0.0,
+                ),
+            )
             stream = LiveAudioStream(
-                session, self.pipeline, self.broker, self.speech_factory
+                session,
+                self.pipeline,
+                self.broker,
+                self.speech_factory,
+                capture_generation=self._capture_generation,
+                timeline_origin_seconds=origin,
             )
             await stream.start()
-            self._capture_generation += 1
+            if previous is not None:
+                previous.stream.retire()
+            self._connection_generation += 1
+            stream.connection_generation = self._connection_generation
             lease = ActiveAudioLease(
                 capture_id=capture_id,
                 owner_label=owner_label[:80],
                 stream=stream,
                 generation=self._capture_generation,
+                connection_generation=self._connection_generation,
             )
             self._active_audio[session.id] = lease
         if previous is not None:
+            self._session_audio_seconds[session.id] = max(
+                self._session_audio_seconds.get(session.id, 0.0),
+                previous.stream.timeline_end_seconds,
+            )
+            self.store.set_audio_sample_cursor(
+                session.id,
+                round(self._session_audio_seconds[session.id] * 16_000),
+            )
             asyncio.create_task(previous.stream.close(drain=False))
             self.broker.publish(
                 session.id,
@@ -6139,10 +8600,17 @@ class LiveRuntime:
         session_id: UUID,
         capture_id: str,
         stream: LiveAudioStream,
+        connection_generation: int | None = None,
     ) -> bool:
         current = self._active_audio.get(session_id)
         return bool(
-            current and current.capture_id == capture_id and current.stream is stream
+            current
+            and current.capture_id == capture_id
+            and current.stream is stream
+            and (
+                connection_generation is None
+                or current.connection_generation == connection_generation
+            )
         )
 
     async def close_audio(
@@ -6151,10 +8619,18 @@ class LiveRuntime:
         capture_id: str,
         *,
         stopped: bool,
+        connection_generation: int | None = None,
     ) -> None:
         async with self._audio_lock:
             current = self._active_audio.get(session_id)
-            if current is None or current.capture_id != capture_id:
+            if (
+                current is None
+                or current.capture_id != capture_id
+                or (
+                    connection_generation is not None
+                    and current.connection_generation != connection_generation
+                )
+            ):
                 return
             if stopped:
                 self._active_audio.pop(session_id, None)
@@ -6166,9 +8642,18 @@ class LiveRuntime:
                         session_id,
                         capture_id,
                         current.generation,
+                        current.connection_generation,
                     )
                 )
                 return
+            self._session_audio_seconds[session_id] = max(
+                self._session_audio_seconds.get(session_id, 0.0),
+                current.stream.timeline_end_seconds,
+            )
+            self.store.set_audio_sample_cursor(
+                session_id,
+                round(self._session_audio_seconds[session_id] * 16_000),
+            )
         await current.stream.close()
 
     async def stop_session_audio(self, session_id: UUID) -> None:
@@ -6176,6 +8661,15 @@ class LiveRuntime:
             current = self._active_audio.pop(session_id, None)
             if current and current.expiry_task is not None:
                 current.expiry_task.cancel()
+            if current is not None:
+                self._session_audio_seconds[session_id] = max(
+                    self._session_audio_seconds.get(session_id, 0.0),
+                    current.stream.timeline_end_seconds,
+                )
+                self.store.set_audio_sample_cursor(
+                    session_id,
+                    round(self._session_audio_seconds[session_id] * 16_000),
+                )
         if current is not None:
             await current.stream.close()
 
@@ -6184,6 +8678,7 @@ class LiveRuntime:
         session_id: UUID,
         capture_id: str,
         generation: int,
+        connection_generation: int,
     ) -> None:
         await asyncio.sleep(6)
         stream: LiveAudioStream | None = None
@@ -6193,9 +8688,18 @@ class LiveRuntime:
                 current
                 and current.capture_id == capture_id
                 and current.generation == generation
+                and current.connection_generation == connection_generation
             ):
                 self._active_audio.pop(session_id, None)
                 stream = current.stream
+                self._session_audio_seconds[session_id] = max(
+                    self._session_audio_seconds.get(session_id, 0.0),
+                    stream.timeline_end_seconds,
+                )
+                self.store.set_audio_sample_cursor(
+                    session_id,
+                    round(self._session_audio_seconds[session_id] * 16_000),
+                )
         if stream is not None:
             await stream.close()
 

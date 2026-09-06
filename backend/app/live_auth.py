@@ -120,5 +120,13 @@ class LiveAuth:
         payload = self._verify(token or "", "audience")
         return bool(payload and payload.get("session_id") == str(session_id))
 
+    def issue_output(self, session_id: UUID, version: int) -> str:
+        return self._sign({"kind": "output", "session_id": str(session_id),
+                           "version": version, "exp": int(time.time()) + 24 * 60 * 60})
+
+    def output_allowed(self, token: str | None, session_id: UUID, version: int) -> bool:
+        payload = self._verify(token or "", "output")
+        return bool(payload and payload.get("session_id") == str(session_id) and payload.get("version") == version)
+
 
 live_auth = LiveAuth()

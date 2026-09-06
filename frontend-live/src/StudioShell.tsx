@@ -14,6 +14,7 @@ type IconName =
   | "close"
   | "history"
   | "live"
+  | "play"
   | "review"
   | "settings"
   | "warning";
@@ -52,6 +53,7 @@ export function Icon({ name }: { name: IconName }) {
         <circle cx="12" cy="12" r="2" />
       </>
     ),
+    play: <path d="m8 5 11 7-11 7V5Z" />,
     review: (
       <>
         <path d="M9 11 12 14 22 4" />
@@ -161,13 +163,13 @@ export function StudioHeader({
             <span>{t("Advanced")}</span>
           </button>
           <button
-            aria-label={t("Audience")}
+            aria-label={t("Outputs")}
             className="header-action"
             onClick={onAudience}
             type="button"
           >
             <Icon name="audience" />
-            <span>{t("Audience")}</span>
+            <span>{t("Outputs")}</span>
           </button>
         </div>
       </div>

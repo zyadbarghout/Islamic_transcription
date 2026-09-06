@@ -1,6 +1,17 @@
 export type LiveMode = "local_only";
 export type AsrEngine = "adaptive" | "nemotron" | "whisperkit" | "cohere_arabic";
 export type InputProfile = "line" | "microphone";
+export type CaptureSource = "device" | "video_url";
+
+export interface MediaSourceInfo {
+  id: string;
+  title: string;
+  duration_seconds: number | null;
+  uploader: string | null;
+  webpage_url: string;
+  extractor: string | null;
+  content_url: string;
+}
 export type ReviewPolicy = "fast_safe_auto" | "review_all";
 export type TargetLocale = "en" | "de";
 
@@ -16,8 +27,11 @@ export interface LiveSession {
   input_profile: InputProfile;
   review_policy: ReviewPolicy;
   auto_publish_delay_seconds: number;
+  caption_delivery?: "early" | "verified";
+  output_paused?: boolean;
+  audio_sample_cursor: number;
   phrase_hints: string[];
-  status: "preflight" | "live" | "ended";
+  status: "preflight" | "live" | "ending" | "ended";
   selected_asr: string;
   selected_translation: string;
   created_at: string;
@@ -61,6 +75,33 @@ export interface CaptionTextRun {
   reference_id?: string | null;
 }
 
+export interface CaptionOutput {
+  session_id: string;
+  segment_id: string;
+  semantic_sequence: number;
+  locale: TargetLocale;
+  revision: number;
+  source_version: string;
+  status: "provisional" | "verified" | "reviewed" | "unverified";
+  arabic_text: string;
+  text: string;
+  text_runs: CaptionTextRun[];
+  translation_runs: CaptionTextRun[];
+  references: LiveReference[];
+  start_seconds: number;
+  end_seconds: number;
+  published_at: string;
+}
+
+export interface MediaClockAnchor {
+  id?: string;
+  session_seconds: number;
+  media_seconds: number;
+  source_id: string;
+  epoch: string;
+  kind: "manual" | "video";
+}
+
 export interface AsrCandidate {
   provider: string;
   text: string;
@@ -68,10 +109,43 @@ export interface AsrCandidate {
   selected: boolean;
 }
 
+export interface StableAsrToken {
+  text: string;
+  start_seconds: number;
+  end_seconds: number;
+  stable: boolean;
+  posterior?: number | null;
+}
+
+export interface LiveDraft {
+  id: string;
+  session_id: string;
+  revision: number;
+  token_cursor: number;
+  finalized_text: string;
+  active_utterances: Record<string, string>;
+  active_revisions: Record<string, number>;
+  stable_tokens: StableAsrToken[];
+  asr_provider: string;
+  asr_candidates: AsrCandidate[];
+  asr_uncertainty_reasons: string[];
+  confidence?: number | null;
+  start_seconds: number;
+  end_seconds: number;
+  asr_latency_ms?: number | null;
+  stage_timings_ms: Record<string, number>;
+  created_at: string;
+  updated_at: string;
+  text: string;
+}
+
 export interface LiveSegment {
   id: string;
   session_id: string;
   revision: number;
+  semantic_sequence?: number | null;
+  processing_generation: number;
+  ready_generation?: number | null;
   stage:
     | "assembling"
     | "final"
@@ -107,6 +181,8 @@ export interface LiveSegment {
     | "timed_out"
     | "review_required";
   verification_provider?: string | null;
+  source_status: "provisional" | "ready";
+  source_ready_at?: string | null;
   boundary_reason?: string | null;
   boundary_confidence?: number | null;
   boundary_kind?: "natural" | "soft" | "emergency" | null;
@@ -161,6 +237,7 @@ export interface TextSuggestion {
     | "venue_hint"
     | "terminology"
     | "reference_candidate"
+    | "asr_candidate"
     | "quran_vocabulary"
     | "local_context";
   reason: string;
@@ -191,12 +268,22 @@ export interface LiveEvent {
   payload: {
     text?: string;
     stable_text?: string;
+    display_stable_text?: string;
+    edge_tail_pending?: boolean;
     utterance_id?: string | null;
     semantic_pending?: boolean;
     provider?: string;
     reason?: string;
     component?: string;
     segment?: LiveSegment;
+    session?: LiveSession;
+    segments?: LiveSegment[];
+    outputs?: CaptionOutput[];
+    output?: CaptionOutput;
+    live_draft?: LiveDraft | null;
+    draft_revision?: number;
+    token_cursor?: number;
+    reset_seq?: number;
     [key: string]: unknown;
   };
 }

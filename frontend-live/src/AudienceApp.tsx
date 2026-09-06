@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api, connectEvents } from "./api";
+import { connectEvents } from "./api";
+import { outputCues, upsertOutput } from "./captionOutputState";
 import { buildAudienceCues } from "./audienceCues";
 import { LanguageSwitcher, useI18n } from "./i18n";
 import { TypedCaption } from "./SacredText";
 import { Icon } from "./StudioShell";
 import type {
   LiveEvent,
+  CaptionOutput,
   LiveReference,
   LiveSegment,
   LiveSession,
@@ -81,6 +83,7 @@ export function AudienceApp() {
   const token = query.get("token");
   const [session, setSession] = useState<LiveSession | null>(null);
   const [segments, setSegments] = useState<LiveSegment[]>([]);
+  const [outputs, setOutputs] = useState<CaptionOutput[]>([]);
   const [connected, setConnected] = useState(false);
   const [notice, setNotice] = useState("");
   const [fontScale, setFontScale] = useState(1);
@@ -139,69 +142,60 @@ export function AudienceApp() {
       setError("This audience link is incomplete. Scan the QR code shown by the moderator.");
       return;
     }
-    let disposed = false;
-    void Promise.all([
-      api<LiveSession>(
-        `/api/v2/sessions/${sessionId}?token=${encodeURIComponent(token)}`,
-      ),
-      api<LiveSegment[]>(
-        `/api/v2/sessions/${sessionId}/segments?token=${encodeURIComponent(token)}`,
-      ),
-    ])
-      .then(([loadedSession, loadedSegments]) => {
-        if (disposed) return;
-        setSession(loadedSession);
-        setSegments(loadedSegments);
+    const handleAudienceEvent = (event: LiveEvent) => {
+      if (event.type === "stream.snapshot") {
+        if (event.payload.session) setSession(event.payload.session);
+        if (event.payload.segments) setSegments(event.payload.segments);
+        if (event.payload.outputs) setOutputs(event.payload.outputs);
         setHydrated(true);
-        setLanguage((current) =>
-          loadedSession.target_locales.includes(current)
-            ? current
-            : loadedSession.target_locales.includes("en")
-              ? "en"
-              : loadedSession.target_locales[0],
+        const locales = event.payload.session?.target_locales;
+        if (locales?.length) setLanguage((current) => locales.includes(current) ? current : locales[0]);
+        return;
+      }
+      if (event.payload.output) {
+        const incoming = event.payload.output;
+        setOutputs((current) => upsertOutput(current, incoming));
+      }
+      if (event.type === "segments.discarded") {
+        const discarded = Array.isArray(event.payload.segment_ids)
+          ? event.payload.segment_ids.map(String)
+          : [];
+        setSegments((current) =>
+          current.filter((segment) => !discarded.includes(segment.id)),
         );
-      })
-      .catch((caught) =>
-        setError(caught instanceof Error ? caught.message : "Could not join captions"),
-      );
+        setOutputs((current) => current.filter((output) => !discarded.includes(output.segment_id)));
+        return;
+      }
+      if (event.type === "pipeline.degraded") {
+        setNotice("Captions are delayed while the venue switches engines.");
+      } else if (event.type === "audio.gap") {
+        setNotice("A short audio gap was detected. The moderator has been notified.");
+      } else if (event.type === "pipeline.recovered") {
+        const remaining = Array.isArray(event.payload.remaining_reasons)
+          ? event.payload.remaining_reasons
+          : [];
+        setNotice(
+          remaining.length > 0
+            ? "Captions are still delayed while the venue recovers."
+            : "",
+        );
+      } else if (event.type === "session.ended") {
+        setNotice("This live session has ended.");
+      } else if (event.type === "session.output_settings_changed") {
+        setNotice(event.payload.session?.output_paused ? "Output paused" : "");
+      }
+      if (event.payload.segment) {
+        setSegments((current) => upsert(current, event.payload.segment!));
+      }
+    };
     const connection = connectEvents(
       sessionId,
       "audience",
       token,
-      (event: LiveEvent) => {
-        if (event.type === "segments.discarded") {
-          const discarded = Array.isArray(event.payload.segment_ids)
-            ? event.payload.segment_ids.map(String)
-            : [];
-          setSegments((current) =>
-            current.filter((segment) => !discarded.includes(segment.id)),
-          );
-          return;
-        }
-        if (event.type === "pipeline.degraded") {
-          setNotice("Captions are delayed while the venue switches engines.");
-        } else if (event.type === "audio.gap") {
-          setNotice("A short audio gap was detected. The moderator has been notified.");
-        } else if (event.type === "pipeline.recovered") {
-          const remaining = Array.isArray(event.payload.remaining_reasons)
-            ? event.payload.remaining_reasons
-            : [];
-          setNotice(
-            remaining.length > 0
-              ? "Captions are still delayed while the venue recovers."
-              : "",
-          );
-        } else if (event.type === "session.ended") {
-          setNotice("This live session has ended.");
-        }
-        if (event.payload.segment) {
-          setSegments((current) => upsert(current, event.payload.segment!));
-        }
-      },
+      handleAudienceEvent,
       setConnected,
     );
     return () => {
-      disposed = true;
       connection.close();
     };
   }, [sessionId, token]);
@@ -239,16 +233,16 @@ export function AudienceApp() {
         .filter((segment) => segment.published)
         .sort(
           (left, right) =>
-            new Date(left.created_at).getTime() - new Date(right.created_at).getTime(),
+            (left.semantic_sequence ?? 0) - (right.semantic_sequence ?? 0) || left.start_seconds - right.start_seconds,
         ),
     [segments],
   );
   const cues = useMemo(
     () =>
-      ordered.flatMap((segment) =>
-        buildAudienceCues(segment, session?.target_locales ?? ["en", "de"]),
-      ),
-    [ordered, session?.target_locales],
+      session?.caption_delivery === "early"
+        ? outputCues(outputs, language)
+        : ordered.flatMap((segment) => buildAudienceCues(segment, session?.target_locales ?? ["en", "de"])),
+    [ordered, session?.target_locales, session?.caption_delivery, outputs, language],
   );
   const cueById = useMemo(
     () => new Map(cues.map((cue) => [cue.id, cue])),
@@ -529,6 +523,7 @@ export function AudienceApp() {
                   <section className="audience-caption__language audience-caption__translation-pane">
                     <span className="audience-caption__label">
                       {language === "de" ? t("German") : t("English")}
+                      {outputs.some((output) => output.segment_id === cue.segmentId && output.locale === language && output.status === "provisional") && <small> · {t("Updating")}</small>}
                     </span>
                     <TypedCaption
                       className="audience-translation"

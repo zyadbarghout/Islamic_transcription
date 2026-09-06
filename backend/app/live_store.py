@@ -11,6 +11,7 @@ from typing import Any, Iterator
 from uuid import UUID
 
 from .live_models import (
+    LiveDraft,
     LiveEvent,
     LiveReference,
     LiveSegment,
@@ -18,6 +19,7 @@ from .live_models import (
     LiveSessionCreate,
     SegmentRevision,
 )
+from .caption_outputs import create_output_schema
 
 
 def _utc_now_iso() -> str:
@@ -90,6 +92,7 @@ class LiveStore:
                     input_profile TEXT NOT NULL,
                     review_policy TEXT NOT NULL,
                     auto_publish_delay_seconds REAL NOT NULL DEFAULT 5,
+                    audio_sample_cursor INTEGER NOT NULL DEFAULT 0,
                     phrase_hints_json TEXT NOT NULL,
                     status TEXT NOT NULL,
                     selected_asr TEXT NOT NULL,
@@ -102,6 +105,9 @@ class LiveStore:
                     id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
                     revision INTEGER NOT NULL,
+                    semantic_sequence INTEGER,
+                    processing_generation INTEGER NOT NULL DEFAULT 1,
+                    ready_generation INTEGER,
                     stage TEXT NOT NULL,
                     arabic_text TEXT NOT NULL,
                     translation TEXT,
@@ -116,6 +122,8 @@ class LiveStore:
                     asr_uncertainty_reasons_json TEXT NOT NULL DEFAULT '[]',
                     verification_status TEXT NOT NULL DEFAULT 'pending',
                     verification_provider TEXT,
+                    source_status TEXT NOT NULL DEFAULT 'provisional',
+                    source_ready_at TEXT,
                     boundary_reason TEXT,
                     boundary_confidence REAL,
                     boundary_kind TEXT,
@@ -140,6 +148,28 @@ class LiveStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_live_segments_session
                     ON live_segments(session_id, created_at);
+                CREATE TABLE IF NOT EXISTS live_drafts (
+                    session_id TEXT PRIMARY KEY REFERENCES live_sessions(id) ON DELETE CASCADE,
+                    id TEXT NOT NULL UNIQUE,
+                    revision INTEGER NOT NULL,
+                    token_cursor INTEGER NOT NULL DEFAULT 0,
+                    finalized_text TEXT NOT NULL DEFAULT '',
+                    active_utterances_json TEXT NOT NULL DEFAULT '{}',
+                    active_revisions_json TEXT NOT NULL DEFAULT '{}',
+                    stable_tokens_json TEXT NOT NULL DEFAULT '[]',
+                    asr_provider TEXT NOT NULL,
+                    checkpoint_verification TEXT,
+                    checkpoint_count INTEGER NOT NULL DEFAULT 0,
+                    asr_candidates_json TEXT NOT NULL DEFAULT '[]',
+                    asr_uncertainty_reasons_json TEXT NOT NULL DEFAULT '[]',
+                    confidence REAL,
+                    start_seconds REAL NOT NULL DEFAULT 0,
+                    end_seconds REAL NOT NULL DEFAULT 0,
+                    asr_latency_ms INTEGER,
+                    stage_timings_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS live_segment_revisions (
                     segment_id TEXT NOT NULL REFERENCES live_segments(id) ON DELETE CASCADE,
                     revision INTEGER NOT NULL,
@@ -175,6 +205,14 @@ class LiveStore:
                 row["name"]
                 for row in db.execute("PRAGMA table_info(live_sessions)").fetchall()
             }
+            for name, definition in {
+                "caption_delivery": "TEXT NOT NULL DEFAULT 'verified'",
+                "output_paused": "INTEGER NOT NULL DEFAULT 0",
+                "output_token_version": "INTEGER NOT NULL DEFAULT 0",
+            }.items():
+                if name not in session_columns:
+                    db.execute(f"ALTER TABLE live_sessions ADD COLUMN {name} {definition}")
+            create_output_schema(db)
             if "target_locales_json" not in session_columns:
                 db.execute(
                     "ALTER TABLE live_sessions "
@@ -190,6 +228,11 @@ class LiveStore:
                     "ALTER TABLE live_sessions ADD COLUMN "
                     "auto_publish_delay_seconds REAL NOT NULL DEFAULT 5"
                 )
+            if "audio_sample_cursor" not in session_columns:
+                db.execute(
+                    "ALTER TABLE live_sessions ADD COLUMN "
+                    "audio_sample_cursor INTEGER NOT NULL DEFAULT 0"
+                )
             segment_columns = {
                 row["name"]
                 for row in db.execute("PRAGMA table_info(live_segments)").fetchall()
@@ -198,6 +241,58 @@ class LiveStore:
                 db.execute(
                     "ALTER TABLE live_segments "
                     "ADD COLUMN translations_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            if "semantic_sequence" not in segment_columns:
+                db.execute(
+                    "ALTER TABLE live_segments ADD COLUMN semantic_sequence INTEGER"
+                )
+                db.execute(
+                    """
+                    WITH ranked AS (
+                        SELECT id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY session_id
+                                   ORDER BY start_seconds, created_at, rowid
+                               ) AS sequence
+                        FROM live_segments
+                    )
+                    UPDATE live_segments
+                    SET semantic_sequence = (
+                        SELECT sequence FROM ranked WHERE ranked.id = live_segments.id
+                    )
+                    WHERE semantic_sequence IS NULL
+                    """
+                )
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_live_segments_semantic_order "
+                "ON live_segments(session_id, semantic_sequence) "
+                "WHERE semantic_sequence IS NOT NULL"
+            )
+            draft_columns = {
+                row["name"]
+                for row in db.execute("PRAGMA table_info(live_drafts)").fetchall()
+            }
+            if "committed_prefixes_json" not in draft_columns:
+                db.execute("ALTER TABLE live_drafts ADD COLUMN committed_prefixes_json TEXT NOT NULL DEFAULT '{}'")
+            if "checkpoint_verification" not in draft_columns:
+                db.execute("ALTER TABLE live_drafts ADD COLUMN checkpoint_verification TEXT")
+            if "checkpoint_count" not in draft_columns:
+                db.execute("ALTER TABLE live_drafts ADD COLUMN checkpoint_count INTEGER NOT NULL DEFAULT 0")
+            if "id" not in draft_columns:
+                db.execute("ALTER TABLE live_drafts ADD COLUMN id TEXT")
+                db.execute("UPDATE live_drafts SET id = session_id WHERE id IS NULL")
+                db.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_live_drafts_id "
+                    "ON live_drafts(id)"
+                )
+            if "processing_generation" not in segment_columns:
+                db.execute(
+                    "ALTER TABLE live_segments ADD COLUMN "
+                    "processing_generation INTEGER NOT NULL DEFAULT 1"
+                )
+            if "ready_generation" not in segment_columns:
+                db.execute(
+                    "ALTER TABLE live_segments ADD COLUMN ready_generation INTEGER"
                 )
             if "translation_providers_json" not in segment_columns:
                 db.execute(
@@ -242,6 +337,18 @@ class LiveStore:
             if "verification_provider" not in segment_columns:
                 db.execute(
                     "ALTER TABLE live_segments ADD COLUMN verification_provider TEXT"
+                )
+            if "source_status" not in segment_columns:
+                # Existing captions already passed through the old complete
+                # enrichment path and must not reappear as provisional after
+                # an upgrade. New rows always provide an explicit value.
+                db.execute(
+                    "ALTER TABLE live_segments ADD COLUMN source_status TEXT "
+                    "NOT NULL DEFAULT 'ready'"
+                )
+            if "source_ready_at" not in segment_columns:
+                db.execute(
+                    "ALTER TABLE live_segments ADD COLUMN source_ready_at TEXT"
                 )
             if "boundary_reason" not in segment_columns:
                 db.execute("ALTER TABLE live_segments ADD COLUMN boundary_reason TEXT")
@@ -306,10 +413,10 @@ class LiveStore:
                 """
                 INSERT INTO live_sessions (
                     id, title, speaker, mode, asr_engine, source_locale, target_locale, target_locales_json,
-                    input_profile, review_policy, auto_publish_delay_seconds,
-                    phrase_hints_json, status,
+                    input_profile, review_policy, auto_publish_delay_seconds, caption_delivery,
+                    audio_sample_cursor, phrase_hints_json, status,
                     selected_asr, selected_translation, created_at, started_at, ended_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(session.id),
@@ -323,6 +430,8 @@ class LiveStore:
                     session.input_profile,
                     session.review_policy,
                     session.auto_publish_delay_seconds,
+                    session.caption_delivery,
+                    session.audio_sample_cursor,
                     json.dumps(session.phrase_hints, ensure_ascii=False),
                     session.status,
                     session.selected_asr,
@@ -344,6 +453,16 @@ class LiveStore:
             raise KeyError(session_id)
         return self._session_from_row(row)
 
+    def set_output_paused(self, session_id: UUID, paused: bool) -> LiveSession:
+        with self._lock, self._write() as db:
+            db.execute("UPDATE live_sessions SET output_paused=? WHERE id=?", (int(paused), str(session_id)))
+        return self.session(session_id)
+
+    def revoke_output_tokens(self, session_id: UUID) -> LiveSession:
+        with self._lock, self._write() as db:
+            db.execute("UPDATE live_sessions SET output_token_version=output_token_version+1 WHERE id=?", (str(session_id),))
+        return self.session(session_id)
+
     def sessions(self) -> list[LiveSession]:
         with self._connect() as db:
             rows = db.execute(
@@ -363,6 +482,7 @@ class LiveStore:
             )
             if cursor.rowcount == 0:
                 raise KeyError(session_id)
+        self._next_event_seq.pop(session_id, None)
 
     def set_session_status(self, session_id: UUID, status: str) -> LiveSession:
         now = _utc_now_iso()
@@ -399,6 +519,14 @@ class LiveStore:
         if not 0 <= delay_seconds <= 60:
             raise ValueError("Publication delay must be between 0 and 60 seconds")
         with self._lock, self._write() as db:
+            status = db.execute(
+                "SELECT status FROM live_sessions WHERE id = ?",
+                (str(session_id),),
+            ).fetchone()
+            if status is None:
+                raise KeyError(session_id)
+            if status["status"] in {"ending", "ended"}:
+                raise RevisionConflict("This session is ending or has ended")
             cursor = db.execute(
                 "UPDATE live_sessions SET auto_publish_delay_seconds = ? "
                 "WHERE id = ?",
@@ -414,27 +542,144 @@ class LiveStore:
         )
         return self.session(session_id)
 
-    def create_segment(self, segment: LiveSegment) -> LiveSegment:
+    def set_audio_sample_cursor(
+        self,
+        session_id: UUID,
+        sample_cursor: int,
+    ) -> LiveSession:
+        """Advance the content-free session media clock monotonically."""
+
+        with self._lock, self._write() as db:
+            cursor = db.execute(
+                "UPDATE live_sessions SET audio_sample_cursor = "
+                "MAX(audio_sample_cursor, ?) WHERE id = ?",
+                (max(0, int(sample_cursor)), str(session_id)),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(session_id)
+        return self.session(session_id)
+
+    def live_draft(self, session_id: UUID) -> LiveDraft | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM live_drafts WHERE session_id = ?",
+                (str(session_id),),
+            ).fetchone()
+        return self._draft_from_row(row) if row is not None else None
+
+    def save_live_draft(
+        self,
+        draft: LiveDraft,
+        *,
+        expected_revision: int | None = None,
+    ) -> LiveDraft:
+        """Insert or compare-and-swap the session's uncommitted text draft."""
+
+        with self._lock, self._write() as db:
+            row = db.execute(
+                "SELECT * FROM live_drafts WHERE session_id = ?",
+                (str(draft.session_id),),
+            ).fetchone()
+            now = datetime.now(timezone.utc)
+            if row is None:
+                if expected_revision not in {None, 0}:
+                    raise RevisionConflict("The live draft changed before it was saved")
+                saved = draft.model_copy(
+                    update={"revision": 1, "created_at": now, "updated_at": now}
+                )
+                db.execute(
+                    """
+                    INSERT INTO live_drafts (
+                        session_id, id, revision, token_cursor, finalized_text,
+                        active_utterances_json, active_revisions_json,
+                        stable_tokens_json, asr_provider, checkpoint_verification,
+                        checkpoint_count, asr_candidates_json,
+                        asr_uncertainty_reasons_json, confidence,
+                        start_seconds, end_seconds, asr_latency_ms,
+                        stage_timings_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    self._draft_values(saved),
+                )
+                db.execute("UPDATE live_drafts SET committed_prefixes_json=? WHERE session_id=?",
+                           (json.dumps(saved.committed_prefixes, ensure_ascii=False), str(saved.session_id)))
+                return saved
+            current = self._draft_from_row(row)
+            if expected_revision is not None and current.revision != expected_revision:
+                raise RevisionConflict("The live draft changed before it was saved")
+            saved = draft.model_copy(
+                update={
+                    "revision": current.revision + 1,
+                    "created_at": current.created_at,
+                    "updated_at": now,
+                }
+            )
+            self._update_draft_row(db, saved, current.revision)
+            return saved
+
+    def delete_live_draft(self, session_id: UUID) -> None:
         with self._lock, self._write() as db:
             db.execute(
-                """
-                INSERT INTO live_segments (
-                    id, session_id, revision, stage, arabic_text, translation, translations_json,
-                    asr_provider, translation_provider, translation_providers_json,
-                    translation_errors_json, translation_drafts_json,
-                    translation_warnings_json, asr_candidates_json,
-                    asr_uncertainty_reasons_json, verification_status,
-                    verification_provider, boundary_reason, boundary_confidence,
-                    boundary_kind, confidence, start_seconds,
-                    end_seconds, references_json, review_reasons_json, published,
-                    auto_publish_at, bundle_status, review_deadline_at,
-                    text_runs_json, translation_runs_json, stage_timings_json,
-                    endpoint_latency_ms, asr_latency_ms, translation_latency_ms, translation_latencies_json,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                self._segment_values(segment),
+                "DELETE FROM live_drafts WHERE session_id = ?",
+                (str(session_id),),
             )
+
+    def commit_live_draft(
+        self,
+        *,
+        expected_revision: int,
+        segment: LiveSegment,
+        remainder: LiveDraft | None,
+    ) -> tuple[LiveSegment, LiveDraft | None]:
+        """Atomically create one caption and advance its live-draft cursor."""
+
+        with self._lock, self._write() as db:
+            row = db.execute(
+                "SELECT * FROM live_drafts WHERE session_id = ?",
+                (str(segment.session_id),),
+            ).fetchone()
+            if row is None:
+                raise RevisionConflict("The live draft no longer exists")
+            current = self._draft_from_row(row)
+            if current.revision != expected_revision:
+                raise RevisionConflict("The live draft changed before it was committed")
+            sequence_row = db.execute(
+                "SELECT COALESCE(MAX(semantic_sequence), 0) + 1 AS next_sequence "
+                "FROM live_segments WHERE session_id = ?",
+                (str(segment.session_id),),
+            ).fetchone()
+            committed = segment.model_copy(
+                update={"semantic_sequence": int(sequence_row["next_sequence"])}
+            )
+            self._insert_segment(db, committed)
+            self._save_revision(db, committed)
+            saved_remainder: LiveDraft | None = None
+            if remainder is None or (not remainder.display_text and not remainder.committed_prefixes):
+                db.execute(
+                    "DELETE FROM live_drafts WHERE session_id = ? AND revision = ?",
+                    (str(segment.session_id), current.revision),
+                )
+            else:
+                saved_remainder = remainder.model_copy(
+                    update={
+                        "revision": current.revision + 1,
+                        "created_at": current.created_at,
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                )
+                self._update_draft_row(db, saved_remainder, current.revision)
+            return committed, saved_remainder
+
+    def create_segment(self, segment: LiveSegment) -> LiveSegment:
+        with self._lock, self._write() as db:
+            if (segment.semantic_sequence is None and segment.stage != "assembling"
+                    and self.session(segment.session_id).caption_delivery == "early"):
+                sequence = db.execute(
+                    "SELECT COALESCE(MAX(semantic_sequence), 0) + 1 FROM live_segments WHERE session_id=?",
+                    (str(segment.session_id),),
+                ).fetchone()[0]
+                segment = segment.model_copy(update={"semantic_sequence": sequence})
+            self._insert_segment(db, segment)
             self._save_revision(db, segment)
         return segment
 
@@ -443,8 +688,33 @@ class LiveStore:
             row = db.execute(
                 "SELECT * FROM live_segments WHERE id = ?", (str(segment_id),)
             ).fetchone()
+            draft_row = None
+            if row is None:
+                draft_row = db.execute(
+                    "SELECT * FROM live_drafts WHERE id = ?",
+                    (str(segment_id),),
+                ).fetchone()
         if row is None:
-            raise KeyError(segment_id)
+            if draft_row is None:
+                raise KeyError(segment_id)
+            draft = self._draft_from_row(draft_row)
+            return LiveSegment(
+                id=draft.id,
+                session_id=draft.session_id,
+                stage="assembling",
+                arabic_text=draft.finalized_text,
+                asr_provider=draft.asr_provider,
+                asr_candidates=draft.asr_candidates,
+                asr_uncertainty_reasons=draft.asr_uncertainty_reasons,
+                review_reasons=draft.asr_uncertainty_reasons,
+                confidence=draft.confidence,
+                start_seconds=draft.start_seconds,
+                end_seconds=draft.end_seconds,
+                asr_latency_ms=draft.asr_latency_ms,
+                stage_timings_ms=draft.stage_timings_ms,
+                created_at=draft.created_at,
+                updated_at=draft.updated_at,
+            )
         return self._segment_from_row(row)
 
     def delete_segment(
@@ -460,6 +730,8 @@ class LiveStore:
                     f"Expected revision {expected_revision}, "
                     f"found {current.revision}"
                 )
+            if self.session(current.session_id).status in {"ending", "ended"}:
+                raise RevisionConflict("This session is ending or has ended")
             with self._write() as db:
                 db.execute(
                     "DELETE FROM live_events WHERE segment_id = ?",
@@ -480,10 +752,13 @@ class LiveStore:
         params: list[Any] = [str(session_id)]
         if published_only:
             query += " AND published = 1"
-        # Speech timestamps are authoritative. Semantic completion and model
-        # enrichment can create or update rows later than a following acoustic
-        # unit, so creation time alone can reorder reviewer tabs/publication.
-        query += " ORDER BY start_seconds, created_at, rowid"
+        # New captions receive a permanent order in the draft-commit
+        # transaction. The timestamp fallback keeps pre-migration fixtures and
+        # explicitly constructed offline rows deterministic.
+        query += (
+            " ORDER BY CASE WHEN semantic_sequence IS NULL THEN 1 ELSE 0 END, "
+            "semantic_sequence, start_seconds, created_at, rowid"
+        )
         with self._connect() as db:
             rows = db.execute(query, params).fetchall()
         return [self._segment_from_row(row) for row in rows]
@@ -493,9 +768,14 @@ class LiveStore:
         segment_id: UUID,
         *,
         expected_revision: int | None = None,
+        expected_processing_generation: int | None = None,
+        require_mutable_session: bool = False,
         **changes: Any,
     ) -> LiveSegment:
         allowed = {
+            "semantic_sequence",
+            "processing_generation",
+            "ready_generation",
             "stage",
             "arabic_text",
             "translation",
@@ -509,6 +789,8 @@ class LiveStore:
             "asr_uncertainty_reasons",
             "verification_status",
             "verification_provider",
+            "source_status",
+            "source_ready_at",
             "boundary_reason",
             "boundary_confidence",
             "boundary_kind",
@@ -539,6 +821,17 @@ class LiveStore:
                 raise RevisionConflict(
                     f"Expected revision {expected_revision}, found {current.revision}"
                 )
+            if (
+                expected_processing_generation is not None
+                and current.processing_generation != expected_processing_generation
+            ):
+                raise RevisionConflict(
+                    "The caption source changed while background processing was running"
+                )
+            if require_mutable_session:
+                session_status = self.session(current.session_id).status
+                if session_status in {"ending", "ended"}:
+                    raise RevisionConflict("This session is ending or has ended")
             payload = current.model_dump()
             payload.update(changes)
             payload["revision"] = current.revision + 1
@@ -548,12 +841,15 @@ class LiveStore:
                 db.execute(
                     """
                     UPDATE live_segments SET
-                        revision = ?, stage = ?, arabic_text = ?, translation = ?, translations_json = ?,
+                        revision = ?, semantic_sequence = ?,
+                        processing_generation = ?, ready_generation = ?,
+                        stage = ?, arabic_text = ?, translation = ?, translations_json = ?,
                         asr_provider = ?, translation_provider = ?, translation_providers_json = ?,
                         translation_errors_json = ?, translation_drafts_json = ?,
                         translation_warnings_json = ?, asr_candidates_json = ?,
                         asr_uncertainty_reasons_json = ?, verification_status = ?,
-                        verification_provider = ?, boundary_reason = ?,
+                        verification_provider = ?, source_status = ?, source_ready_at = ?,
+                        boundary_reason = ?,
                         boundary_confidence = ?, boundary_kind = ?, confidence = ?,
                         start_seconds = ?, end_seconds = ?, references_json = ?,
                         review_reasons_json = ?, published = ?, auto_publish_at = ?,
@@ -563,10 +859,20 @@ class LiveStore:
                         endpoint_latency_ms = ?,
                         asr_latency_ms = ?, translation_latency_ms = ?, translation_latencies_json = ?,
                         updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND revision = ? AND processing_generation = ?
+                      AND (
+                        ? = 0 OR EXISTS (
+                            SELECT 1 FROM live_sessions
+                            WHERE live_sessions.id = live_segments.session_id
+                              AND live_sessions.status NOT IN ('ending', 'ended')
+                        )
+                      )
                     """,
                     (
                         updated.revision,
+                        updated.semantic_sequence,
+                        updated.processing_generation,
+                        updated.ready_generation,
                         updated.stage,
                         updated.arabic_text,
                         updated.translation,
@@ -599,6 +905,12 @@ class LiveStore:
                         ),
                         updated.verification_status,
                         updated.verification_provider,
+                        updated.source_status,
+                        (
+                            updated.source_ready_at.isoformat()
+                            if updated.source_ready_at
+                            else None
+                        ),
                         updated.boundary_reason,
                         updated.boundary_confidence,
                         updated.boundary_kind,
@@ -640,8 +952,15 @@ class LiveStore:
                         json.dumps(updated.translation_latencies_ms),
                         updated.updated_at.isoformat(),
                         str(segment_id),
+                        current.revision,
+                        current.processing_generation,
+                        int(require_mutable_session),
                     ),
                 )
+                if db.execute("SELECT changes() AS count").fetchone()["count"] != 1:
+                    raise RevisionConflict(
+                        "The caption changed before this update could be committed"
+                    )
                 if (
                     updated.arabic_text != current.arabic_text
                     or updated.translations != current.translations
@@ -763,13 +1082,23 @@ class LiveStore:
         return event
 
     def events_after(
-        self, session_id: UUID, after_seq: int, *, audience_only: bool = False
+        self,
+        session_id: UUID,
+        after_seq: int,
+        *,
+        audience_only: bool = False,
+        through_seq: int | None = None,
+        limit: int = 2000,
     ) -> list[LiveEvent]:
         query = "SELECT * FROM live_events WHERE session_id = ? AND seq > ?"
         params: list[Any] = [str(session_id), after_seq]
+        if through_seq is not None:
+            query += " AND seq <= ?"
+            params.append(through_seq)
         if audience_only:
             query += " AND audience_visible = 1"
-        query += " ORDER BY seq LIMIT 2000"
+        query += " ORDER BY seq LIMIT ?"
+        params.append(max(1, min(2000, int(limit))))
         with self._connect() as db:
             rows = db.execute(query, params).fetchall()
         return [
@@ -784,6 +1113,20 @@ class LiveStore:
             )
             for row in rows
         ]
+
+    def event_window(self, session_id: UUID) -> tuple[int | None, int]:
+        """Return retained minimum and current maximum sequence numbers."""
+
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT MIN(seq) AS minimum, COALESCE(MAX(seq), 0) AS maximum "
+                "FROM live_events WHERE session_id = ?",
+                (str(session_id),),
+            ).fetchone()
+        return (
+            int(row["minimum"]) if row["minimum"] is not None else None,
+            int(row["maximum"]),
+        )
 
     def metrics(self, session_id: UUID) -> dict[str, Any]:
         """Content-free operational measurements for one live session."""
@@ -859,10 +1202,18 @@ class LiveStore:
             or [row["target_locale"]],
             input_profile=row["input_profile"],
             review_policy=row["review_policy"],
+            caption_delivery=row["caption_delivery"],
+            output_paused=bool(row["output_paused"]),
+            output_token_version=row["output_token_version"],
             auto_publish_delay_seconds=(
                 row["auto_publish_delay_seconds"]
                 if "auto_publish_delay_seconds" in row.keys()
                 else 5
+            ),
+            audio_sample_cursor=(
+                row["audio_sample_cursor"]
+                if "audio_sample_cursor" in row.keys()
+                else 0
             ),
             phrase_hints=json.loads(row["phrase_hints_json"]),
             status=row["status"],
@@ -901,6 +1252,21 @@ class LiveStore:
             id=UUID(row["id"]),
             session_id=UUID(row["session_id"]),
             revision=row["revision"],
+            semantic_sequence=(
+                row["semantic_sequence"]
+                if "semantic_sequence" in row.keys()
+                else None
+            ),
+            processing_generation=(
+                row["processing_generation"]
+                if "processing_generation" in row.keys()
+                else 1
+            ),
+            ready_generation=(
+                row["ready_generation"]
+                if "ready_generation" in row.keys()
+                else None
+            ),
             stage=stage,
             bundle_status=bundle_status,
             arabic_text=row["arabic_text"],
@@ -936,6 +1302,16 @@ class LiveStore:
             verification_provider=(
                 row["verification_provider"]
                 if "verification_provider" in row.keys()
+                else None
+            ),
+            source_status=(
+                row["source_status"]
+                if "source_status" in row.keys()
+                else "ready"
+            ),
+            source_ready_at=(
+                datetime.fromisoformat(row["source_ready_at"])
+                if "source_ready_at" in row.keys() and row["source_ready_at"]
                 else None
             ),
             boundary_reason=(
@@ -995,11 +1371,143 @@ class LiveStore:
         )
 
     @staticmethod
+    def _draft_from_row(row: sqlite3.Row) -> LiveDraft:
+        return LiveDraft(
+            id=UUID(row["id"]),
+            session_id=UUID(row["session_id"]),
+            revision=row["revision"],
+            token_cursor=row["token_cursor"],
+            finalized_text=row["finalized_text"],
+            active_utterances=json.loads(row["active_utterances_json"] or "{}"),
+            committed_prefixes=json.loads(row["committed_prefixes_json"] or "{}"),
+            active_revisions={
+                key: int(value)
+                for key, value in json.loads(
+                    row["active_revisions_json"] or "{}"
+                ).items()
+            },
+            stable_tokens=json.loads(row["stable_tokens_json"] or "[]"),
+            asr_provider=row["asr_provider"],
+            checkpoint_verification=(
+                row["checkpoint_verification"]
+                if "checkpoint_verification" in row.keys()
+                else None
+            ),
+            checkpoint_count=(
+                int(row["checkpoint_count"] or 0)
+                if "checkpoint_count" in row.keys()
+                else 0
+            ),
+            asr_candidates=json.loads(row["asr_candidates_json"] or "[]"),
+            asr_uncertainty_reasons=json.loads(
+                row["asr_uncertainty_reasons_json"] or "[]"
+            ),
+            confidence=row["confidence"],
+            start_seconds=row["start_seconds"],
+            end_seconds=row["end_seconds"],
+            asr_latency_ms=row["asr_latency_ms"],
+            stage_timings_ms=json.loads(row["stage_timings_json"] or "{}"),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _draft_values(draft: LiveDraft) -> tuple[Any, ...]:
+        return (
+            str(draft.session_id),
+            str(draft.id),
+            draft.revision,
+            draft.token_cursor,
+            draft.finalized_text,
+            json.dumps(draft.active_utterances, ensure_ascii=False),
+            json.dumps(draft.active_revisions),
+            json.dumps(
+                [token.model_dump(mode="json") for token in draft.stable_tokens],
+                ensure_ascii=False,
+            ),
+            draft.asr_provider,
+            draft.checkpoint_verification,
+            draft.checkpoint_count,
+            json.dumps(
+                [candidate.model_dump(mode="json") for candidate in draft.asr_candidates],
+                ensure_ascii=False,
+            ),
+            json.dumps(draft.asr_uncertainty_reasons, ensure_ascii=False),
+            draft.confidence,
+            draft.start_seconds,
+            draft.end_seconds,
+            draft.asr_latency_ms,
+            json.dumps(draft.stage_timings_ms),
+            draft.created_at.isoformat(),
+            draft.updated_at.isoformat(),
+        )
+
+    @classmethod
+    def _update_draft_row(
+        cls,
+        db: sqlite3.Connection,
+        draft: LiveDraft,
+        expected_revision: int,
+    ) -> None:
+        values = cls._draft_values(draft)
+        cursor = db.execute(
+            """
+            UPDATE live_drafts SET
+                id = ?, revision = ?, token_cursor = ?, finalized_text = ?,
+                active_utterances_json = ?, active_revisions_json = ?,
+                stable_tokens_json = ?, asr_provider = ?, checkpoint_verification = ?,
+                checkpoint_count = ?,
+                asr_candidates_json = ?, asr_uncertainty_reasons_json = ?,
+                confidence = ?, start_seconds = ?, end_seconds = ?,
+                asr_latency_ms = ?, stage_timings_json = ?,
+                created_at = ?, updated_at = ?
+            WHERE session_id = ? AND revision = ?
+            """,
+            (*values[1:], values[0], expected_revision),
+        )
+        if cursor.rowcount != 1:
+            raise RevisionConflict("The live draft changed before it was saved")
+        db.execute("UPDATE live_drafts SET committed_prefixes_json=? WHERE session_id=?",
+                   (json.dumps(draft.committed_prefixes, ensure_ascii=False), str(draft.session_id)))
+
+    @classmethod
+    def _insert_segment(
+        cls,
+        db: sqlite3.Connection,
+        segment: LiveSegment,
+    ) -> None:
+        db.execute(
+            """
+            INSERT INTO live_segments (
+                id, session_id, revision, semantic_sequence,
+                processing_generation, ready_generation,
+                stage, arabic_text, translation, translations_json,
+                asr_provider, translation_provider, translation_providers_json,
+                translation_errors_json, translation_drafts_json,
+                translation_warnings_json, asr_candidates_json,
+                asr_uncertainty_reasons_json, verification_status,
+                verification_provider, source_status, source_ready_at,
+                boundary_reason, boundary_confidence,
+                boundary_kind, confidence, start_seconds,
+                end_seconds, references_json, review_reasons_json, published,
+                auto_publish_at, bundle_status, review_deadline_at,
+                text_runs_json, translation_runs_json, stage_timings_json,
+                endpoint_latency_ms, asr_latency_ms, translation_latency_ms,
+                translation_latencies_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            cls._segment_values(segment),
+        )
+
+    @staticmethod
     def _segment_values(segment: LiveSegment) -> tuple[Any, ...]:
         return (
             str(segment.id),
             str(segment.session_id),
             segment.revision,
+            segment.semantic_sequence,
+            segment.processing_generation,
+            segment.ready_generation,
             segment.stage,
             segment.arabic_text,
             segment.translation,
@@ -1025,6 +1533,12 @@ class LiveStore:
             json.dumps(segment.asr_uncertainty_reasons, ensure_ascii=False),
             segment.verification_status,
             segment.verification_provider,
+            segment.source_status,
+            (
+                segment.source_ready_at.isoformat()
+                if segment.source_ready_at
+                else None
+            ),
             segment.boundary_reason,
             segment.boundary_confidence,
             segment.boundary_kind,

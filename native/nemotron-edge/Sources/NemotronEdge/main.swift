@@ -75,6 +75,7 @@ private struct StreamEvent: Encodable, Sendable {
     let revision: Int?
     let decodeMilliseconds: Int?
     let audioMilliseconds: Int?
+    let processedSampleOffset: Int?
     let firstTokenMilliseconds: Int?
     let firstStableTokenMilliseconds: Int?
     let chunkInferenceMilliseconds: Int?
@@ -95,6 +96,7 @@ private struct StreamEvent: Encodable, Sendable {
         case revision
         case decodeMilliseconds = "decode_ms"
         case audioMilliseconds = "audio_ms"
+        case processedSampleOffset = "processed_sample_offset"
         case firstTokenMilliseconds = "first_token_ms"
         case firstStableTokenMilliseconds = "first_stable_token_ms"
         case chunkInferenceMilliseconds = "chunk_inference_ms"
@@ -111,6 +113,7 @@ private struct StreamEvent: Encodable, Sendable {
     static func ready() -> Self {
         .init(type: "ready", utteranceId: nil, text: nil, stableText: nil,
               revision: nil, decodeMilliseconds: nil, audioMilliseconds: nil,
+              processedSampleOffset: nil,
               firstTokenMilliseconds: nil, firstStableTokenMilliseconds: nil,
               chunkInferenceMilliseconds: nil, endpointToFinalMilliseconds: nil,
               tokenPosteriorMean: nil, tokenPosteriorP20: nil,
@@ -121,6 +124,7 @@ private struct StreamEvent: Encodable, Sendable {
     static func error(_ detail: String, utteranceId: String? = nil) -> Self {
         .init(type: "error", utteranceId: utteranceId, text: nil, stableText: nil,
               revision: nil, decodeMilliseconds: nil, audioMilliseconds: nil,
+              processedSampleOffset: nil,
               firstTokenMilliseconds: nil, firstStableTokenMilliseconds: nil,
               chunkInferenceMilliseconds: nil, endpointToFinalMilliseconds: nil,
               tokenPosteriorMean: nil, tokenPosteriorP20: nil,
@@ -131,8 +135,21 @@ private struct StreamEvent: Encodable, Sendable {
     static func streamStarted(_ utteranceId: String) -> Self {
         .init(type: "stream.started", utteranceId: utteranceId, text: nil,
               stableText: nil, revision: nil, decodeMilliseconds: nil,
-              audioMilliseconds: 0, firstTokenMilliseconds: nil,
+              audioMilliseconds: 0, processedSampleOffset: 0,
+              firstTokenMilliseconds: nil,
               firstStableTokenMilliseconds: nil,
+              chunkInferenceMilliseconds: nil,
+              endpointToFinalMilliseconds: nil, tokenPosteriorMean: nil,
+              tokenPosteriorP20: nil, tokenPosteriorMin: nil,
+              audioCoverageRatio: nil, transcriptRevisionRate: nil,
+              stableTokens: nil, detail: nil)
+    }
+
+    static func streamDiscarded(_ utteranceId: String) -> Self {
+        .init(type: "stream.discarded", utteranceId: utteranceId, text: nil,
+              stableText: nil, revision: nil, decodeMilliseconds: nil,
+              audioMilliseconds: nil, processedSampleOffset: nil,
+              firstTokenMilliseconds: nil, firstStableTokenMilliseconds: nil,
               chunkInferenceMilliseconds: nil,
               endpointToFinalMilliseconds: nil, tokenPosteriorMean: nil,
               tokenPosteriorP20: nil, tokenPosteriorMin: nil,
@@ -149,6 +166,7 @@ private struct StreamEvent: Encodable, Sendable {
               stableText: nil, revision: nil,
               decodeMilliseconds: inferenceMilliseconds,
               audioMilliseconds: audioMilliseconds,
+              processedSampleOffset: audioMilliseconds * sampleRate / 1000,
               firstTokenMilliseconds: nil, firstStableTokenMilliseconds: nil,
               chunkInferenceMilliseconds: inferenceMilliseconds,
               endpointToFinalMilliseconds: nil, tokenPosteriorMean: nil,
@@ -162,7 +180,11 @@ private actor ModelStore {
     let shared: SharedNemotronMultilingualModels
     let language: String
     private var availableManagers: [StreamingNemotronMultilingualAsrManager] = []
-    private var waiters: [CheckedContinuation<StreamingNemotronMultilingualAsrManager, Never>] = []
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<StreamingNemotronMultilingualAsrManager, Error>
+    }
+    private var waiters: [Waiter] = []
 
     init(configuration: EdgeConfiguration) async throws {
         language = configuration.language
@@ -191,16 +213,29 @@ private actor ModelStore {
         availableManagers = managers
     }
 
-    func checkout(language requestedLanguage: String?) async
+    func checkout(language requestedLanguage: String?) async throws
         -> StreamingNemotronMultilingualAsrManager
     {
         let manager: StreamingNemotronMultilingualAsrManager
         if let ready = availableManagers.popLast() {
             manager = ready
         } else {
-            manager = await withCheckedContinuation { continuation in
-                waiters.append(continuation)
+            let waiterID = UUID()
+            manager = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        waiters.append(.init(id: waiterID, continuation: continuation))
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(waiterID) }
             }
+        }
+        if Task.isCancelled {
+            await release(manager)
+            throw CancellationError()
         }
         await manager.reset()
         let selected = requestedLanguage?.hasPrefix("ar") == true ? "ar-AR" : language
@@ -208,12 +243,18 @@ private actor ModelStore {
         return manager
     }
 
+    private func cancelWaiter(_ id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
     func release(_ manager: StreamingNemotronMultilingualAsrManager) async {
         await manager.reset()
         if waiters.isEmpty {
             availableManagers.append(manager)
         } else {
-            waiters.removeFirst().resume(returning: manager)
+            waiters.removeFirst().continuation.resume(returning: manager)
         }
     }
 }
@@ -234,6 +275,7 @@ private actor UtteranceStream {
     // advance only the token frontier that agrees across two audio snapshots.
     private var transcriptFrontier = StableTranscriptFrontier()
     private var lastEmittedStableText = ""
+    private var lastEmittedRawText = ""
     private var firstTokenMilliseconds: Int?
     private var firstStableTokenMilliseconds: Int?
     private var closed = false
@@ -344,6 +386,7 @@ private actor UtteranceStream {
                     stableText: final, revision: revision,
                     decodeMilliseconds: milliseconds(from: started, to: .now),
                     audioMilliseconds: samplesReceived * 1000 / sampleRate,
+                    processedSampleOffset: samplesReceived,
                     firstTokenMilliseconds: firstTokenMilliseconds,
                     firstStableTokenMilliseconds: firstStableTokenMilliseconds,
                     chunkInferenceMilliseconds: nil,
@@ -386,16 +429,18 @@ private actor UtteranceStream {
         if firstTokenMilliseconds == nil {
             firstTokenMilliseconds = milliseconds(from: started, to: .now)
         }
-        guard let stableText = transcriptFrontier.observe(text) else { return }
+        let observedStableText = transcriptFrontier.observe(text)
+        let stableText = observedStableText ?? lastEmittedStableText
         // No word is shown until it has survived a later 560 ms decode. This
         // keeps the UI calm while still allowing it to progress after a tail
         // correction instead of suppressing the rest of the utterance.
-        guard stableText != lastEmittedStableText else {
+        guard stableText != lastEmittedStableText || text != lastEmittedRawText else {
             return
         }
-        if firstStableTokenMilliseconds == nil {
+        if observedStableText != nil && firstStableTokenMilliseconds == nil {
             firstStableTokenMilliseconds = milliseconds(from: started, to: .now)
         }
+        lastEmittedRawText = text
         lastEmittedStableText = stableText
         let stableTokens = Self.stableTokenEvents(
             text: stableText,
@@ -408,6 +453,7 @@ private actor UtteranceStream {
                 stableText: stableText, revision: revision,
                 decodeMilliseconds: chunkInferenceMilliseconds,
                 audioMilliseconds: samplesReceived * 1000 / sampleRate,
+                processedSampleOffset: samplesReceived,
                 firstTokenMilliseconds: firstTokenMilliseconds,
                 firstStableTokenMilliseconds: firstStableTokenMilliseconds,
                 chunkInferenceMilliseconds: chunkInferenceMilliseconds,
@@ -486,6 +532,11 @@ private actor StreamConnection {
     private let emitter: Emitter
     private var utterances: [String: UtteranceStream] = [:]
     private var finishing: [String: Task<Void, Never>] = [:]
+    private struct PendingStart {
+        let token: UUID
+        let task: Task<Void, Never>
+    }
+    private var pendingStarts: [String: PendingStart] = [:]
 
     init(models: ModelStore, chunkMilliseconds: Int, emitter: @escaping Emitter) {
         self.models = models
@@ -500,15 +551,24 @@ private actor StreamConnection {
         }
         switch command.type {
         case "start":
+            if let pending = pendingStarts.removeValue(forKey: id) {
+                pending.task.cancel()
+            }
             if let previous = utterances.removeValue(forKey: id) {
                 await previous.discard()
             }
-            let manager = await models.checkout(language: command.language)
-            utterances[id] = UtteranceStream(
-                id: id, manager: manager, models: models,
-                chunkMilliseconds: chunkMilliseconds, emitter: emitter
-            )
-            emitter(.streamStarted(id))
+            let token = UUID()
+            let task = Task {
+                do {
+                    let manager = try await models.checkout(language: command.language)
+                    await self.installStart(id: id, token: token, manager: manager)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    emitter(.error(error.localizedDescription, utteranceId: id))
+                }
+            }
+            pendingStarts[id] = .init(token: token, task: task)
         case "audio":
             guard let stream = utterances[id], let encoded = command.pcm,
                   let data = Data(base64Encoded: encoded) else {
@@ -533,7 +593,12 @@ private actor StreamConnection {
                 self.finishCompleted(id)
             }
         case "discard":
+            if let pending = pendingStarts.removeValue(forKey: id) {
+                pending.task.cancel()
+                await pending.task.value
+            }
             if let stream = utterances.removeValue(forKey: id) { await stream.discard() }
+            emitter(.streamDiscarded(id))
         default:
             emitter(.error("unsupported command: \(command.type)", utteranceId: id))
         }
@@ -542,10 +607,31 @@ private actor StreamConnection {
     func close() async {
         let active = Array(utterances.values)
         let pending = Array(finishing.values)
+        let starts = pendingStarts.values.map(\.task)
         utterances.removeAll()
         finishing.removeAll()
+        pendingStarts.removeAll()
+        for task in starts { task.cancel() }
         for stream in active { await stream.discard() }
         for task in pending { await task.value }
+        for task in starts { await task.value }
+    }
+
+    private func installStart(
+        id: String,
+        token: UUID,
+        manager: StreamingNemotronMultilingualAsrManager
+    ) async {
+        guard pendingStarts[id]?.token == token, !Task.isCancelled else {
+            await models.release(manager)
+            return
+        }
+        pendingStarts.removeValue(forKey: id)
+        utterances[id] = UtteranceStream(
+            id: id, manager: manager, models: models,
+            chunkMilliseconds: chunkMilliseconds, emitter: emitter
+        )
+        emitter(.streamStarted(id))
     }
 
     private func finishCompleted(_ id: String) {

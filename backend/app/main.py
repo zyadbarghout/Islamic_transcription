@@ -728,6 +728,7 @@ LIVE_FRONTEND_INDEX = LIVE_FRONTEND_ROOT / "index.html"
 
 
 @app.get("/")
+@app.get("/overlay")
 def admin_app() -> FileResponse:
     if LIVE_FRONTEND_INDEX.exists():
         return FileResponse(LIVE_FRONTEND_INDEX)

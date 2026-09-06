@@ -89,7 +89,7 @@ export interface EventConnection {
 
 export function connectEvents(
   sessionId: string,
-  role: "moderator" | "audience",
+  role: "moderator" | "audience" | "output",
   token: string | null,
   onEvent: (event: LiveEvent) => void,
   onConnection: (connected: boolean) => void,
@@ -116,10 +116,15 @@ export function connectEvents(
     };
     socket.onmessage = (message) => {
       const event = JSON.parse(message.data as string) as LiveEvent;
-      if (event.type !== "heartbeat") {
-        afterSeq = Math.max(afterSeq, event.seq);
+      if (event.type === "heartbeat" || event.type === "stream.resync") return;
+      if (event.type === "stream.snapshot") {
+        afterSeq = Number(event.payload.reset_seq ?? event.seq);
         onEvent(event);
+        return;
       }
+      if (event.seq <= afterSeq) return;
+      afterSeq = event.seq;
+      onEvent(event);
     };
     socket.onerror = () => socket?.close();
     socket.onclose = () => {

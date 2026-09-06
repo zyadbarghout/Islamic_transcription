@@ -23,6 +23,9 @@ _DEPENDENT_WORDS = {
     "في",
     "قال",
     "قالت",
+    "اشهد",
+    "واشهد",
+    "فاشهد",
     "كان",
     "كانت",
     "كما",
@@ -88,6 +91,17 @@ _NEW_DISCOURSE = (
     "وفي الحديث",
     "وفي الايه",
     "وفي الايات",
+    # Common khutbah transitions. These are meaningful clause openings even
+    # when they begin with a conjunction; treating every leading ``و``/``ف``
+    # as attachment caused safe pauses to be ignored for entire paragraphs.
+    "عباد الله",
+    "يا عباد الله",
+    "اللهم",
+    "اصلوا وسلموا",
+    "وصلوا وسلموا",
+    "ومن كان",
+    "فمن كان",
+    "فاذكروا الله",
 )
 
 _RIGHT_CONTEXT_CONTINUATIONS = (
@@ -337,6 +351,22 @@ def _right_can_open_clause(text: str) -> bool:
     first = tokens[0]
     if first in {"قال", "قالت", "اما", "ان", "انه"}:
         return len(tokens) >= 2
+    # ``ثم`` can either attach a short continuation or introduce the next
+    # independently predicated clause. Once a subject/verb follows it, the
+    # right side is coherent and must not receive the generic dependency
+    # penalty merely because it begins with a conjunction.
+    if first == "ثم":
+        return len(tokens) >= 3 and tokens[1] not in {
+            "ان",
+            "الى",
+            "في",
+            "على",
+            "عن",
+        }
+    if first in {"ومن", "فمن"} and len(tokens) >= 3:
+        return tokens[1] == "كان" or (
+            len(tokens[1]) >= 3 and tokens[1][0] in {"ا", "ت", "ن", "ي"}
+        )
     # Conditional/relative clauses such as ``ما يفتح الله`` and ``من يهده
     # الله`` are coherent new units even though their first token is normally
     # classified as dependent without right-hand context.
@@ -346,7 +376,7 @@ def _right_can_open_clause(text: str) -> bool:
     return False
 
 
-def reconcile_token_boundary(
+def rank_token_boundary_candidates(
     combined_text: str,
     *,
     acoustic_seam: int,
@@ -354,17 +384,16 @@ def reconcile_token_boundary(
     window_tokens: int = 24,
     min_right_tokens: int = 3,
     typical_pause: float = 0.5,
-) -> TokenBoundaryReconciliation | None:
-    """Choose an inter-word semantic boundary around recorded pauses.
+) -> list[TokenBoundaryReconciliation]:
+    """Rank inter-word boundaries without granting acoustic chunks ownership.
 
-    Every position in the bounded window is evaluated, including positions
-    inside either acoustic chunk. Recorded VAD pauses provide strong evidence
-    at their actual token position; manager ownership contributes no score.
+    Callers can impose a short confirmation horizon on this complete list
+    instead of rediscovering an old high score after a paragraph has grown.
     """
 
     words = combined_text.split()
     if len(words) < min_right_tokens + 2:
-        return None
+        return []
     pause_candidates = pause_candidates or {}
     lower = max(2, acoustic_seam - window_tokens)
     upper = min(len(words) - min_right_tokens, acoustic_seam + window_tokens)
@@ -419,28 +448,56 @@ def reconcile_token_boundary(
         ranked.append((max(0.0, min(1.0, score)), index, "+".join(reasons)))
 
     if not ranked:
-        return None
+        return []
     ranked.sort(key=lambda item: item[0], reverse=True)
-    best_score, best_index, reason = ranked[0]
-    runner_up = ranked[1][0] if len(ranked) > 1 else 0.0
-    margin = max(0.0, best_score - runner_up)
-    right_count = len(words) - best_index
-    explicit = "terminal_punctuation" in reason or "completed_quran" in reason
-    required_right = 2 if explicit else min_right_tokens
-    confirmed = bool(
-        right_count >= required_right
-        and best_score >= 0.78
-        and margin >= 0.12
+    results: list[TokenBoundaryReconciliation] = []
+    for rank, (score, index, reason) in enumerate(ranked):
+        competitor = max(
+            (other_score for other_rank, (other_score, _, _) in enumerate(ranked) if other_rank != rank),
+            default=0.0,
+        )
+        margin = max(0.0, score - competitor)
+        right_count = len(words) - index
+        explicit = "terminal_punctuation" in reason or "completed_quran" in reason
+        required_right = 2 if explicit else min_right_tokens
+        results.append(
+            TokenBoundaryReconciliation(
+                split_index=index,
+                left_text=" ".join(words[:index]).strip(),
+                right_text=" ".join(words[index:]).strip(),
+                score=score,
+                margin=margin,
+                confirmed=bool(
+                    right_count >= required_right
+                    and score >= 0.78
+                    and margin >= 0.12
+                ),
+                reason=f"token_timeline_reconciled:{reason}",
+            )
+        )
+    return results
+
+
+def reconcile_token_boundary(
+    combined_text: str,
+    *,
+    acoustic_seam: int,
+    pause_candidates: dict[int, float] | None = None,
+    window_tokens: int = 24,
+    min_right_tokens: int = 3,
+    typical_pause: float = 0.5,
+) -> TokenBoundaryReconciliation | None:
+    """Return the strongest boundary for compatibility callers."""
+
+    ranked = rank_token_boundary_candidates(
+        combined_text,
+        acoustic_seam=acoustic_seam,
+        pause_candidates=pause_candidates,
+        window_tokens=window_tokens,
+        min_right_tokens=min_right_tokens,
+        typical_pause=typical_pause,
     )
-    return TokenBoundaryReconciliation(
-        split_index=best_index,
-        left_text=" ".join(words[:best_index]).strip(),
-        right_text=" ".join(words[best_index:]).strip(),
-        score=best_score,
-        margin=margin,
-        confirmed=confirmed,
-        reason=f"token_timeline_reconciled:{reason}",
-    )
+    return ranked[0] if ranked else None
 
 
 def score_boundary(
@@ -520,10 +577,10 @@ def score_boundary(
         )
 
     kind: BoundaryKind = "natural"
-    if token_count >= 48 and score >= 0.64:
+    if token_count >= 36 and score >= 0.64:
         kind = "soft"
         reasons.append("long_unit_best_break")
-    elif token_count >= 80:
+    elif token_count >= 64:
         kind = "soft"
         score = max(score, 0.56)
         reasons.append("long_unit_best_available_break")

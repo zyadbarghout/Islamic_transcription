@@ -5,15 +5,18 @@ import struct
 from array import array
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from types import SimpleNamespace
+from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.asr_selection import AsrSelectionPolicy
+from app.asr_selection import AsrSelectionPolicy, trim_previous_verification_overlap
 from app.live_broker import LiveEventBroker
 from app.live_models import (
     EngineHypothesis,
+    LiveDraft,
     LiveReference,
     LiveSegment,
     LiveSessionCreate,
@@ -54,6 +57,7 @@ from app.references import LocalReferenceStore
 from app.schemas import ReferenceMatch
 from app.services import ReferenceService, normalize_arabic, references
 from app.semantic_boundaries import (
+    TokenBoundaryReconciliation,
     reconcile_token_boundary,
     right_context_confirms_boundary,
     score_boundary,
@@ -92,6 +96,18 @@ class FakeRelay:
         self.events.append(event)
 
 
+def timed_tokens(text: str, *, start: float = 0.0, step: float = 0.35):
+    return [
+        StableAsrToken(
+            text=word,
+            start_seconds=start + index * step,
+            end_seconds=start + index * step + min(0.25, step * 0.75),
+            posterior=0.9,
+        )
+        for index, word in enumerate(text.split())
+    ]
+
+
 @pytest.fixture(autouse=True)
 def isolated_api_runtime(tmp_path, monkeypatch):
     """Keep API tests from creating fake sessions in the operator database."""
@@ -104,6 +120,7 @@ def isolated_api_runtime(tmp_path, monkeypatch):
         "pipeline",
         LivePipeline(store, broker, FakeTranslations(), FakeRelay()),
     )
+
     async def models_ready(_session):
         return True
 
@@ -177,6 +194,75 @@ def test_sqlite_restart_replays_text_and_enforces_revisions(tmp_path):
         )
 
 
+def test_live_draft_restart_and_atomic_commits_preserve_semantic_order(tmp_path):
+    path = tmp_path / "live-draft-restart.sqlite3"
+    first = LiveStore(path)
+    session = create_session(first)
+    words = "الحمد لله رب العالمين نحمده ونستعينه ونستغفره ونتوب إليه في كل حين ما يفتح الله للناس".split()
+    saved = first.save_live_draft(
+        LiveDraft(
+            session_id=session.id,
+            finalized_text=" ".join(words),
+            stable_tokens=timed_tokens(" ".join(words)),
+            asr_provider="nemotron:test",
+            start_seconds=0,
+            end_seconds=6,
+        ),
+        expected_revision=0,
+    )
+
+    restarted = LiveStore(path)
+    recovered = restarted.live_draft(session.id)
+    assert recovered is not None
+    assert recovered.id == saved.id
+    assert recovered.finalized_text == " ".join(words)
+
+    first_caption = LiveSegment(
+        id=recovered.id,
+        session_id=session.id,
+        arabic_text=" ".join(words[:12]),
+        asr_provider=recovered.asr_provider,
+        start_seconds=0,
+        end_seconds=4.2,
+    )
+    remainder = recovered.model_copy(
+        update={
+            "id": uuid4(),
+            "token_cursor": 12,
+            "finalized_text": " ".join(words[12:]),
+            "stable_tokens": timed_tokens(" ".join(words[12:]), start=4.2),
+            "start_seconds": 4.2,
+        }
+    )
+    committed, remaining = restarted.commit_live_draft(
+        expected_revision=recovered.revision,
+        segment=first_caption,
+        remainder=remainder,
+    )
+    assert committed.semantic_sequence == 1
+    assert remaining is not None
+    assert remaining.token_cursor == 12
+    assert [item.id for item in restarted.segments(session.id)] == [committed.id]
+
+    second_caption = LiveSegment(
+        id=remaining.id,
+        session_id=session.id,
+        arabic_text=remaining.finalized_text,
+        asr_provider=remaining.asr_provider,
+        start_seconds=remaining.start_seconds,
+        end_seconds=remaining.end_seconds,
+    )
+    second, no_remainder = restarted.commit_live_draft(
+        expected_revision=remaining.revision,
+        segment=second_caption,
+        remainder=None,
+    )
+    assert no_remainder is None
+    assert second.semantic_sequence == 2
+    assert restarted.live_draft(session.id) is None
+    assert [item.semantic_sequence for item in restarted.segments(session.id)] == [1, 2]
+
+
 def test_segment_queries_use_speech_time_not_row_creation_time(tmp_path):
     store = LiveStore(tmp_path / "speech-order.sqlite3")
     session = create_session(store)
@@ -203,6 +289,7 @@ def test_segment_queries_use_speech_time_not_row_creation_time(tmp_path):
         earlier.id,
         later.id,
     ]
+
 
 def test_sqlite_keeps_reviewer_visible_revision_history(tmp_path):
     store = LiveStore(tmp_path / "live.sqlite3")
@@ -706,9 +793,7 @@ def test_energy_bridge_cannot_turn_steady_room_noise_into_endless_speech(
                 on_hypothesis=lambda item: _append(finals, item),
                 on_degraded=lambda _reason: _noop(),
                 on_recovered=lambda _component: _noop(),
-                on_speech_ended=lambda _ended, reason: _append(
-                    boundaries, reason
-                ),
+                on_speech_ended=lambda _ended, reason: _append(boundaries, reason),
             ),
         )
         speech.last_partial_at = float("inf")
@@ -1363,15 +1448,53 @@ def test_pcm_stream_sends_each_audio_command_exactly_once():
     assert len(socket.messages) == 1
 
 
+def test_pcm_transport_recovers_stable_progress_from_repeated_raw_snapshots():
+    assert (
+        WhisperKitPCMStream._agreed_word_prefix(
+            "قال الله سبحانه وتعالى إن",
+            "قال الله سبحانه وتعالى إن الله",
+        )
+        == "قال الله سبحانه وتعالى إن"
+    )
+    assert (
+        WhisperKitPCMStream._monotonic_stable(
+            "قال الله سبحانه",
+            "قال الله سبحانه وتعالى إن",
+        )
+        == "قال الله سبحانه وتعالى إن"
+    )
+    # A decoder revision may not make already displayed stable speech shrink.
+    assert (
+        WhisperKitPCMStream._monotonic_stable(
+            "قال الله سبحانه وتعالى",
+            "قال ربنا سبحانه",
+        )
+        == "قال الله سبحانه وتعالى"
+    )
+    assert (
+        WhisperKitPCMStream._prefer_confirmed_stable(
+            "قال الله",
+            "قال الله سبحانه وتعالى إن",
+        )
+        == "قال الله سبحانه وتعالى إن"
+    )
+
+
 def test_one_repeated_boundary_word_is_never_silently_removed():
-    assert AdaptiveLocalSpeechSession._trim_text_overlap(
-        "قال عبد الله",
-        "الله سبحانه وتعالى رحيم",
-    ) == "الله سبحانه وتعالى رحيم"
-    assert join_semantic_arabic(
-        "قال عبد الله",
-        "الله سبحانه وتعالى رحيم",
-    ) == "قال عبد الله الله سبحانه وتعالى رحيم"
+    assert (
+        AdaptiveLocalSpeechSession._trim_text_overlap(
+            "قال عبد الله",
+            "الله سبحانه وتعالى رحيم",
+        )
+        == "الله سبحانه وتعالى رحيم"
+    )
+    assert (
+        join_semantic_arabic(
+            "قال عبد الله",
+            "الله سبحانه وتعالى رحيم",
+        )
+        == "قال عبد الله الله سبحانه وتعالى رحيم"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1379,7 +1502,11 @@ def test_one_repeated_boundary_word_is_never_silently_removed():
     [
         ("اتقوا الل", "الله حق تقاته", "اتقوا الله حق تقاته"),
         ("وأشهد أن محم", "محمدا عبده ورسوله", "وأشهد أن محمدا عبده ورسوله"),
-        ("أحمده سبحانه وأشكره وأست", "وأستعينه وأستغفره", "أحمده سبحانه وأشكره وأستعينه وأستغفره"),
+        (
+            "أحمده سبحانه وأشكره وأست",
+            "وأستعينه وأستغفره",
+            "أحمده سبحانه وأشكره وأستعينه وأستغفره",
+        ),
     ],
 )
 def test_complete_overlap_word_replaces_truncated_boundary_prefix(
@@ -1601,9 +1728,103 @@ def test_decoder_progress_keeps_quiet_speech_in_one_acoustic_stream(tmp_path):
         return None
 
     asyncio.run(exercise())
-    assert [item.text for item in finals] == [
-        "الكلام الهادئ بقي متصلا حتى انتهى"
-    ]
+    assert [item.text for item in finals] == ["الكلام الهادئ بقي متصلا حتى انتهى"]
+
+
+def test_complete_clause_can_checkpoint_before_eight_seconds(tmp_path):
+    store = LiveStore(tmp_path / "content-checkpoint.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    finals: list[EngineHypothesis] = []
+    voice = array("h", [1600] * 1600).tobytes()
+    silence = bytes(3200)
+    text = "إن الإيمان بالله يمنح المؤمن يقينا وصبرا عند الشدائد كلها"
+
+    class Stream:
+        def __init__(self):
+            self.callbacks = {}
+            self.starts = 0
+            self.finalized = 0
+
+        async def start_utterance(self, **kwargs):
+            self.starts += 1
+            utterance_id = f"stream-{self.starts}"
+            self.callbacks[utterance_id] = kwargs["on_partial"]
+            return utterance_id
+
+        async def append(self, utterance_id, pcm):
+            if pcm != voice:
+                return
+            await self.callbacks[utterance_id](
+                utterance_id,
+                EngineHypothesis(
+                    text=text,
+                    stable_text=text,
+                    final=False,
+                    provider="nemotron:test",
+                    end_seconds=4.0,
+                ),
+                text,
+            )
+
+        async def finalize(self, utterance_id, *, timeout):
+            self.finalized += 1
+            return EngineHypothesis(
+                text=text,
+                final=True,
+                provider="nemotron:test",
+                utterance_id=utterance_id,
+            )
+
+        async def discard(self, _utterance_id):
+            return None
+
+        async def close(self):
+            return None
+
+    class Client:
+        streaming_available = True
+
+        def __init__(self):
+            self.stream = Stream()
+
+        async def open_pcm_stream(self):
+            return self.stream
+
+    async def exercise():
+        client = Client()
+        speech = AdaptiveLocalSpeechSession(
+            session,
+            client,
+            SpeechSessionCallbacks(
+                on_hypothesis=lambda item: _append(finals, item),
+                on_degraded=lambda _reason: _noop(),
+                on_recovered=lambda _component: _noop(),
+            ),
+        )
+        speech.vad.is_speech = lambda pcm: pcm == voice
+        await speech.start()
+        for seq in range(40):
+            await speech.push(voice, seq)
+        for seq in range(40, 50):
+            await speech.push(silence, seq)
+            if client.stream.finalized:
+                break
+        await asyncio.wait_for(speech._final_queue.join(), timeout=1)
+        assert client.stream.finalized == 1
+        # The content-sensitive checkpoint fired before the old universal
+        # 1.5-second early silence and before the eight-second target.
+        assert speech._elapsed_seconds < 5.5
+        await speech.close()
+
+    async def _append(items, item):
+        if item.final:
+            items.append(item)
+
+    async def _noop():
+        return None
+
+    asyncio.run(exercise())
+    assert finals and finals[0].text == text
 
 
 def test_stalled_stream_is_replaced_and_unprocessed_audio_is_replayed(tmp_path):
@@ -1815,14 +2036,568 @@ def test_nemotron_handoff_keeps_receiving_when_vad_misses_next_words(tmp_path):
     assert "الْمَلَائِكَةِ رُسُلًا" in partials
 
 
+def test_delayed_standby_output_is_fully_replayed_before_manager_replacement(
+    tmp_path,
+):
+    """Reproduce the venue loss between جاعل الملائك and لأجنحة.
+
+    The standby decoder deliberately takes longer than the normal live window
+    to expose its first non-overlap words while VAD misses all of them.
+    Accepted PCM must remain owned and be replayed before a blank manager is
+    discarded; semantic settlement remains gated until replacement text.
+    """
+
+    store = LiveStore(tmp_path / "delayed-standby.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    finals: list[str] = []
+    partials: list[str] = []
+    handoff_states: list[bool] = []
+    degradeds: list[str] = []
+    voice = array("h", [1_600] * 1_600).tobytes()
+    silence = bytes(3_200)
+    quiet_continuation = array("h", [40] * 1_600).tobytes()
+
+    class Stream:
+        def __init__(self):
+            self.starts: list[str] = []
+            self.callbacks = {}
+            self.progress_callbacks = {}
+            self.started_at: dict[str, float] = {}
+            self.audio_seconds: dict[str, float] = {}
+            self.discarded: list[str] = []
+            self.emitted_second = False
+
+        async def start_utterance(self, **kwargs):
+            utterance_id = f"stream-{len(self.starts) + 1}"
+            self.starts.append(utterance_id)
+            self.callbacks[utterance_id] = kwargs["on_partial"]
+            self.progress_callbacks[utterance_id] = kwargs.get("on_progress")
+            self.started_at[utterance_id] = kwargs["started_at"]
+            self.audio_seconds[utterance_id] = 0.0
+            return utterance_id
+
+        async def append(self, utterance_id, pcm):
+            self.audio_seconds[utterance_id] += len(pcm) / 32_000
+            if self.progress_callbacks[utterance_id] is not None:
+                await self.progress_callbacks[utterance_id](
+                    utterance_id,
+                    int(self.audio_seconds[utterance_id] * 1_000),
+                    1,
+                )
+            if utterance_id == "stream-1":
+                text = "فَاطِرِ السَّمَاوَاتِ وَالْأَرْضِ جَاعِلِ الْمَلَائِك"
+                if pcm != silence:
+                    await self.callbacks[utterance_id](
+                        utterance_id,
+                        EngineHypothesis(
+                            text=text,
+                            stable_text=text,
+                            final=False,
+                            provider="nemotron:test",
+                            end_seconds=(
+                                self.started_at[utterance_id]
+                                + self.audio_seconds[utterance_id]
+                            ),
+                        ),
+                        text,
+                    )
+                return
+            # Model a decoder that needs several cache frames before the quiet
+            # boundary words become stable. This exceeds the deleted 2.5 s
+            # discard path.
+            if self.audio_seconds[utterance_id] < 4.0:
+                return
+            self.emitted_second = True
+            text = "وَالْأَرْضِ جَاعِلِ الْمَلَائِكَةِ " "رُسُلًا أُولِي أَجْنِحَةٍ"
+            await self.callbacks[utterance_id](
+                utterance_id,
+                EngineHypothesis(
+                    text=text,
+                    stable_text=text,
+                    final=False,
+                    provider="nemotron:test",
+                    end_seconds=(
+                        self.started_at[utterance_id] + self.audio_seconds[utterance_id]
+                    ),
+                ),
+                text,
+            )
+
+        async def finalize(self, utterance_id, *, timeout):
+            text = (
+                "فَاطِرِ السَّمَاوَاتِ وَالْأَرْضِ جَاعِلِ الْمَلَائِك"
+                if utterance_id == "stream-1"
+                else ("وَالْأَرْضِ جَاعِلِ الْمَلَائِكَةِ " "رُسُلًا أُولِي أَجْنِحَةٍ")
+            )
+            return EngineHypothesis(
+                text=text,
+                final=True,
+                provider="nemotron:test",
+                utterance_id=utterance_id,
+            )
+
+        async def discard(self, utterance_id):
+            self.discarded.append(utterance_id)
+
+        async def close(self):
+            return None
+
+    class Client:
+        streaming_available = True
+
+        def __init__(self):
+            self.stream = Stream()
+
+        async def open_pcm_stream(self):
+            return self.stream
+
+    async def exercise():
+        client = Client()
+        speech = AdaptiveLocalSpeechSession(
+            session,
+            client,
+            SpeechSessionCallbacks(
+                on_hypothesis=lambda item: capture(item),
+                on_degraded=lambda reason: capture_degraded(reason),
+                on_recovered=lambda _component: noop(),
+                on_handoff_state=lambda pending: capture_handoff(pending),
+            ),
+        )
+        speech.pause_sensitive_target_seconds = 0.5
+        speech.target_endpoint_silence_seconds = 0.2
+        speech.vad.is_speech = lambda pcm: pcm == voice
+        await speech.start()
+        for seq in range(6):
+            await speech.push(voice, seq)
+        for seq in range(6, 10):
+            await speech.push(silence, seq)
+            if speech._handoff_awaiting_voice:
+                break
+        await speech._final_queue.join()
+        assert handoff_states == [True]
+
+        for seq in range(10, 55):
+            await speech.push(quiet_continuation, seq)
+            if client.stream.emitted_second:
+                break
+
+        await speech._final_queue.join()
+        assert "stream-2" in client.stream.discarded
+        assert "stream-3" in client.stream.starts
+        assert any("رُسُلًا أُولِي أَجْنِحَةٍ" in text for text in partials), (
+            partials,
+            degradeds,
+        )
+        # Once stable continuation appears it is safe to release the semantic
+        # gate; the same stream remains the owner until a real endpoint/close.
+        assert handoff_states == [True, False]
+        await speech.close()
+        assert len(finals) >= 2
+
+    async def capture(item):
+        if item.final:
+            finals.append(item.text)
+        elif item.stable_text:
+            partials.append(item.stable_text)
+
+    async def capture_handoff(pending):
+        handoff_states.append(pending)
+
+    async def capture_degraded(reason):
+        degradeds.append(reason)
+
+    async def noop():
+        return None
+
+    asyncio.run(exercise())
+    assert finals[0].endswith("جَاعِلِ الْمَلَائِك")
+    assert any("الْمَلَائِكَةِ رُسُلًا أُولِي أَجْنِحَةٍ" in item for item in finals[1:])
+
+
+def test_textless_handoff_replays_every_owned_sample_before_replacement(
+    tmp_path,
+):
+    """A progressing but blank manager must not erase its first 2.8 seconds."""
+
+    store = LiveStore(tmp_path / "textless-handoff-replay.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    partials: list[str] = []
+    voice = array("h", [1_600] * 1_600).tobytes()
+    silence = bytes(3_200)
+    quiet_speech = array("h", [40] * 1_600).tobytes()
+
+    class Stream:
+        def __init__(self):
+            self.starts: list[str] = []
+            self.callbacks = {}
+            self.appended: list[tuple[str, bytes]] = []
+            self.discarded: list[str] = []
+
+        async def start_utterance(self, **kwargs):
+            utterance_id = f"stream-{len(self.starts) + 1}"
+            self.starts.append(utterance_id)
+            self.callbacks[utterance_id] = kwargs["on_partial"]
+            return utterance_id
+
+        async def append(self, utterance_id, pcm):
+            self.appended.append((utterance_id, pcm))
+            if utterance_id == "stream-1" and pcm != silence:
+                text = "وشر الأمور محدثاتها وكل محدثة بدعة"
+            elif utterance_id == "stream-3":
+                text = "وكل بدعة ضلالة وكل ضلالة في النار"
+            else:
+                # stream-2 acknowledges/processes PCM but produces no tokens,
+                # matching the recorded 3999 ms -> 2300 ms reset.
+                return
+            await self.callbacks[utterance_id](
+                utterance_id,
+                EngineHypothesis(
+                    text=text,
+                    stable_text=text,
+                    final=False,
+                    provider="nemotron:test",
+                ),
+                text,
+            )
+
+        async def finalize(self, utterance_id, *, timeout):
+            if utterance_id == "stream-2":
+                raise NoSpeechDetected("blank manager")
+            text = (
+                "وشر الأمور محدثاتها وكل محدثة بدعة"
+                if utterance_id == "stream-1"
+                else "وكل بدعة ضلالة وكل ضلالة في النار"
+            )
+            return EngineHypothesis(
+                text=text,
+                final=True,
+                provider="nemotron:test",
+                utterance_id=utterance_id,
+            )
+
+        async def discard(self, utterance_id):
+            self.discarded.append(utterance_id)
+
+        async def close(self):
+            return None
+
+    class Client:
+        streaming_available = True
+
+        def __init__(self):
+            self.stream = Stream()
+
+        async def open_pcm_stream(self):
+            return self.stream
+
+    async def exercise():
+        client = Client()
+        speech = AdaptiveLocalSpeechSession(
+            session,
+            client,
+            SpeechSessionCallbacks(
+                on_hypothesis=lambda item: capture(item),
+                on_degraded=lambda _reason: noop(),
+                on_recovered=lambda _component: noop(),
+            ),
+        )
+        speech.pause_sensitive_target_seconds = 0.5
+        speech.target_endpoint_silence_seconds = 0.2
+        speech.handoff_finalize_seconds = 0.25
+        speech.vad.is_speech = lambda pcm: pcm == voice
+        await speech.start()
+        for seq in range(6):
+            await speech.push(voice, seq)
+        for seq in range(6, 10):
+            await speech.push(silence, seq)
+            if speech._handoff_awaiting_voice:
+                break
+        await speech._final_queue.join()
+
+        for seq in range(10, 35):
+            await speech.push(quiet_speech, seq)
+            if "stream-3" in client.stream.starts:
+                break
+
+        replayed = b"".join(
+            pcm
+            for utterance_id, pcm in client.stream.appended
+            if utterance_id == "stream-3"
+        )
+        assert client.stream.starts[:3] == ["stream-1", "stream-2", "stream-3"]
+        assert "stream-2" in client.stream.discarded
+        assert len(replayed) > int(2.0 * speech.bytes_per_second)
+        assert any("وكل بدعة ضلالة" in text for text in partials)
+        await speech.close()
+
+    async def capture(item):
+        if not item.final and item.stable_text:
+            partials.append(item.stable_text)
+
+    async def noop():
+        return None
+
+    asyncio.run(exercise())
+
+
+def test_overlap_only_native_final_recovers_unowned_pcm_before_erasure(tmp_path):
+    """A final containing only replayed words cannot silently own later PCM."""
+
+    store = LiveStore(tmp_path / "overlap-only-recovery.sqlite3")
+    session = create_session(store, asr_engine="adaptive")
+    finals: list[str] = []
+    gaps: list[tuple[str, int]] = []
+
+    class Stream:
+        async def finalize(self, utterance_id, *, timeout):
+            return EngineHypothesis(
+                text="وكل محدثة بدعة",
+                final=True,
+                provider="nemotron:test",
+                utterance_id=utterance_id,
+            )
+
+    class Primary:
+        streaming_available = True
+
+    class Recovery:
+        def __init__(self):
+            self.calls = 0
+
+        async def transcribe(self, pcm, locale, prompt):
+            self.calls += 1
+            return EngineHypothesis(
+                text=("وكل محدثة بدعة وكل بدعة ضلالة " "وكل ضلالة في النار"),
+                final=True,
+                provider="cohere:test",
+            )
+
+    async def exercise():
+        recovery = Recovery()
+        speech = AdaptiveLocalSpeechSession(
+            session,
+            Primary(),
+            SpeechSessionCallbacks(
+                on_hypothesis=lambda item: capture(item),
+                on_degraded=lambda _reason: noop(),
+                on_recovered=lambda _component: noop(),
+                on_audio_gap=lambda reason, byte_count: capture_gap(
+                    reason,
+                    byte_count,
+                ),
+            ),
+            recovery_client=recovery,
+        )
+        speech._pcm_stream = Stream()
+        speech._last_final_text = "وشر الأمور محدثاتها وكل محدثة بدعة"
+        pcm = array("h", [1_100] * (16_000 * 3)).tobytes()
+        await speech._transcribe_inner(
+            pcm,
+            final=True,
+            start=8.0,
+            end=11.0,
+            deduplicate_overlap=True,
+            boundary_reason="silence",
+            boundary_pause_seconds=0.8,
+            stream_utterance_id="stream-2",
+            utterance_id="stream-2",
+        )
+        assert recovery.calls == 1
+
+    async def capture(item):
+        if item.final:
+            finals.append(item.text)
+
+    async def capture_gap(reason, byte_count):
+        gaps.append((reason, byte_count))
+
+    async def noop():
+        return None
+
+    asyncio.run(exercise())
+    assert finals == ["وكل بدعة ضلالة وكل ضلالة في النار"]
+    assert gaps == []
+
+
+def test_native_final_timeout_recovers_same_pcm_instead_of_dropping_it(tmp_path):
+    store = LiveStore(tmp_path / "native-timeout-recovery.sqlite3")
+    session = create_session(store, asr_engine="adaptive")
+    finals: list[str] = []
+    degradeds: list[str] = []
+    gaps: list[tuple[str, int]] = []
+
+    class Stream:
+        async def finalize(self, utterance_id, *, timeout):
+            raise TimeoutError("native manager stopped responding")
+
+    class Primary:
+        streaming_available = True
+
+    class Recovery:
+        async def transcribe(self, pcm, locale, prompt):
+            return EngineHypothesis(
+                text="إن الله كان عليكم رقيبا",
+                final=True,
+                provider="cohere:test",
+            )
+
+    async def exercise():
+        speech = AdaptiveLocalSpeechSession(
+            session,
+            Primary(),
+            SpeechSessionCallbacks(
+                on_hypothesis=lambda item: capture(item),
+                on_degraded=lambda reason: capture_degraded(reason),
+                on_recovered=lambda _component: noop(),
+                on_audio_gap=lambda reason, byte_count: capture_gap(
+                    reason,
+                    byte_count,
+                ),
+            ),
+            recovery_client=Recovery(),
+        )
+        speech._pcm_stream = Stream()
+        pcm = array("h", [1_000] * 32_000).tobytes()
+        await speech._transcribe_inner(
+            pcm,
+            final=True,
+            start=0.0,
+            end=2.0,
+            deduplicate_overlap=False,
+            boundary_reason="silence",
+            boundary_pause_seconds=0.8,
+            stream_utterance_id="stream-timeout",
+            utterance_id="stream-timeout",
+        )
+
+    async def capture(item):
+        if item.final:
+            finals.append(item.text)
+
+    async def capture_degraded(reason):
+        degradeds.append(reason)
+
+    async def capture_gap(reason, byte_count):
+        gaps.append((reason, byte_count))
+
+    async def noop():
+        return None
+
+    asyncio.run(exercise())
+    assert finals == ["إن الله كان عليكم رقيبا"]
+    assert any(reason.startswith("local_asr_stream_final:TimeoutError") for reason in degradeds)
+    assert gaps == []
+
+
+def test_close_finalizes_unresolved_handoff_instead_of_erasing_it(tmp_path):
+    store = LiveStore(tmp_path / "close-handoff.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    finals: list[str] = []
+    voice = array("h", [1_600] * 1_600).tobytes()
+    silence = bytes(3_200)
+
+    class Stream:
+        def __init__(self):
+            self.starts: list[str] = []
+            self.callbacks = {}
+            self.discarded: list[str] = []
+
+        async def start_utterance(self, **kwargs):
+            utterance_id = f"stream-{len(self.starts) + 1}"
+            self.starts.append(utterance_id)
+            self.callbacks[utterance_id] = kwargs["on_partial"]
+            return utterance_id
+
+        async def append(self, utterance_id, pcm):
+            if utterance_id != "stream-1" or pcm == silence:
+                return
+            text = "فاطر السماوات والأرض جاعل الملائك"
+            await self.callbacks[utterance_id](
+                utterance_id,
+                EngineHypothesis(
+                    text=text,
+                    stable_text=text,
+                    final=False,
+                    provider="nemotron:test",
+                ),
+                text,
+            )
+
+        async def finalize(self, utterance_id, *, timeout):
+            return EngineHypothesis(
+                text=(
+                    "فاطر السماوات والأرض جاعل الملائك"
+                    if utterance_id == "stream-1"
+                    else "والأرض جاعل الملائكة رسلا أولي أجنحة"
+                ),
+                final=True,
+                provider="nemotron:test",
+                utterance_id=utterance_id,
+            )
+
+        async def discard(self, utterance_id):
+            self.discarded.append(utterance_id)
+
+        async def close(self):
+            return None
+
+    class Client:
+        streaming_available = True
+
+        def __init__(self):
+            self.stream = Stream()
+
+        async def open_pcm_stream(self):
+            return self.stream
+
+    async def exercise():
+        client = Client()
+        speech = AdaptiveLocalSpeechSession(
+            session,
+            client,
+            SpeechSessionCallbacks(
+                on_hypothesis=lambda item: capture(item),
+                on_degraded=lambda _reason: noop(),
+                on_recovered=lambda _component: noop(),
+            ),
+        )
+        speech.pause_sensitive_target_seconds = 0.5
+        speech.target_endpoint_silence_seconds = 0.2
+        speech.vad.is_speech = lambda pcm: pcm == voice
+        await speech.start()
+        for seq in range(6):
+            await speech.push(voice, seq)
+        for seq in range(6, 10):
+            await speech.push(silence, seq)
+            if speech._handoff_awaiting_voice:
+                break
+        await speech._final_queue.join()
+        # Start stream-2 with its replay seed but deliberately emit no partial.
+        await speech.push(silence, 10)
+        assert speech._stream_utterance_id == "stream-2"
+        await speech.close()
+        assert "stream-2" not in client.stream.discarded
+
+    async def capture(item):
+        if item.final:
+            finals.append(item.text)
+
+    async def noop():
+        return None
+
+    asyncio.run(exercise())
+    assert finals == [
+        "فاطر السماوات والأرض جاعل الملائك",
+        "الملائكة رسلا أولي أجنحة",
+    ]
+
+
 def test_quran_continuation_probe_tolerates_an_unfinished_last_asr_token(
     tmp_path,
 ):
     store = LiveStore(tmp_path / "continuation-probe.sqlite3")
     session = create_session(store, asr_engine="nemotron")
-    complete_prefix = normalize_arabic(
-        "الْحَمْدُ لِلَّهِ فَاطِرِ السَّمَاوَاتِ وَالْأَرْضِ جاعِلِ"
-    )
+    complete_prefix = normalize_arabic("الْحَمْدُ لِلَّهِ فَاطِرِ السَّمَاوَاتِ وَالْأَرْضِ جاعِلِ")
 
     def continuation_probe(text: str) -> bool:
         return normalize_arabic(text) == complete_prefix
@@ -1838,13 +2613,13 @@ def test_quran_continuation_probe_tolerates_an_unfinished_last_asr_token(
         semantic_continuation_probe=continuation_probe,
     )
 
-    assert speech._semantic_continuation_expected(
-        "الْحَمْدُ لِلَّهِ فَاطِرِ السَّمَاوَاتِ وَالْأَرْضِ "
-        "جاعِلِ الْمَلاَئِ"
-    ) is True
-    assert speech._semantic_continuation_expected(
-        "نحمده ونستعينه ونستغفره"
-    ) is False
+    assert (
+        speech._semantic_continuation_expected(
+            "الْحَمْدُ لِلَّهِ فَاطِرِ السَّمَاوَاتِ وَالْأَرْضِ " "جاعِلِ الْمَلاَئِ"
+        )
+        is True
+    )
+    assert speech._semantic_continuation_expected("نحمده ونستعينه ونستغفره") is False
 
 
 def test_boundary_handoff_default_preserves_more_than_one_second(
@@ -2651,6 +3426,15 @@ def test_pipeline_persists_and_emits_the_complete_translation_bundle_atomically(
         "en": "EN: إن الصبر نور",
         "de": "DE: إن الصبر نور",
     }
+    events = store.events_after(session.id, 0)
+    event_types = [event.type for event in events]
+    assert event_types.count("segment.source_ready") == 1
+    assert event_types.index("segment.source_ready") < event_types.index(
+        "translation.started"
+    )
+    persisted = store.segments(session.id)[0]
+    assert persisted.source_status == "ready"
+    assert persisted.source_ready_at is not None
 
 
 def test_partial_hadith_correction_uses_only_reviewed_corpus_excerpts(
@@ -3451,6 +4235,8 @@ def test_adaptive_semantic_boundary_defaults(tmp_path, monkeypatch):
         "SEMANTIC_SOFT_TOKENS",
         "SEMANTIC_MAX_TOKENS",
         "SEMANTIC_NATURAL_MIN_TOKENS",
+        "SEMANTIC_REASSIGNMENT_MAX_TAIL_TOKENS",
+        "SEMANTIC_REASSIGNMENT_MIN_LEFT_TOKENS",
         "SEMANTIC_AUDIO_CAPACITY_SECONDS",
         "SEMANTIC_UNIT_GRACE_SECONDS",
         "SEMANTIC_INCOMPLETE_GRACE_SECONDS",
@@ -3466,9 +4252,11 @@ def test_adaptive_semantic_boundary_defaults(tmp_path, monkeypatch):
         FakeRelay(),
     )
 
-    assert pipeline.semantic_soft_tokens == 48
-    assert pipeline.semantic_max_tokens == 80
-    assert pipeline.semantic_natural_min_tokens == 20
+    assert pipeline.semantic_soft_tokens == 36
+    assert pipeline.semantic_max_tokens == 64
+    assert pipeline.semantic_natural_min_tokens == 16
+    assert pipeline.semantic_reassignment_max_tail_tokens == 6
+    assert pipeline.semantic_reassignment_min_left_tokens == 8
     assert pipeline.semantic_audio_capacity_seconds == 90.0
     assert pipeline.semantic_grace_seconds == 1.5
     assert pipeline.semantic_incomplete_grace_seconds == 3.0
@@ -3496,16 +4284,90 @@ def test_content_boundary_uses_arabic_syntax_and_speaker_cadence():
 
 
 def test_unstable_decoder_tail_cannot_close_mid_word():
-    assert AdaptiveLocalSpeechSession._stream_tail_is_unstable(
-        "يَا أَيُّهَا النَّاسُ اتَّق",
-        "يَا أَيُّهَا النَّاسُ",
-    ) is True
-    assert AdaptiveLocalSpeechSession._stream_tail_is_unstable(
-        "يَا أَيُّهَا النَّاسُ اتَّقُوا رَبَّكُمْ",
-        "يَا أَيُّهَا النَّاسُ اتَّقُوا رَبَّكُمْ",
-    ) is False
+    assert (
+        AdaptiveLocalSpeechSession._stream_tail_is_unstable(
+            "يَا أَيُّهَا النَّاسُ اتَّق",
+            "يَا أَيُّهَا النَّاسُ",
+        )
+        is True
+    )
+    assert (
+        AdaptiveLocalSpeechSession._stream_tail_is_unstable(
+            "يَا أَيُّهَا النَّاسُ اتَّقُوا رَبَّكُمْ",
+            "يَا أَيُّهَا النَّاسُ اتَّقُوا رَبَّكُمْ",
+        )
+        is False
+    )
     assert AdaptiveLocalSpeechSession._unstable_tail_settle_seconds(0.3) == 0.62
     assert AdaptiveLocalSpeechSession._unstable_tail_settle_seconds(0.7) == 0.82
+
+
+def test_forced_handoff_withholds_the_unresolved_edge_word():
+    segment = LiveSegment(
+        session_id=uuid4(),
+        arabic_text="أحمده سبحانه وأست",
+        asr_provider="nemotron:test",
+    )
+    visible, pending = LivePipeline._final_display_text(
+        segment,
+        EngineHypothesis(
+            text=segment.arabic_text,
+            stable_text=segment.arabic_text,
+            final=True,
+            provider="nemotron:test",
+            boundary_reason="forced",
+            boundary_pause_seconds=0.0,
+        ),
+    )
+
+    assert visible == "أحمده سبحانه"
+    assert pending is True
+
+    visible, pending = LivePipeline._final_display_text(
+        segment,
+        EngineHypothesis(
+            text=segment.arabic_text,
+            stable_text=segment.arabic_text,
+            final=True,
+            provider="nemotron:test",
+            boundary_reason="silence",
+            boundary_pause_seconds=0.8,
+        ),
+    )
+    assert visible == segment.arabic_text
+    assert pending is False
+
+
+def test_forced_handoff_cannot_publish_an_unresolved_edge_word(tmp_path):
+    store = LiveStore(tmp_path / "forced-edge.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    broker = LiveEventBroker(store)
+    pipeline = LivePipeline(store, broker, FakeTranslations(), FakeRelay())
+
+    async def exercise():
+        segment = await pipeline.final(
+            session.id,
+            EngineHypothesis(
+                text="أحمده سبحانه وأست",
+                stable_text="أحمده سبحانه وأست",
+                final=True,
+                provider="nemotron:test",
+                utterance_id="forced-edge",
+                boundary_reason="forced",
+                boundary_pause_seconds=0.0,
+            ),
+            wait_for_continuation=True,
+        )
+        await asyncio.sleep(0)
+        return segment
+
+    segment = asyncio.run(exercise())
+    assert segment.stage == "assembling"
+    events = store.events_after(session.id, 0)
+    final = next(event for event in events if event.type == "asr.final")
+    assert final.payload["display_stable_text"] == "أحمده سبحانه"
+    assert final.payload["edge_tail_pending"] is True
+    assert not any(event.type == "semantic.unit_ready" for event in events)
 
 
 def test_normal_pause_closes_a_complete_clause_but_not_an_attribution():
@@ -3542,31 +4404,46 @@ def test_stable_right_context_balances_semantic_split_and_continuation():
         typical_pause=0.55,
     )
 
-    assert right_context_confirms_boundary(
-        "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
-        "وأشهد أن محمدا",
-        short_pause,
-    ) is True
-    assert right_context_confirms_boundary(
-        "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
-        "بدأ الخطيب موضوعا جديدا",
-        complete,
-    ) is True
-    assert right_context_confirms_boundary(
-        "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
-        "بدأ الخطيب موضوعا جديدا",
-        short_pause,
-    ) is False
-    assert right_context_confirms_boundary(
-        "نحمده ونستعينه ونستغفره ونعوذ بالله",
-        "من شرور أنفسنا ومن سيئات أعمالنا",
-        complete,
-    ) is False
-    assert right_context_confirms_boundary(
-        "أخرج الإمام",
-        "بن حبان رحمه الله",
-        incomplete,
-    ) is False
+    assert (
+        right_context_confirms_boundary(
+            "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
+            "وأشهد أن محمدا",
+            short_pause,
+        )
+        is True
+    )
+    assert (
+        right_context_confirms_boundary(
+            "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
+            "بدأ الخطيب موضوعا جديدا",
+            complete,
+        )
+        is True
+    )
+    assert (
+        right_context_confirms_boundary(
+            "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
+            "بدأ الخطيب موضوعا جديدا",
+            short_pause,
+        )
+        is False
+    )
+    assert (
+        right_context_confirms_boundary(
+            "نحمده ونستعينه ونستغفره ونعوذ بالله",
+            "من شرور أنفسنا ومن سيئات أعمالنا",
+            complete,
+        )
+        is False
+    )
+    assert (
+        right_context_confirms_boundary(
+            "أخرج الإمام",
+            "بن حبان رحمه الله",
+            incomplete,
+        )
+        is False
+    )
 
 
 @pytest.mark.parametrize(
@@ -3618,9 +4495,7 @@ def test_complete_quran_ending_is_strong_boundary_evidence():
     )
     assert decision.natural is True
     assert "completed_quran_verse" in decision.reason
-    assert references.has_likely_quran_continuation(
-        "وبث منهما رجالا كثيرا"
-    ) is True
+    assert references.has_likely_quran_continuation("وبث منهما رجالا كثيرا") is True
 
 
 def test_completed_quran_prefix_is_split_from_following_speech():
@@ -3652,25 +4527,42 @@ def test_semantic_flush_carries_words_after_completed_ayah_forward(tmp_path):
         "مَا يَشَاءُ إِنَّ اللَّهَ عَلَى كُلِّ شَيْءٍ قَدِيرٌ"
     )
 
+    words = f"{verse} مَا يَفْتَحِ الله".split()
+    starts = [index * 0.38 for index in range(len(words))]
+    tokens = [
+        StableAsrToken(
+            text=word,
+            start_seconds=start,
+            end_seconds=start + 0.28,
+            posterior=0.9,
+        )
+        for word, start in zip(words, starts, strict=True)
+    ]
+    verse_count = len(verse.split())
+
     async def exercise():
-        continuation = await pipeline.final(
+        await pipeline.pause_candidate(
+            session.id,
+            tokens[verse_count - 1].end_seconds,
+            tokens[verse_count].start_seconds,
+        )
+        completed = await pipeline.final(
             session.id,
             EngineHypothesis(
-                text=f"{verse} مَا يَفْتَحِ",
+                text=" ".join(words),
+                stable_text=" ".join(words),
+                stable_tokens=tokens,
                 final=True,
                 provider="nemotron:test",
                 start_seconds=0.0,
-                end_seconds=12.0,
+                end_seconds=tokens[-1].end_seconds,
                 boundary_reason="forced",
             ),
             wait_for_continuation=True,
         )
+        continuation = store.live_draft(session.id)
+        assert continuation is not None
         assert pipeline._semantic_pending[session.id] == continuation.id
-        completed = next(
-            item
-            for item in store.segments(session.id)
-            if item.id != continuation.id
-        )
         for task in list(pipeline._enrichment_tasks):
             await task
         return store.segment(completed.id), continuation
@@ -3679,8 +4571,7 @@ def test_semantic_flush_carries_words_after_completed_ayah_forward(tmp_path):
 
     assert completed.arabic_text == verse
     assert completed.boundary_reason == "completed_quran_verse:35:1"
-    assert continuation.arabic_text == "مَا يَفْتَحِ"
-    assert continuation.stage == "assembling"
+    assert continuation.finalized_text == "مَا يَفْتَحِ الله"
     events = store.events_after(session.id, 0)
     ready_index = next(
         index
@@ -3691,7 +4582,7 @@ def test_semantic_flush_carries_words_after_completed_ayah_forward(tmp_path):
         index
         for index, event in enumerate(events)
         if event.type == "asr.final"
-        and event.payload.get("carried_after_quran") == "35:1"
+        and event.payload.get("live_draft", {}).get("finalized_text") == "مَا يَفْتَحِ الله"
     )
     assert ready_index < continuation_index
 
@@ -3741,7 +4632,7 @@ def test_complete_acoustic_fragment_waits_when_speech_resumes(tmp_path, monkeypa
                 final=True,
                 provider="nemotron:test",
                 start_seconds=2.2,
-                end_seconds=5,
+                end_seconds=7,
                 boundary_reason="silence",
                 boundary_pause_seconds=1.1,
             ),
@@ -3835,6 +4726,92 @@ def test_semantic_hard_deadline_never_publishes_a_dependent_tail(
     )
 
 
+def test_atomic_acoustic_final_cannot_skip_a_safe_pause_horizon(tmp_path):
+    store = LiveStore(tmp_path / "atomic-final-horizon.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    pipeline = LivePipeline(
+        store,
+        LiveEventBroker(store),
+        FakeTranslations(),
+        FakeRelay(),
+    )
+    left = (
+        "الحمد لله نحمده ونستعينه ونستغفره ونتوب إليه "
+        "ونثني عليه الخير كله ونشكره"
+    )
+    right = (
+        "ثم نوصيكم عباد الله بتقوى الله في السر والعلن "
+        "والعمل بطاعته واجتناب معصيته"
+    )
+
+    async def exercise():
+        await pipeline.final(
+            session.id,
+            EngineHypothesis(
+                text=left,
+                stable_tokens=timed_tokens(left, start=0.0, step=0.3),
+                final=True,
+                provider="nemotron:test",
+                start_seconds=0,
+                end_seconds=4,
+                boundary_reason="silence",
+                boundary_pause_seconds=1.0,
+                utterance_id="first",
+            ),
+            wait_for_continuation=True,
+        )
+        await pipeline.pause_candidate(session.id, 4.0, 5.0)
+        await pipeline.final(
+            session.id,
+            EngineHypothesis(
+                text=right,
+                stable_tokens=timed_tokens(right, start=5.0, step=0.3),
+                final=True,
+                provider="nemotron:test",
+                start_seconds=5,
+                end_seconds=9,
+                boundary_reason="silence",
+                boundary_pause_seconds=0.7,
+                utterance_id="second",
+            ),
+            wait_for_continuation=True,
+        )
+        if pipeline._enrichment_tasks:
+            await asyncio.gather(*list(pipeline._enrichment_tasks))
+
+    asyncio.run(exercise())
+    segments = store.segments(session.id)
+    assert [segment.arabic_text for segment in segments] == [left]
+    assert store.live_draft(session.id).finalized_text == right
+
+
+def test_cohere_verification_trims_only_previous_caption_preroll():
+    previous = "وبادروا الأعمال الصالحة"
+    current = "أن تشغلوه قم له وكثرت الصدقة"
+    cohere = (
+        "وأعمل الصالحة قبل أن تشغلوا وصلوا الذي بينكم وبين ربكم "
+        "بكثرة ذكركم له وكثرة الصدقة"
+    )
+    assert trim_previous_verification_overlap(previous, cohere, current).startswith(
+        "قبل أن تشغلوا وصلوا"
+    )
+    genuinely_repeated = "الحمد لله رب العالمين ونحمده مرة أخرى"
+    assert trim_previous_verification_overlap(
+        "نختم كلامنا بالحمد لله رب العالمين",
+        genuinely_repeated,
+        genuinely_repeated,
+    ) == genuinely_repeated
+    noisy_overlap = trim_previous_verification_overlap(
+        "ألا أيها الناس توبوا وبادروا الأعمال الصالحة",
+        (
+            "وأعلم العالى الصالحة قبل أن تشغلوا وصلوا الذي بينكم "
+            "وبين ربكم"
+        ),
+        "أن تشغلوه وصلوا وكثرة الصدقة",
+    )
+    assert noisy_overlap.startswith("قبل أن تشغلوا وصلوا")
+
+
 def test_quran_continuation_is_not_finalized_at_jail(tmp_path):
     store = LiveStore(tmp_path / "quran-continuation-watchdog.sqlite3")
     session = create_session(store, asr_engine="nemotron")
@@ -3845,9 +4822,7 @@ def test_quran_continuation_is_not_finalized_at_jail(tmp_path):
         FakeRelay(),
     )
     pipeline.semantic_hard_deadline_seconds = 0.03
-    opening = (
-        "الْحَمْدُ لِلَّهِ فَاطِرِ السَّمَأوَاتِ وَالْأَرْضِ جَاعِل"
-    )
+    opening = "الْحَمْدُ لِلَّهِ فَاطِرِ السَّمَأوَاتِ وَالْأَرْضِ جَاعِل"
 
     async def exercise():
         segment = await pipeline.final(
@@ -3927,7 +4902,7 @@ def test_semantic_hard_deadline_waits_for_active_acoustic_final(tmp_path):
     assert completed.stage != "assembling"
 
 
-def test_substantial_complete_acoustic_unit_commits_before_fast_resume(
+def test_atomic_right_context_confirms_an_explicit_discourse_boundary(
     tmp_path,
     monkeypatch,
 ):
@@ -3944,6 +4919,9 @@ def test_substantial_complete_acoustic_unit_commits_before_fast_resume(
         lambda text, confidence: [],
     )
 
+    first_text = "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى " "وهو بكل شيء عليم"
+    second_text = "وأشهد أن محمدا عبده ورسوله خير الورى"
+
     async def exercise():
         # The next breath has already begun by the time the native final is
         # returned. Keep the candidate pending until the following words show
@@ -3954,10 +4932,9 @@ def test_substantial_complete_acoustic_unit_commits_before_fast_resume(
         first = await pipeline.final(
             session.id,
             EngineHypothesis(
-                text=(
-                    "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى "
-                    "وهو بكل شيء عليم"
-                ),
+                text=first_text,
+                stable_text=first_text,
+                stable_tokens=timed_tokens(first_text, step=0.3),
                 final=True,
                 provider="nemotron:test",
                 start_seconds=0.0,
@@ -3973,7 +4950,9 @@ def test_substantial_complete_acoustic_unit_commits_before_fast_resume(
         second = await pipeline.final(
             session.id,
             EngineHypothesis(
-                text="وأشهد أن محمدا عبده ورسوله خير الورى",
+                text=second_text,
+                stable_text=second_text,
+                stable_tokens=timed_tokens(second_text, start=4.45, step=0.35),
                 final=True,
                 provider="nemotron:test",
                 start_seconds=4.45,
@@ -3983,12 +4962,26 @@ def test_substantial_complete_acoustic_unit_commits_before_fast_resume(
             ),
             wait_for_continuation=True,
         )
-        assert second.id != first.id
+        # A native final delivered seven right-side words without an earlier
+        # partial. The explicit ``وأشهد`` discourse boundary must still be
+        # observed once; otherwise every atomic update larger than six words
+        # can skip its confirmation horizon and grow an unbounded draft.
+        assert second.id == first.id
+        draft = store.live_draft(session.id)
+        assert draft is not None and draft.id != first.id
+        assert draft.finalized_text == second_text
+        assert [item.arabic_text for item in store.segments(session.id)] == [
+            first_text
+        ]
         await pipeline.flush_semantic_unit(session.id)
         await asyncio.gather(*list(pipeline._enrichment_tasks))
 
     asyncio.run(exercise())
-    assert len(store.segments(session.id)) == 2
+    segments = store.segments(session.id)
+    assert [segment.arabic_text for segment in segments] == [
+        first_text,
+        second_text,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -3997,18 +4990,12 @@ def test_substantial_complete_acoustic_unit_commits_before_fast_resume(
         (
             "نحمده ونستعينه ونستغفره ونعوذ بالله",
             "من شرور أنفسنا ومن سيئات أعمالنا",
-            (
-                "نحمده ونستعينه ونستغفره ونعوذ بالله "
-                "من شرور أنفسنا ومن سيئات أعمالنا"
-            ),
+            ("نحمده ونستعينه ونستغفره ونعوذ بالله " "من شرور أنفسنا ومن سيئات أعمالنا"),
         ),
         (
             "مَنْ يَهْدِهِ اللَّهُ فَلَا مُضِلَّ لَهُ",
             "وَمَنْ يُضْلِلْ فَلَا هَادِيَ لَهُ",
-            (
-                "مَنْ يَهْدِهِ اللَّهُ فَلَا مُضِلَّ لَهُ "
-                "وَمَنْ يُضْلِلْ فَلَا هَادِيَ لَهُ"
-            ),
+            ("مَنْ يَهْدِهِ اللَّهُ فَلَا مُضِلَّ لَهُ " "وَمَنْ يُضْلِلْ فَلَا هَادِيَ لَهُ"),
         ),
     ],
 )
@@ -4092,11 +5079,16 @@ def test_new_arabic_discourse_confirms_the_previous_thought(tmp_path, monkeypatc
         lambda text, confidence: [],
     )
 
+    first_text = "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى " "وهو بكل شيء عليم"
+    second_text = "وأشهد أن محمدا عبده ورسوله خير الورى"
+
     async def exercise():
         first = await pipeline.final(
             session.id,
             EngineHypothesis(
-                text="يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
+                text=first_text,
+                stable_text=first_text,
+                stable_tokens=timed_tokens(first_text, step=0.3),
                 final=True,
                 provider="nemotron:test",
                 start_seconds=0,
@@ -4108,12 +5100,32 @@ def test_new_arabic_discourse_confirms_the_previous_thought(tmp_path, monkeypatc
         )
         await pipeline.speech_ended(session.id, 4.0, "silence")
         await pipeline.speech_started(session.id, 4.2)
+        await pipeline.partial(
+            session.id,
+            EngineHypothesis(
+                text="وأشهد أن محمدا عبده",
+                stable_text="وأشهد أن محمدا عبده",
+                stable_tokens=timed_tokens(
+                    "وأشهد أن محمدا عبده",
+                    start=4.2,
+                    step=0.35,
+                ),
+                final=False,
+                provider="nemotron:test",
+                utterance_id="next-discourse",
+                start_seconds=4.2,
+                end_seconds=5.5,
+            ),
+        )
         second = await pipeline.final(
             session.id,
             EngineHypothesis(
-                text="وأشهد أن محمدا عبده ورسوله خير الورى",
+                text=second_text,
+                stable_text=second_text,
+                stable_tokens=timed_tokens(second_text, start=4.2, step=0.35),
                 final=True,
                 provider="nemotron:test",
+                utterance_id="next-discourse",
                 start_seconds=4.2,
                 end_seconds=8,
                 boundary_reason="silence",
@@ -4122,13 +5134,15 @@ def test_new_arabic_discourse_confirms_the_previous_thought(tmp_path, monkeypatc
             wait_for_continuation=True,
         )
         assert second.id != first.id
+        draft = store.live_draft(session.id)
+        assert draft is not None and draft.id != first.id
         await pipeline.flush_semantic_unit(session.id)
         await asyncio.gather(*list(pipeline._enrichment_tasks))
 
     asyncio.run(exercise())
     segments = store.segments(session.id)
     assert len(segments) == 2
-    assert segments[0].arabic_text.endswith("وصفات العلى")
+    assert segments[0].arabic_text == first_text
     assert segments[1].arabic_text.startswith("وأشهد أن محمدا")
 
 
@@ -4145,11 +5159,16 @@ def test_stable_partial_confirms_previous_thought_before_next_acoustic_final(
     )
     pipeline.semantic_grace_seconds = 5.0
 
+    first_text = "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى " "وهو بكل شيء عليم"
+    partial_text = "وأشهد أن محمدا عبده"
+
     async def exercise():
         first = await pipeline.final(
             session.id,
             EngineHypothesis(
-                text="يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
+                text=first_text,
+                stable_text=first_text,
+                stable_tokens=timed_tokens(first_text, step=0.3),
                 final=True,
                 provider="nemotron:test",
                 utterance_id="first",
@@ -4165,8 +5184,13 @@ def test_stable_partial_confirms_previous_thought_before_next_acoustic_final(
         await pipeline.partial(
             session.id,
             EngineHypothesis(
-                text="وأشهد أن محمدا عبده",
+                text=partial_text,
                 stable_text="وأشهد أن محمدا",
+                stable_tokens=timed_tokens(
+                    "وأشهد أن محمدا",
+                    start=4.45,
+                    step=0.35,
+                ),
                 final=False,
                 provider="nemotron:test",
                 utterance_id="second",
@@ -4175,12 +5199,20 @@ def test_stable_partial_confirms_previous_thought_before_next_acoustic_final(
             ),
         )
         assert store.segment(first.id).stage != "assembling"
-        assert session.id not in pipeline._semantic_pending
+        assert session.id in pipeline._semantic_pending
+        live = store.live_draft(session.id)
+        assert live is not None and live.id != first.id
 
         second = await pipeline.final(
             session.id,
             EngineHypothesis(
                 text="وأشهد أن محمدا عبده ورسوله",
+                stable_text="وأشهد أن محمدا عبده ورسوله",
+                stable_tokens=timed_tokens(
+                    "وأشهد أن محمدا عبده ورسوله",
+                    start=4.45,
+                    step=0.35,
+                ),
                 final=True,
                 provider="nemotron:test",
                 utterance_id="second",
@@ -4198,11 +5230,11 @@ def test_stable_partial_confirms_previous_thought_before_next_acoustic_final(
 
     first, second = asyncio.run(exercise())
 
-    assert store.segment(first.id).arabic_text.endswith("وصفات العلى")
+    assert store.segment(first.id).arabic_text == first_text
     assert store.segment(second.id).arabic_text.startswith("وأشهد أن محمدا")
 
 
-def test_discarding_an_assembling_unit_clears_dynamic_boundary_state(tmp_path):
+def test_clearing_a_live_draft_clears_dynamic_boundary_state(tmp_path):
     store = LiveStore(tmp_path / "discard-assembling.sqlite3")
     session = create_session(store)
     pipeline = LivePipeline(
@@ -4225,12 +5257,55 @@ def test_discarding_an_assembling_unit_clears_dynamic_boundary_state(tmp_path):
             wait_for_continuation=True,
         )
         assert segment.stage == "assembling"
-        await pipeline.discard_segment(segment.id, segment.revision)
+        draft = store.live_draft(session.id)
+        assert draft is not None and draft.id == segment.id
+        store.delete_live_draft(session.id)
+        pipeline.clear_session_transient(session.id)
 
     asyncio.run(exercise())
     assert session.id not in pipeline._semantic_pending
     assert session.id not in pipeline._semantic_candidates
     assert store.segments(session.id) == []
+
+
+def test_session_end_preserves_an_incomplete_live_draft_as_a_held_caption(tmp_path):
+    store = LiveStore(tmp_path / "incomplete-draft-end.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    pipeline = LivePipeline(
+        store,
+        LiveEventBroker(store),
+        FakeTranslations(),
+        FakeRelay(),
+    )
+
+    async def exercise():
+        provisional = await pipeline.final(
+            session.id,
+            EngineHypothesis(
+                text="أخرج الإمام",
+                stable_text="أخرج الإمام",
+                stable_tokens=timed_tokens("أخرج الإمام"),
+                final=True,
+                provider="nemotron:test",
+                start_seconds=0,
+                end_seconds=1,
+                boundary_reason="close",
+            ),
+            wait_for_continuation=True,
+        )
+        assert provisional.stage == "assembling"
+        assert store.segments(session.id) == []
+        completed = await pipeline.flush_semantic_unit(session.id)
+        assert completed is not None
+        return completed
+
+    completed = asyncio.run(exercise())
+    assert completed.stage == "review_required"
+    assert completed.bundle_status == "held"
+    assert completed.arabic_text == "أخرج الإمام"
+    assert "incomplete_session_end" in completed.review_reasons
+    assert completed.semantic_sequence == 1
+    assert store.live_draft(session.id) is None
 
 
 def test_verified_mode_runs_cohere_once_and_silently_confirms_identical_text(
@@ -4296,7 +5371,9 @@ def test_verified_mode_runs_cohere_once_and_silently_confirms_identical_text(
     assert segment.asr_candidates == []
     assert "asr_engine_disagreement" not in segment.review_reasons
     events = store.events_after(session.id, 0)
-    assert len([event for event in events if event.type == "asr.verification_ready"]) == 1
+    assert (
+        len([event for event in events if event.type == "asr.verification_ready"]) == 1
+    )
     event_types = [event.type for event in events]
     assert event_types.index("asr.verification_ready") < event_types.index(
         "translation.started"
@@ -4673,9 +5750,7 @@ def test_exact_long_quran_excerpt_is_found_and_marked_without_inserting_full_aya
     assert matches[0].accepted is False
     assert matches[0].detected_text == selected
     assert updated.arabic_text == selected
-    assert [(run.kind, run.text) for run in updated.text_runs] == [
-        ("quran", selected)
-    ]
+    assert [(run.kind, run.text) for run in updated.text_runs] == [("quran", selected)]
 
 
 @pytest.mark.parametrize(
@@ -5791,7 +6866,8 @@ def test_canonical_replacement_shifts_later_reference_offsets():
 
     assert corrected[second.start_char : second.end_char] == second_spoken
     quran_run = next(
-        run for run in LivePipeline._text_runs(corrected, shifted)
+        run
+        for run in LivePipeline._text_runs(corrected, shifted)
         if run.reference_id == "second"
     )
     assert quran_run.text.endswith("مريم")
@@ -5828,14 +6904,17 @@ def test_quran_trial_corrects_trailing_asr_error_and_protects_german(tmp_path):
         return store.segment(created.id)
 
     segment = asyncio.run(exercise())
-    quran = {item.reference: item for item in segment.references if item.kind == "quran"}
+    quran = {
+        item.reference: item for item in segment.references if item.kind == "quran"
+    }
     maryam = quran["3:45"]
 
     assert "وَمِن وَرَآءِ إِسْحَـٰقَ يَعْقُوبَ" in segment.arabic_text
     assert "إخوة" not in segment.arabic_text
     assert segment.arabic_text[maryam.start_char : maryam.end_char].endswith("مريم")
-    assert "und da verkündeten Wir ihr Ishaq, und nach Ishaq Ya’qub." in (
-        segment.translations["de"]
+    assert (
+        "und da verkündeten Wir ihr Ishaq, und nach Ishaq Ya’qub."
+        in (segment.translations["de"])
     )
     assert "Allah verkündet dir ein Wort von Ihm" in segment.translations["de"]
     assert "Brüder" not in segment.translations["de"]
@@ -6552,15 +7631,13 @@ def test_asr_selector_routes_missing_or_low_posteriors_but_skips_healthy_units()
     )
     missing = healthy.model_copy(update={"stage_timings_ms": {}})
 
-    assert policy.verification_decision(
-        healthy, sacred_near_match=False
-    ).invoke is False
-    assert policy.verification_decision(
-        low_tail, sacred_near_match=False
-    ).invoke is True
-    missing_decision = policy.verification_decision(
-        missing, sacred_near_match=False
+    assert (
+        policy.verification_decision(healthy, sacred_near_match=False).invoke is False
     )
+    assert (
+        policy.verification_decision(low_tail, sacred_near_match=False).invoke is True
+    )
+    missing_decision = policy.verification_decision(missing, sacred_near_match=False)
     assert missing_decision.invoke is True
     assert "missing_token_posteriors" in missing_decision.reasons
 
@@ -6586,6 +7663,36 @@ def test_asr_candidate_selector_protects_negation():
     assert dropped_negation.use_cohere is False
     assert dropped_negation.hold is True
     assert dropped_negation.advantage < selected.advantage
+
+
+def test_verified_selector_prefers_cohere_when_it_recovers_dropped_speech():
+    policy = AsrSelectionPolicy()
+    segment = LiveSegment(
+        session_id="00000000-0000-0000-0000-000000000001",
+        arabic_text=(
+            "أما بعد فإن أصدق الحديث كتاب الله وخير الهدي هدي محمد "
+            "وشر الأمور محدثاتها وكل"
+        ),
+        asr_provider="nemotron:test",
+    )
+    recovered = policy.choose_candidate(
+        segment,
+        (
+            "أما بعد فإن أصدق الحديث كتاب الله وخير الهدي هدي محمد "
+            "وشر الأمور محدثاتها وكل محدثة بدعة وكل ضلالة في النار"
+        ),
+        risk_score=0.43,
+    )
+    omitted = policy.choose_candidate(
+        segment,
+        "أما بعد فإن أصدق الحديث كتاب الله",
+        risk_score=0.8,
+    )
+
+    assert recovered.use_cohere is True
+    assert "cohere_recovers_coverage" in recovered.reason
+    assert omitted.use_cohere is False
+    assert "cohere_omits_content" in omitted.reason
 
 
 def test_asr_selector_allows_quran_to_disprove_hallucinated_negation():
@@ -6614,22 +7721,139 @@ def test_asr_selector_allows_quran_to_disprove_hallucinated_negation():
     assert "sacred_source_disproves_nemotron_negation" in decision.reason
 
 
+def test_asr_selector_uses_total_sacred_coverage_across_multiple_ayat():
+    nemo_text = (
+        "يا أيها الذين آمنوا اتقوا الله حق تقاته ولا تموتن إلا وأنتم "
+        "مسلمون يا أيها الناس اتقوا ربكم الذي خلقكم من نفس واحدة وخلق "
+        "منها زوجها وبث منهما رجالا كثيرا ونساء واتقوا الله الذي تساءلون "
+        "به والأرحام عليكم رقيبا يا أيها الذين آمنوا اتقوا الله وقولوا "
+        "قولا سديدا"
+    )
+    cohere_text = nemo_text.replace(
+        "عليكم رقيبا",
+        "إن الله كان عليكم رقيبا",
+    )
+
+    def resolved(text):
+        return LivePipeline._resolve_live_references(
+            text,
+            [
+                LivePipeline._to_live_reference(text, item)
+                for item in references.detect_sacred_fast(text, 0.9, 0.8)
+            ],
+        )
+
+    nemo_support = LivePipeline._aggregate_sacred_support(
+        nemo_text,
+        resolved(nemo_text),
+    )
+    cohere_support = LivePipeline._aggregate_sacred_support(
+        cohere_text,
+        resolved(cohere_text),
+    )
+    assert cohere_support > nemo_support + 0.20
+
+    decision = AsrSelectionPolicy().choose_candidate(
+        LiveSegment(
+            session_id="00000000-0000-0000-0000-000000000001",
+            arabic_text=nemo_text,
+            asr_provider="nemotron:test",
+        ),
+        cohere_text,
+        risk_score=0.5,
+        nemo_sacred_score=nemo_support,
+        cohere_sacred_score=cohere_support,
+    )
+    assert decision.use_cohere is True
+    assert "cohere_matches_sacred_source" in decision.reason
+
+
+def test_internal_hadith_gap_recovery_requires_decoder_gap_evidence():
+    text = (
+        "أما بعد فإن أصدق الحديث كتاب الله وخير الهدي هدي محمد صلى الله "
+        "عليه وسلم وشر الأمور محدثاتها وكل محدثة بدعة وكل ضلالة في النار"
+    )
+    ordinary = references.detect_hadith_fast(
+        text,
+        0.9,
+        allow_internal_gap_recovery=False,
+    )
+    assert not any(item.canonical_gap_recovery for item in ordinary)
+
+    recovered = references.detect_hadith_fast(
+        text,
+        0.9,
+        allow_internal_gap_recovery=True,
+        internal_gap_after_token=21,
+    )
+    match = next(item for item in recovered if item.canonical_gap_recovery)
+    assert match.canonical_gap_token_count == 3
+    assert "وَكُلَّ بِدْعَةٍ ضَلاَلَةٌ" in match.canonical_gap_replacement_text
+
+    live = LivePipeline._resolve_live_references(
+        text,
+        [LivePipeline._to_live_reference(text, item) for item in recovered],
+    )
+    corrected, _references = LivePipeline._apply_automatic_arabic(text, live)
+    assert "وَكُلَّ بِدْعَةٍ ضَلاَلَةٌ" in corrected
+
+    unrelated_gap = references.detect_hadith_fast(
+        text,
+        0.9,
+        allow_internal_gap_recovery=True,
+        internal_gap_after_token=8,
+    )
+    assert not any(item.canonical_gap_recovery for item in unrelated_gap)
+
+
+def test_unexplained_stable_token_gap_is_recorded_as_decoder_loss(tmp_path):
+    store = LiveStore(tmp_path / "decoder-token-gap.sqlite3")
+    session = create_session(store)
+    pipeline = LivePipeline(
+        store,
+        LiveEventBroker(store),
+        FakeTranslations(),
+        FakeRelay(),
+    )
+    draft = LiveDraft(
+        session_id=session.id,
+        finalized_text="وشر الأمور محدثاتها وكل محدثة بدعة وكل ضلالة في النار",
+        start_seconds=0,
+        end_seconds=5,
+        stable_tokens=[
+            *timed_tokens("وشر الأمور محدثاتها وكل محدثة بدعة", step=0.3),
+            *timed_tokens("وكل ضلالة في النار", start=3.2, step=0.3),
+        ],
+    )
+
+    assert pipeline._unexplained_stable_gap_ms(session.id, draft, 5) >= 1_400
+
+
 def test_translation_anchor_validation_distinguishes_umm_name_and_conjunction():
-    assert TranslationProviderSet._validate_critical_anchors(
-        "ثم انتهى إلى أم سيف",
-        "Then he arrived at Umm Sayf.",
-        "en",
-    ) == []
-    assert TranslationProviderSet._validate_critical_anchors(
-        "أم لم يلد قبلي أحد",
-        "Or had no one before me given birth?",
-        "en",
-    ) == []
-    assert TranslationProviderSet._validate_critical_anchors(
-        "رواه ابن حبان",
-        "It was narrated by Ibn Hibban.",
-        "en",
-    ) == []
+    assert (
+        TranslationProviderSet._validate_critical_anchors(
+            "ثم انتهى إلى أم سيف",
+            "Then he arrived at Umm Sayf.",
+            "en",
+        )
+        == []
+    )
+    assert (
+        TranslationProviderSet._validate_critical_anchors(
+            "أم لم يلد قبلي أحد",
+            "Or had no one before me given birth?",
+            "en",
+        )
+        == []
+    )
+    assert (
+        TranslationProviderSet._validate_critical_anchors(
+            "رواه ابن حبان",
+            "It was narrated by Ibn Hibban.",
+            "en",
+        )
+        == []
+    )
 
     warnings = TranslationProviderSet._validate_critical_anchors(
         "ذهبت أم الطفل إلى البيت",
@@ -6664,9 +7888,7 @@ def test_reviewable_translation_failure_keeps_draft_and_repairs_from_it(
         return "The guardian went to the house."
 
     monkeypatch.setattr(provider, "_local_translate", translate)
-    result = asyncio.run(
-        provider.translate_many("ذهبت أم الطفل إلى البيت", session)
-    )
+    result = asyncio.run(provider.translate_many("ذهبت أم الطفل إلى البيت", session))
 
     assert result.translations == {}
     assert result.drafts["en"] == "The guardian went to the house."
@@ -6778,9 +8000,7 @@ def test_explicit_publish_accepts_visible_warning_drafts_without_editing(tmp_pat
         FakeRelay(),
     )
 
-    published = asyncio.run(
-        pipeline.publish_segment(segment.id, segment.revision)
-    )
+    published = asyncio.run(pipeline.publish_segment(segment.id, segment.revision))
 
     assert published.published is True
     assert published.translations == {
@@ -6820,6 +8040,92 @@ def test_token_reconciler_prefers_balanced_formula_boundary_over_manager_seam():
     assert result.right_text == "وأشهد أن محمدا عبده ورسوله"
 
 
+def test_long_unit_rejects_stale_tiny_prefix_and_carries_only_recent_tail(
+    tmp_path,
+    monkeypatch,
+):
+    store = LiveStore(tmp_path / "tail-preserving-unit.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    pipeline = LivePipeline(
+        store,
+        LiveEventBroker(store),
+        FakeTranslations(),
+        FakeRelay(),
+    )
+    pipeline.semantic_soft_tokens = 36
+    pipeline.semantic_max_tokens = 64
+    pipeline.semantic_natural_min_tokens = 16
+    first_words = ["حكمة"] * 45
+    following_words = ["بيان"] * 10
+
+    def boundary(text, **_kwargs):
+        words = text.split()
+        split_index = 5 if len(words) == 45 else 50
+        return TokenBoundaryReconciliation(
+            split_index=split_index,
+            left_text=" ".join(words[:split_index]),
+            right_text=" ".join(words[split_index:]),
+            score=0.72,
+            margin=0.04,
+            confirmed=False,
+            reason="token_timeline_reconciled:test_pause",
+        )
+
+    monkeypatch.setattr("app.live_service.reconcile_token_boundary", boundary)
+    monkeypatch.setattr(
+        "app.live_service.references.has_likely_quran_continuation",
+        lambda _text: False,
+    )
+    monkeypatch.setattr(
+        "app.live_service.references.has_complete_quran_ending",
+        lambda _text: False,
+    )
+    monkeypatch.setattr(
+        "app.live_service.references.completed_quran_prefix_split",
+        lambda *_args, **_kwargs: None,
+    )
+
+    async def exercise():
+        first = await pipeline.final(
+            session.id,
+            EngineHypothesis(
+                text=" ".join(first_words),
+                stable_text=" ".join(first_words),
+                final=True,
+                provider="nemotron:test",
+                start_seconds=0,
+                end_seconds=15,
+                boundary_reason="forced",
+            ),
+            wait_for_continuation=True,
+        )
+        # The remembered early pause is not allowed to produce a five-word
+        # caption merely because the assembling unit crossed its soft size.
+        assert first.stage == "assembling"
+        assert store.segments(session.id) == []
+        assert len(store.live_draft(session.id).finalized_text.split()) == 45
+        await pipeline.final(
+            session.id,
+            EngineHypothesis(
+                text=" ".join(following_words),
+                stable_text=" ".join(following_words),
+                final=True,
+                provider="nemotron:test",
+                start_seconds=15,
+                end_seconds=19,
+                boundary_reason="forced",
+            ),
+            wait_for_continuation=True,
+        )
+
+    asyncio.run(exercise())
+    segments = store.segments(session.id)
+    assert segments == []
+    draft = store.live_draft(session.id)
+    assert draft is not None
+    assert len(draft.finalized_text.split()) == 55
+
+
 def test_pipeline_splits_same_acoustic_final_at_token_aligned_pause(
     tmp_path,
     monkeypatch,
@@ -6836,8 +8142,76 @@ def test_pipeline_splits_same_acoustic_final_at_token_aligned_pause(
         "app.live_service.references.detect_local",
         lambda text, confidence: [],
     )
-    words = "الحمد لله رب العالمين ما يفتح الله للناس من رحمة".split()
-    starts = [0.2, 0.6, 1.0, 1.45, 2.65, 3.0, 3.35, 3.7, 4.05, 4.4]
+    left_words = (
+        "الحمد لله رب العالمين نحمده ونستعينه ونستغفره ونتوب إليه " "في كل حين"
+    ).split()
+    right_words = "ما يفتح الله للناس من رحمة".split()
+    words = [*left_words, *right_words]
+    left_starts = [0.2 + index * 0.4 for index in range(len(left_words))]
+    right_starts = [
+        left_starts[-1] + 1.1 + index * 0.35 for index in range(len(right_words))
+    ]
+    starts = [*left_starts, *right_starts]
+    tokens = [
+        StableAsrToken(
+            text=word,
+            start_seconds=start,
+            end_seconds=start + 0.25,
+            posterior=0.9,
+        )
+        for word, start in zip(words, starts, strict=True)
+    ]
+
+    async def exercise():
+        await pipeline.pause_candidate(
+            session.id,
+            left_starts[-1] + 0.25,
+            right_starts[0],
+        )
+        await pipeline.final(
+            session.id,
+            EngineHypothesis(
+                text=" ".join(words),
+                stable_text=" ".join(words),
+                stable_tokens=tokens,
+                final=True,
+                provider="nemotron:test",
+                start_seconds=0,
+                end_seconds=starts[-1] + 0.3,
+                boundary_reason="silence",
+            ),
+            wait_for_continuation=True,
+        )
+        await asyncio.gather(*list(pipeline._enrichment_tasks))
+
+    asyncio.run(exercise())
+    segments = store.segments(session.id)
+    assert [segment.arabic_text for segment in segments] == [" ".join(left_words)]
+    draft = store.live_draft(session.id)
+    assert draft is not None
+    assert draft.finalized_text == "ما يفتح الله للناس من رحمة"
+    assert "token_timeline_reconciled:" in segments[0].boundary_reason
+    assert " ".join([segments[0].arabic_text, draft.finalized_text]) == " ".join(words)
+
+
+def test_pipeline_does_not_move_most_visible_words_to_a_new_caption(
+    tmp_path,
+    monkeypatch,
+):
+    store = LiveStore(tmp_path / "bounded-token-reassignment.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    pipeline = LivePipeline(
+        store,
+        LiveEventBroker(store),
+        FakeTranslations(),
+        FakeRelay(),
+    )
+    monkeypatch.setattr(
+        "app.live_service.references.completed_quran_prefix_split",
+        lambda *_args, **_kwargs: None,
+    )
+    words = "هذا بيان واضح للناس في أمر دينهم وفي صلاح دنياهم".split()
+    starts = [0.2 + index * 0.4 for index in range(len(words))]
     tokens = [
         StableAsrToken(
             text=word,
@@ -6864,16 +8238,13 @@ def test_pipeline_splits_same_acoustic_final_at_token_aligned_pause(
             ),
             wait_for_continuation=True,
         )
-        await asyncio.gather(*list(pipeline._enrichment_tasks))
 
     asyncio.run(exercise())
     segments = store.segments(session.id)
-    assert [segment.arabic_text for segment in segments] == [
-        "الحمد لله رب العالمين",
-        "ما يفتح الله للناس من رحمة",
-    ]
-    assert segments[0].boundary_reason.startswith("token_timeline_reconciled:")
-    assert " ".join(segment.arabic_text for segment in segments) == " ".join(words)
+    assert segments == []
+    draft = store.live_draft(session.id)
+    assert draft is not None
+    assert draft.finalized_text == " ".join(words)
 
 
 def test_token_timeline_keeps_pause_until_next_manager_supplies_right_context(
@@ -6892,10 +8263,14 @@ def test_token_timeline_keeps_pause_until_next_manager_supplies_right_context(
         "app.live_service.references.detect_local",
         lambda text, confidence: [],
     )
-    first_words = "الحمد لله رب العالمين ما يفتح".split()
+    left_words = (
+        "الحمد لله رب العالمين نحمده ونستعينه ونستغفره ونتوب إليه " "في كل حين"
+    ).split()
+    first_words = [*left_words, "ما", "يفتح"]
     second_words = "الله للناس من رحمة".split()
-    first_starts = [0.2, 0.6, 1.0, 1.45, 2.65, 3.0]
-    second_starts = [3.35, 3.7, 4.05, 4.4]
+    left_starts = [0.2 + index * 0.4 for index in range(len(left_words))]
+    first_starts = [*left_starts, left_starts[-1] + 1.1, left_starts[-1] + 1.45]
+    second_starts = [first_starts[-1] + 0.35 * (index + 1) for index in range(4)]
 
     def timed(words, starts):
         return [
@@ -6909,7 +8284,11 @@ def test_token_timeline_keeps_pause_until_next_manager_supplies_right_context(
         ]
 
     async def exercise():
-        await pipeline.pause_candidate(session.id, 1.8, 2.55)
+        await pipeline.pause_candidate(
+            session.id,
+            left_starts[-1] + 0.25,
+            first_starts[len(left_words)],
+        )
         await pipeline.final(
             session.id,
             EngineHypothesis(
@@ -6919,12 +8298,12 @@ def test_token_timeline_keeps_pause_until_next_manager_supplies_right_context(
                 final=True,
                 provider="nemotron:manager-a",
                 start_seconds=0,
-                end_seconds=3.25,
+                end_seconds=first_starts[-1] + 0.3,
                 boundary_reason="forced",
             ),
             wait_for_continuation=True,
         )
-        assert len(store.segments(session.id)) == 1
+        assert store.segments(session.id) == []
         await pipeline.final(
             session.id,
             EngineHypothesis(
@@ -6933,8 +8312,8 @@ def test_token_timeline_keeps_pause_until_next_manager_supplies_right_context(
                 stable_tokens=timed(second_words, second_starts),
                 final=True,
                 provider="nemotron:manager-b",
-                start_seconds=3.25,
-                end_seconds=5,
+                start_seconds=4.65,
+                end_seconds=second_starts[-1] + 0.3,
                 boundary_reason="silence",
             ),
             wait_for_continuation=True,
@@ -6943,11 +8322,11 @@ def test_token_timeline_keeps_pause_until_next_manager_supplies_right_context(
 
     asyncio.run(exercise())
     segments = store.segments(session.id)
-    assert [segment.arabic_text for segment in segments] == [
-        "الحمد لله رب العالمين",
-        "ما يفتح الله للناس من رحمة",
-    ]
-    assert " ".join(segment.arabic_text for segment in segments) == " ".join(
+    assert [segment.arabic_text for segment in segments] == [" ".join(left_words)]
+    draft = store.live_draft(session.id)
+    assert draft is not None
+    assert draft.finalized_text == "ما يفتح الله للناس من رحمة"
+    assert " ".join([segments[0].arabic_text, draft.finalized_text]) == " ".join(
         [*first_words, *second_words]
     )
 
@@ -6968,7 +8347,10 @@ def test_stable_partial_resolves_token_ownership_before_next_acoustic_final(
         "app.live_service.references.detect_local",
         lambda text, confidence: [],
     )
-    first_words = "الحمد لله رب العالمين ما يفتح".split()
+    left_words = (
+        "الحمد لله رب العالمين نحمده ونستعينه ونستغفره ونتوب إليه " "في كل حين"
+    ).split()
+    first_words = [*left_words, "ما", "يفتح"]
     next_words = "الله للناس من رحمة".split()
 
     def timed(words, starts):
@@ -6983,21 +8365,28 @@ def test_stable_partial_resolves_token_ownership_before_next_acoustic_final(
         ]
 
     async def exercise():
-        await pipeline.pause_candidate(session.id, 1.8, 2.55)
+        left_starts = [0.2 + index * 0.4 for index in range(len(left_words))]
+        first_starts = [
+            *left_starts,
+            left_starts[-1] + 1.1,
+            left_starts[-1] + 1.45,
+        ]
+        await pipeline.pause_candidate(
+            session.id,
+            left_starts[-1] + 0.25,
+            first_starts[len(left_words)],
+        )
         current = await pipeline.final(
             session.id,
             EngineHypothesis(
                 text=" ".join(first_words),
                 stable_text=" ".join(first_words),
-                stable_tokens=timed(
-                    first_words,
-                    [0.2, 0.6, 1.0, 1.45, 2.65, 3.0],
-                ),
+                stable_tokens=timed(first_words, first_starts),
                 final=True,
                 provider="nemotron:manager-a",
                 utterance_id="manager-a",
                 start_seconds=0,
-                end_seconds=3.25,
+                end_seconds=first_starts[-1] + 0.3,
                 boundary_reason="forced",
             ),
             wait_for_continuation=True,
@@ -7008,24 +8397,27 @@ def test_stable_partial_resolves_token_ownership_before_next_acoustic_final(
             EngineHypothesis(
                 text=" ".join(next_words),
                 stable_text=" ".join(next_words),
-                stable_tokens=timed(next_words, [3.35, 3.7, 4.05, 4.4]),
+                stable_tokens=timed(
+                    next_words,
+                    [first_starts[-1] + 0.35 * (index + 1) for index in range(4)],
+                ),
                 final=False,
                 provider="nemotron:manager-b",
                 utterance_id="manager-b",
-                start_seconds=2.6,
-                end_seconds=4.8,
+                start_seconds=4.65,
+                end_seconds=7,
             ),
         )
         await asyncio.gather(*list(pipeline._enrichment_tasks))
 
     asyncio.run(exercise())
     segments = store.segments(session.id)
-    assert [segment.arabic_text for segment in segments] == [
-        "الحمد لله رب العالمين",
-        "ما يفتح",
-    ]
+    assert [segment.arabic_text for segment in segments] == [" ".join(left_words)]
     assert segments[0].stage != "assembling"
-    assert segments[1].stage == "assembling"
+    draft = store.live_draft(session.id)
+    assert draft is not None
+    assert draft.finalized_text == "ما يفتح"
+    assert draft.display_text.endswith("الله للناس من رحمة")
 
 
 def test_short_truncated_handoff_fragment_waits_and_merges_without_duplication(
@@ -7117,7 +8509,9 @@ def test_stable_continuation_partial_cancels_old_settle_timer(
             ),
             wait_for_continuation=True,
         )
-        assert session.id in pipeline._semantic_settle_tasks
+        # A content-dependent ending may either have a cadence settle task or
+        # wait solely for right context; neither representation is committed.
+        assert store.live_draft(session.id) is not None
         await pipeline.partial(
             session.id,
             EngineHypothesis(
@@ -7136,6 +8530,65 @@ def test_stable_continuation_partial_cancels_old_settle_timer(
         await asyncio.sleep(0)
         assert session.id not in pipeline._semantic_settle_tasks
         assert store.segment(current.id).stage == "assembling"
+        draft = store.live_draft(session.id)
+        assert draft is not None
+        assert draft.active_utterances["manager-b"] == "حتى"
+
+    asyncio.run(exercise())
+
+
+def test_pending_manager_handoff_blocks_semantic_commit_before_first_partial(
+    tmp_path,
+    monkeypatch,
+):
+    store = LiveStore(tmp_path / "handoff-semantic-gate.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    pipeline = LivePipeline(
+        store,
+        LiveEventBroker(store),
+        FakeTranslations(),
+        FakeRelay(),
+    )
+    pipeline.semantic_grace_seconds = 0.02
+    monkeypatch.setattr(
+        "app.live_service.references.detect_local",
+        lambda text, confidence: [],
+    )
+
+    async def exercise():
+        # Ownership is announced before manager A's final reaches the pipeline.
+        await pipeline.acoustic_handoff_state(session.id, True)
+        current = await pipeline.final(
+            session.id,
+            EngineHypothesis(
+                text=("الحمد لله فاطر السماوات والأرض " "جاعل الملائك"),
+                final=True,
+                provider="nemotron:manager-a",
+                start_seconds=0,
+                end_seconds=8.5,
+                boundary_reason="silence",
+                boundary_pause_seconds=1.5,
+            ),
+            wait_for_continuation=True,
+        )
+        assert session.id not in pipeline._semantic_settle_tasks
+        await asyncio.sleep(0.08)
+        assert store.segment(current.id).stage == "assembling"
+
+        await pipeline.acoustic_handoff_state(session.id, False)
+        await pipeline.partial(
+            session.id,
+            EngineHypothesis(
+                text="الملائكة رسلا أولي أجنحة",
+                stable_text="الملائكة رسلا أولي أجنحة",
+                final=False,
+                provider="nemotron:manager-b",
+                utterance_id="manager-b",
+                start_seconds=7.85,
+                end_seconds=10.5,
+            ),
+        )
+        assert store.segment(current.id).stage == "assembling"
 
     asyncio.run(exercise())
 
@@ -7148,9 +8601,7 @@ def test_cohere_cannot_replace_owned_semantic_opening_from_audio_overlap(
     segment = store.create_segment(
         LiveSegment(
             session_id=session.id,
-            arabic_text=(
-                "حتى أتاه اليقين صلوات الله وتسليماته وتبريكاته عليه"
-            ),
+            arabic_text=("حتى أتاه اليقين صلوات الله وتسليماته وتبريكاته عليه"),
             asr_provider="nemotron:test",
             stage="final",
         )
@@ -7216,3 +8667,203 @@ def test_cross_manager_token_ledger_collapses_timed_overlap(tmp_path):
     )
 
     assert len(pipeline._stable_token_ledgers[session.id]) == 1
+
+
+def test_segment_processing_generation_rejects_late_model_commit(tmp_path):
+    store = LiveStore(tmp_path / "generation-cas.sqlite3")
+    session = create_session(store)
+    segment = store.create_segment(
+        LiveSegment(
+            session_id=session.id,
+            arabic_text="النص الأول",
+            asr_provider="nemotron:test",
+        )
+    )
+    edited = store.update_segment(
+        segment.id,
+        expected_revision=segment.revision,
+        processing_generation=segment.processing_generation + 1,
+        arabic_text="النص المصحح",
+    )
+
+    with pytest.raises(RevisionConflict):
+        store.update_segment(
+            segment.id,
+            expected_processing_generation=segment.processing_generation,
+            translations={"en": "stale result"},
+        )
+
+    assert store.segment(segment.id).arabic_text == edited.arabic_text
+    assert store.segment(segment.id).translations == {}
+
+
+def test_inflight_translation_is_discarded_after_source_generation_changes(tmp_path):
+    store = LiveStore(tmp_path / "generation-inference.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    segment = store.create_segment(
+        LiveSegment(
+            session_id=session.id,
+            arabic_text="النص قبل المراجعة",
+            asr_provider="nemotron:test",
+            stage="final",
+        )
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class BarrierTranslations(FakeTranslations):
+        async def translate_many(self, *args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await super().translate_many(*args, **kwargs)
+
+    pipeline = LivePipeline(
+        store,
+        LiveEventBroker(store),
+        BarrierTranslations(),
+        FakeRelay(),
+    )
+
+    async def exercise():
+        task = asyncio.create_task(pipeline.enrich(segment.id))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        current = store.segment(segment.id)
+        store.update_segment(
+            current.id,
+            expected_revision=current.revision,
+            processing_generation=current.processing_generation + 1,
+            ready_generation=None,
+            arabic_text="النص بعد المراجعة",
+            translations={},
+        )
+        release.set()
+        await asyncio.wait_for(task, timeout=1)
+
+    asyncio.run(exercise())
+    current = store.segment(segment.id)
+    assert current.arabic_text == "النص بعد المراجعة"
+    assert current.translations == {}
+    assert current.ready_generation is None
+
+
+def test_same_capture_reconnect_old_socket_cannot_expire_new_generation(monkeypatch):
+    session = create_session(live_runtime.store)
+
+    async def start_stream(_self):
+        return None
+
+    async def close_stream(self, *, drain=True):
+        self._accepting = False
+
+    monkeypatch.setattr(LiveAudioStream, "start", start_stream)
+    monkeypatch.setattr(LiveAudioStream, "close", close_stream)
+
+    async def exercise():
+        stream = await live_runtime.open_audio(session, "same-id", "Studio")
+        old_connection = stream.connection_generation
+        reconnected = await live_runtime.open_audio(session, "same-id", "Studio")
+        new_connection = reconnected.connection_generation
+        assert reconnected is stream
+        assert new_connection > old_connection
+
+        await live_runtime.close_audio(
+            session.id,
+            "same-id",
+            stopped=False,
+            connection_generation=old_connection,
+        )
+        assert live_runtime.owns_audio(
+            session.id,
+            "same-id",
+            stream,
+            new_connection,
+        )
+        await live_runtime.close_audio(
+            session.id,
+            "same-id",
+            stopped=True,
+            connection_generation=new_connection,
+        )
+
+    asyncio.run(exercise())
+
+
+def test_partial_dispatcher_serializes_revisions_and_rejects_older_delivery():
+    delivered: list[int] = []
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def callback(_utterance_id, hypothesis, _stable):
+        if hypothesis.stream_revision == 1:
+            first_entered.set()
+            await release_first.wait()
+        delivered.append(hypothesis.stream_revision)
+
+    async def exercise():
+        utterance = SimpleNamespace(
+            callback_tail=None,
+            delivered_revision=0,
+            on_partial=callback,
+        )
+        WhisperKitPCMStream._dispatch_partial(
+            utterance,
+            "u1",
+            1,
+            EngineHypothesis(text="الأول", final=False, provider="test"),
+            "الأول",
+        )
+        await first_entered.wait()
+        WhisperKitPCMStream._dispatch_partial(
+            utterance,
+            "u1",
+            2,
+            EngineHypothesis(text="الأول الثاني", final=False, provider="test"),
+            "الأول الثاني",
+        )
+        release_first.set()
+        await utterance.callback_tail
+        WhisperKitPCMStream._dispatch_partial(
+            utterance,
+            "u1",
+            1,
+            EngineHypothesis(text="قديم", final=False, provider="test"),
+            "قديم",
+        )
+        await utterance.callback_tail
+
+    asyncio.run(exercise())
+    assert delivered == [1, 2]
+
+
+def test_event_pages_replay_through_watermark_without_assuming_contiguous_roles(
+    tmp_path,
+):
+    store = LiveStore(tmp_path / "event-pages.sqlite3")
+    session = create_session(store)
+    audience_sequences = []
+    for index in range(725):
+        event = store.append_event(
+            session.id,
+            "segment.published" if index % 3 == 0 else "asr.partial",
+            {"index": index},
+            audience_visible=index % 3 == 0,
+        )
+        if index % 3 == 0:
+            audience_sequences.append(event.seq)
+    _minimum, watermark = store.event_window(session.id)
+    replayed = []
+    cursor = 0
+    while cursor < watermark:
+        page = store.events_after(
+            session.id,
+            cursor,
+            audience_only=True,
+            through_seq=watermark,
+            limit=37,
+        )
+        if not page:
+            break
+        replayed.extend(event.seq for event in page)
+        cursor = page[-1].seq
+
+    assert replayed == audience_sequences

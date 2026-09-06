@@ -1,4 +1,4 @@
-import { websocketUrl } from "./api";
+import { api, websocketUrl } from "./api";
 import type { InputProfile } from "./types";
 
 export interface AudioTelemetry {
@@ -10,6 +10,7 @@ export interface AudioTelemetry {
 
 export interface LiveAudioCapture {
   stop: () => Promise<void>;
+  sessionSeconds?: () => number;
 }
 
 export class CaptureInUseError extends Error {
@@ -43,7 +44,7 @@ function requireMicrophoneApi(): MediaDevices {
   return navigator.mediaDevices;
 }
 
-type AudioSocket = WebSocket & { __lastAcceptedAudioSeq?: number };
+type AudioSocket = WebSocket & { __lastAcceptedAudioSeq?: number; __sampleCursor?: number };
 
 function openSocket(url: string): Promise<AudioSocket> {
   return new Promise((resolve, reject) => {
@@ -59,11 +60,12 @@ function openSocket(url: string): Promise<AudioSocket> {
         code?: string;
         detail?: string;
         owner?: string;
-        payload?: { last_accepted_audio_seq?: number };
+        payload?: { last_accepted_audio_seq?: number; audio_sample_cursor?: number };
       };
       if (payload.type === "capture.ready") {
         (socket as AudioSocket).__lastAcceptedAudioSeq =
           payload.payload?.last_accepted_audio_seq ?? -1;
+        (socket as AudioSocket).__sampleCursor = payload.payload?.audio_sample_cursor ?? 0;
         window.clearTimeout(timer);
         socket.onmessage = null;
         socket.onerror = null;
@@ -111,6 +113,128 @@ export async function startAudioCapture(
       autoGainControl: processing,
     },
   });
+  const context = new AudioContext({ latencyHint: "interactive" });
+  const source = context.createMediaStreamSource(media);
+  const track = media.getAudioTracks()[0];
+  if (!track) {
+    media.getTracks().forEach((item) => item.stop());
+    await context.close();
+    throw new Error("The browser did not provide a microphone audio track");
+  }
+  track.onmute = () => {
+    onStatus("No microphone signal · choose another input or use Chrome/Safari");
+  };
+  track.onunmute = () => {
+    onStatus("Live · microphone signal restored");
+  };
+  return startNodeAudioCapture({
+    sessionId,
+    context,
+    source,
+    onTelemetry,
+    onStatus,
+    identity,
+    noSignalMessage: "No microphone signal · choose another input or use Chrome/Safari",
+    restoredMessage: "Live · microphone signal restored",
+    monitorAudio: false,
+    cleanup: () => media.getTracks().forEach((item) => item.stop()),
+  });
+}
+
+export async function startVideoElementCapture(
+  sessionId: string,
+  element: HTMLVideoElement,
+  onTelemetry: (telemetry: AudioTelemetry) => void,
+  onStatus: (message: string) => void,
+  identity: CaptureIdentity = {
+    id: crypto.randomUUID(),
+    label: "Video test source",
+  },
+): Promise<LiveAudioCapture> {
+  if (element.readyState < HTMLMediaElement.HAVE_METADATA) {
+    throw new Error("Wait for the video to finish loading before going live");
+  }
+  const context = new AudioContext({ latencyHint: "interactive" });
+  const source = context.createMediaElementSource(element);
+  const capture = await startNodeAudioCapture({
+    sessionId,
+    context,
+    source,
+    onTelemetry,
+    onStatus,
+    identity,
+    noSignalMessage: "The video is not producing audio",
+    restoredMessage: "Live · video audio restored",
+    monitorAudio: true,
+    cleanup: () => element.pause(),
+  });
+  let epoch = crypto.randomUUID();
+  let stopped = false;
+  let saving: Promise<void> | null = null;
+  const markers: string[] = [];
+  const sourceId = `video:${element.dataset.sourceId ?? "internal"}`;
+  const mark = () => {
+    if (stopped || !capture.sessionSeconds || !Number.isFinite(element.currentTime)) return;
+    // Snapshot the event clock now, not when the previous network request ends.
+    // Never silently lose a seek/pause discontinuity behind an in-flight marker.
+    if (markers.length >= 32) {
+      onStatus("Recording sync marker could not be saved");
+      return;
+    }
+    markers.push(JSON.stringify({
+      session_seconds: capture.sessionSeconds(), media_seconds: element.currentTime,
+      source_id: sourceId, epoch, kind: "video",
+    }));
+    if (!saving) saving = (async () => {
+      while (markers.length) {
+        const body = markers.shift()!;
+        try { await api(`/api/v2/sessions/${sessionId}/sync`, { method: "POST", body, signal: AbortSignal.timeout(5000) }); }
+        catch { onStatus("Recording sync marker could not be saved"); }
+      }
+    })().finally(() => { saving = null; });
+  };
+  const discontinuity = () => { epoch = crypto.randomUUID(); mark(); };
+  ["play", "pause", "seeking", "seeked", "ratechange"].forEach((name) => element.addEventListener(name, discontinuity));
+  const timer = window.setInterval(mark, 5000);
+  mark();
+  return {
+    sessionSeconds: capture.sessionSeconds,
+    stop: async () => {
+      mark();
+      stopped = true;
+      window.clearInterval(timer);
+      ["play", "pause", "seeking", "seeked", "ratechange"].forEach((name) => element.removeEventListener(name, discontinuity));
+      await capture.stop();
+      await Promise.race([saving, new Promise<void>((resolve) => window.setTimeout(resolve, 1500))]);
+    },
+  };
+}
+
+interface NodeCaptureOptions {
+  sessionId: string;
+  context: AudioContext;
+  source: AudioNode;
+  onTelemetry: (telemetry: AudioTelemetry) => void;
+  onStatus: (message: string) => void;
+  identity: CaptureIdentity;
+  noSignalMessage: string;
+  restoredMessage: string;
+  monitorAudio: boolean;
+  cleanup: () => void;
+}
+
+async function startNodeAudioCapture({
+  sessionId,
+  context,
+  source,
+  onTelemetry,
+  onStatus,
+  identity,
+  noSignalMessage,
+  restoredMessage,
+  monitorAudio,
+  cleanup,
+}: NodeCaptureOptions): Promise<LiveAudioCapture> {
   const query = new URLSearchParams({
     capture_id: identity.id,
     owner: identity.label,
@@ -123,12 +247,20 @@ export async function startAudioCapture(
   try {
     socket = await openSocket(socketUrl);
   } catch (caught) {
-    media.getTracks().forEach((item) => item.stop());
+    source.disconnect();
+    cleanup();
+    await context.close();
     throw caught;
   }
-  const context = new AudioContext({ latencyHint: "interactive" });
-  await context.audioWorklet.addModule("/live-assets/audio-worklet.js");
-  const source = context.createMediaStreamSource(media);
+  try {
+    await context.audioWorklet.addModule("/live-assets/audio-worklet.js");
+  } catch (caught) {
+    socket.close();
+    source.disconnect();
+    cleanup();
+    await context.close();
+    throw caught;
+  }
   const worklet = new AudioWorkletNode(context, "iltp-pcm-processor", {
     numberOfInputs: 1,
     numberOfOutputs: 1,
@@ -137,8 +269,11 @@ export async function startAudioCapture(
   const mute = context.createGain();
   mute.gain.value = 0;
   source.connect(worklet).connect(mute).connect(context.destination);
+  if (monitorAudio) source.connect(context.destination);
 
   let seq = 0;
+  const sampleOrigin = socket.__sampleCursor ?? 0;
+  let capturedSamples = 0;
   let acknowledgedSeq = -1;
   let bufferedSeconds = 0;
   let stopped = false;
@@ -150,18 +285,6 @@ export async function startAudioCapture(
   let captureLost = false;
   let resolveStopped: (() => void) | null = null;
   const pending = new Map<number, ArrayBuffer>();
-  const track = media.getAudioTracks()[0];
-  if (!track) {
-    media.getTracks().forEach((item) => item.stop());
-    throw new Error("The browser did not provide a microphone audio track");
-  }
-  track.onmute = () => {
-    onStatus("No microphone signal · choose another input or use Chrome/Safari");
-  };
-  track.onunmute = () => {
-    onStatus("Live · microphone signal restored");
-  };
-
   function sendPending() {
     if (socket.readyState !== WebSocket.OPEN) return;
     for (const envelope of pending.values()) socket.send(envelope);
@@ -204,7 +327,11 @@ export async function startAudioCapture(
         ) {
           captureLost = true;
           worklet.port.onmessage = null;
-          media.getTracks().forEach((item) => item.stop());
+          source.disconnect();
+          worklet.disconnect();
+          mute.disconnect();
+          cleanup();
+          void context.close();
           next.close();
         }
       } else if (payload.type === "audio.stopped") {
@@ -253,16 +380,17 @@ export async function startAudioCapture(
       silentPackets += 1;
       if (silentPackets >= 30 && !noSignalWarned) {
         noSignalWarned = true;
-        onStatus("No microphone signal · choose another input or use Chrome/Safari");
+        onStatus(noSignalMessage);
       }
     } else {
       silentPackets = 0;
       if (noSignalWarned) {
         noSignalWarned = false;
-        onStatus("Live · microphone signal restored");
+        onStatus(restoredMessage);
       }
     }
     const pcm = new Uint8Array(message.data.pcm);
+    capturedSamples += pcm.byteLength / 2;
     const envelope = new ArrayBuffer(13 + pcm.byteLength);
     const view = new DataView(envelope);
     view.setUint32(0, seq, true);
@@ -291,6 +419,7 @@ export async function startAudioCapture(
   await context.resume();
 
   return {
+    sessionSeconds: () => (sampleOrigin + capturedSamples) / 16000,
     stop: async () => {
       stopped = true;
       window.clearTimeout(reconnectTimer);
@@ -298,7 +427,7 @@ export async function startAudioCapture(
       source.disconnect();
       worklet.disconnect();
       mute.disconnect();
-      media.getTracks().forEach((track) => track.stop());
+      cleanup();
       if (socket.readyState === WebSocket.OPEN) {
         const acknowledgedStop = new Promise<void>((resolve) => {
           resolveStopped = resolve;
