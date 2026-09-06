@@ -1,6 +1,7 @@
 # Mac-only accuracy and recovery direction
 
-Status: investigation and proposed next architecture, 2026-09-06. A semantic
+Status: implemented runtime direction and remaining optional experiments,
+2026-09-06. A semantic
 LLM critic is **not installed or enabled** by this change. Live inference must
 remain on the M1 Pro; no CUDA cluster or paid/cloud service is required.
 
@@ -41,21 +42,14 @@ production audio was not retained, and operator edits are not model fixes.
 These are correctness repairs, not a measured claim of improved recognition
 accuracy. Models and semantic boundary thresholds are unchanged.
 
-## Recommended architecture
+## Implemented architecture
 
-### Immediate priority: verify developing speech earlier
+### Developing speech is verified at acoustic checkpoints
 
 The operator has clarified that earlier, more frequent Cohere correction is
 more important than adding an LLM judge. Prioritize this before section 2.
 
-Current code invokes Cohere after semantic commitment (and, in compatibility
-verified-delivery mode, behind the preceding bundle's full processing lock).
-It runs once per eligible completed unit, not only on high-risk units. A long
-draft still postpones its first opportunity to recover omissions. Its visible
-source update then arrives close to translation/publication, leaving the
-reviewer little useful time with the corrected wording.
-
-Proposed rolling verification must be an independent stage:
+Rolling verification is now an independent stage:
 
 1. Close small verification windows at safe acoustic checkpoints while the
    full semantic thought continues. A roughly 6–10-second working interval is
@@ -77,11 +71,14 @@ Proposed rolling verification must be an independent stage:
    Zero remains explicitly immediate and cannot guarantee reviewer reading time.
    Show verification pending/verified/unavailable distinctly, not all as success.
 
-This is not yet implemented. It requires stable mapping between independent
-audio windows, corrected text and semantic ownership; merely calling Cohere on
-every partial would repeat decoding, grow queues and recreate the UI rewrites.
+The implementation uses bounded acoustic checkpoints rather than every
+partial, starts Cohere beside Nemotron finalization, projects corrected words
+onto Nemotron's monotonic clock, and reuses those results during semantic
+enrichment. Timed-out verification retains visible Nemotron wording instead of
+blocking capture. A small bounded scheduler prevents specialist work from
+growing without limit.
 
-### 1. Make audio evidence the authority
+### Audio evidence is the authority
 
 Use one bounded absolute-sample PCM ledger. Recognition workers claim audio
 intervals; caption boundaries never concatenate differently timed buffers or
@@ -95,10 +92,15 @@ streaming string as ground truth or reject recovered words just because they
 increase its length. Conversely, a plausible Quran continuation is not proof
 it was spoken. Missing samples cannot be recreated by a text model.
 
-Repair internal discontinuity/overlap accounting before adding another model.
-The endpoint guard above detects only one class of coverage failure.
+The capture protocol now includes an absolute session-audio sample position.
+A content-free interval ledger tracks accepted, submitted, finalized, and
+missing ranges through reconnects and engine replacement. Sequence gaps and
+capture-clock discontinuities are explicit; the server preserves their place
+in the model timeline instead of compressing later speech backward.
 
-### 2. Add a bounded critic, not an autonomous rewriting agent
+## Remaining optional experiments
+
+### Add a bounded critic, not an autonomous rewriting agent
 
 A small multilingual instruction model may help identify incomplete clauses,
 contradictory interpretations and Arabic-to-German relationship errors. It
@@ -132,7 +134,7 @@ No judge model is selected yet. Its Arabic/German quality, added memory and
 latency must be measured while the existing local stack is running. Loading
 another model may be a worse use of RAM than improving the translation model.
 
-### 3. Improve translation at its source
+### Improve translation at its source
 
 Use verified source excerpts independently for English/German; retain source
 provenance and never replace a partial quotation with the full text. Preserve
@@ -144,7 +146,7 @@ speaker/object roles and Islamic idioms. A 7B quantized candidate is an experime
 not the default until total memory and bilingual latency are acceptable. Do not
 assume that adding a general-purpose judge can compensate for a weak translator.
 
-### 4. Keep recovery simple for the reviewer
+### Keep recovery simple for the reviewer
 
 Show one preferred phrase correction with its evidence on demand. One action
 applies the coherent phrase and regenerates only affected translations. Keep

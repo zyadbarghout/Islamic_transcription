@@ -1584,10 +1584,13 @@ class TranslationProviderSet:
                             await asyncio.sleep(0.12)
                             continue
                         break
+                if best_reviewable is not None:
+                    # A later repair can time out after the first pass already
+                    # produced readable text. Never throw that useful draft
+                    # away and force the moderator to translate from scratch.
+                    return best_reviewable
                 if last_error is not None:
                     raise last_error
-                if best_reviewable is not None:
-                    return best_reviewable
                 raise TimeoutError("Local translation deadline exceeded")
 
             # llama.cpp exposes dedicated slot 0 for English and slot 1 for
@@ -1617,11 +1620,23 @@ class TranslationProviderSet:
             # direct attempts so a healthy German decode is never delayed by
             # English and the English result can be reused without another call.
             german_error = direct_errors.get("de")
+            approved_english = (
+                translations.get("en")
+                or (fallback_translations or {}).get("en")
+            )
+            german_pivot_source = (
+                self._prepare_german_pivot_source(
+                    approved_english,
+                    sacred_replacements,
+                )
+                if approved_english
+                else None
+            )
             if (
                 "de" in targets
                 and german_error is not None
                 and self._german_fallback_error(german_error)
-                and raw_translations.get("en")
+                and german_pivot_source
             ):
                 try:
                     # Direct Arabic->German attempts may have consumed the
@@ -1631,7 +1646,7 @@ class TranslationProviderSet:
                     recovery_timeout = self.local_attempt_timeout_seconds
                     translated = await asyncio.wait_for(
                         self._local_translate_german_from_english(
-                            raw_translations["en"],
+                            german_pivot_source,
                             timeout_seconds=recovery_timeout,
                         ),
                         timeout=recovery_timeout + 0.15,

@@ -932,10 +932,15 @@ class ReferenceService:
             ayah_tokens = ayah.text_normalized.split()
             for token in set(ayah_tokens):
                 self._quran_token_postings[token].append(ayah.ayah_key)
-            for index in range(max(0, len(ayah_tokens) - 3)):
-                self._quran_shingle_postings[
-                    tuple(ayah_tokens[index : index + 4])
-                ].append(ayah.ayah_key)
+            # Four-token shingles remain the strongest lookup signal. Three
+            # token shingles let a verse survive one dropped/substituted ASR
+            # word without weakening the strict alignment and acceptance
+            # checks which decide whether a citation becomes public.
+            for size in (4, 3):
+                for index in range(max(0, len(ayah_tokens) - size + 1)):
+                    self._quran_shingle_postings[
+                        tuple(ayah_tokens[index : index + size])
+                    ].append(ayah.ayah_key)
 
     def status(self) -> dict:
         # Corpus counts are immutable during a live process. Several clients
@@ -2769,11 +2774,17 @@ class ReferenceService:
         if len(tokens) < 4:
             return []
         votes: Counter[str] = Counter()
-        for index in range(len(tokens) - 3):
-            for ayah_key in self._quran_shingle_postings.get(
-                tuple(tokens[index : index + 4]), []
-            ):
-                votes[ayah_key] += 4.0
+        for size, weight, maximum_postings in ((4, 4.0, 100), (3, 2.0, 40)):
+            for index in range(max(0, len(tokens) - size + 1)):
+                postings = self._quran_shingle_postings.get(
+                    tuple(tokens[index : index + size]), []
+                )
+                # Common three-word formulas retrieve too many unrelated
+                # ayat. They add no useful discrimination and are skipped.
+                if len(postings) > maximum_postings:
+                    continue
+                for ayah_key in postings:
+                    votes[ayah_key] += weight
         for token in set(tokens):
             postings = self._quran_token_postings.get(token, [])
             if not postings or len(postings) > 100:
