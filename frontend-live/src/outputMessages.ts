@@ -29,6 +29,8 @@ export const outputMessages = {
   pause: { en: "Pause output", ar: "إيقاف النشر مؤقتاً", de: "Ausgabe pausieren" },
   resume: { en: "Resume output", ar: "استئناف النشر", de: "Ausgabe fortsetzen" },
   paused: { en: "Output paused", ar: "النشر متوقف مؤقتاً", de: "Ausgabe pausiert" },
+  pauseLive: { en: "Pause live", ar: "أوقف البث مؤقتًا", de: "Live pausieren" },
+  resumeLive: { en: "Resume live", ar: "استأنف البث", de: "Live fortsetzen" },
   flag: { en: "Flag this moment", ar: "تسجيل هذه اللحظة", de: "Moment markieren" },
   flagged: { en: "Moment flagged", ar: "سُجّلت هذه اللحظة", de: "Moment markiert" },
   updating: { en: "Updating", ar: "جارٍ التحديث", de: "Wird aktualisiert" },
@@ -60,6 +62,8 @@ export const outputMessages = {
   captureMissing: { en: "No capture is connected; press Go live to reconnect", ar: "لا يوجد مصدر متصل؛ اضغط ابدأ البث لإعادة الاتصال", de: "Keine Audioquelle verbunden; zum Verbinden „Live starten“ drücken" },
   startFirst: { en: "Start capture before recovering transcription", ar: "ابدأ الالتقاط قبل استعادة التفريغ", de: "Vor der Wiederherstellung die Audioaufnahme starten" },
   localBackup: { en: "Local backup transcription active", ar: "محرك التفريغ المحلي الاحتياطي يعمل", de: "Lokale Ersatztranskription aktiv" },
+  expiredCaptionLink: { en: "This caption link is invalid or expired. Scan the current QR code shown by the moderator.", ar: "رابط الترجمة غير صالح أو منتهي الصلاحية. امسح رمز QR الحالي الذي يعرضه المراجع.", de: "Dieser Untertitellink ist ungültig oder abgelaufen. Scanne den aktuellen QR-Code der Moderation." },
+  missingLiveSession: { en: "This live session no longer exists.", ar: "هذه الجلسة المباشرة لم تعد موجودة.", de: "Diese Live-Sitzung existiert nicht mehr." },
 } satisfies Record<string, Record<"en" | "ar" | "de", string>>;
 
 export function translateOutputText(source: string, language: "en" | "ar" | "de"): string | undefined {

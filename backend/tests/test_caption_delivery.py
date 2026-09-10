@@ -120,7 +120,7 @@ def test_pending_start_cancellation_and_correction_fairness():
 def test_partial_prefix_commit_and_later_final_keep_ownership(tmp_path):
     from app.live_service import LivePipeline
     from app.semantic_boundaries import score_boundary
-    store, session, broker, _ = setup_store(tmp_path)
+    store, session, broker, _ = setup_store(tmp_path, asr_engine="whisperkit")
     pipeline = LivePipeline(store, broker, None, None)
     prefix = "إن الحمد لله نحمده ونستعينه ونستغفره ونعوذ بالله من شرور أنفسنا ومن سيئات أعمالنا"
     tail = "أما بعد فإن أصدق الحديث كتاب الله"
@@ -334,3 +334,12 @@ def test_legacy_output_fallback_never_exposes_managed_unpublished_candidate(tmp_
     store.set_output_paused(session.id, True)
     outputs.offer(item, "en", "Not broadcast", status="provisional")
     assert not outputs.published(session.id)
+
+
+def test_manual_publication_releases_an_identical_held_locale(tmp_path):
+    store, session, _, outputs = setup_store(tmp_path, review_policy="review_all")
+    item = caption(store, session)
+    outputs.offer(item, "en", "Reviewed text", status="verified")
+    assert outputs.published(session.id) == []
+    outputs.offer(item, "en", "Reviewed text", status="verified", manual=True)
+    assert [output.text for output in outputs.published(session.id)] == ["Reviewed text"]

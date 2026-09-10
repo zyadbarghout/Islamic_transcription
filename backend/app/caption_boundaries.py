@@ -10,6 +10,7 @@ from .semantic_boundaries import (
 def choose_caption_boundaries(
     text: str, pauses: dict[int, float], times: dict[int, float], *,
     typical_pause: float, quran_prefix_count: int | None = None,
+    acoustic_seam: int | None = None,
 ) -> list[TokenBoundaryReconciliation]:
     words = text.split()
     total = len(words)
@@ -45,7 +46,8 @@ def choose_caption_boundaries(
             continue
         # A longer draft must retain a useful body, not rediscover an old tiny
         # prefix. Late checkpoints may expose several right-context words at once.
-        if right > (12 if total > 28 else 6) and not ayah:
+        if (right > (12 if total > 28 else 6) and not ayah
+                and not (left == acoustic_seam and left in pauses)):
             continue
         required_right = 2 if explicit else 3 if candidate.margin >= 0.12 else 4
         threshold = 0.68 if total > 36 else 0.78

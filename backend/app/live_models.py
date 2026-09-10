@@ -66,7 +66,9 @@ class LiveSessionCreate(BaseModel):
     input_profile: InputProfile = "line"
     review_policy: ReviewPolicy = "fast_safe_auto"
     auto_publish_delay_seconds: float = Field(default=0, ge=0, le=60)
-    caption_delivery: CaptionDelivery = Field(default_factory=lambda: os.getenv("CAPTION_DELIVERY_DEFAULT", "early"))
+    caption_delivery: CaptionDelivery = Field(
+        default_factory=lambda: os.getenv("CAPTION_DELIVERY_DEFAULT", "verified")
+    )
     phrase_hints: list[str] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode="after")
@@ -173,6 +175,22 @@ class StableAsrToken(BaseModel):
     posterior: float | None = Field(default=None, ge=0, le=1)
 
 
+class CheckpointVerificationRecord(BaseModel):
+    """Content-free audit trail for one transient acoustic verification."""
+
+    checkpoint_id: str
+    utterance_id: str | None = None
+    start_seconds: float = Field(ge=0)
+    end_seconds: float = Field(ge=0)
+    status: TranscriptVerificationStatus
+    attempts: int = Field(default=1, ge=1)
+    audio_complete: bool | None = None
+    decoded_windows: int = Field(default=0, ge=0)
+    retried_windows: int = Field(default=0, ge=0)
+    queue_wait_ms: int | None = Field(default=None, ge=0)
+    decode_ms: int | None = Field(default=None, ge=0)
+
+
 class LiveDraft(BaseModel):
     """Persisted, text-only owner of speech not yet committed to a caption.
 
@@ -193,6 +211,9 @@ class LiveDraft(BaseModel):
     asr_provider: str = "nemotron"
     checkpoint_verification: TranscriptVerificationStatus | None = None
     checkpoint_count: int = 0
+    checkpoint_verifications: list[CheckpointVerificationRecord] = Field(
+        default_factory=list
+    )
     asr_candidates: list[AsrCandidate] = Field(default_factory=list)
     asr_uncertainty_reasons: list[str] = Field(default_factory=list)
     confidence: float | None = Field(default=None, ge=0, le=1)
@@ -431,6 +452,12 @@ class EngineHypothesis(BaseModel):
     final: bool
     provider: str
     checkpoint_verification: TranscriptVerificationStatus | None = None
+    checkpoint_id: str | None = None
+    verification_audio_complete: bool | None = None
+    verification_decoded_windows: int = Field(default=0, ge=0)
+    verification_retried_windows: int = Field(default=0, ge=0)
+    verification_queue_wait_ms: int | None = Field(default=None, ge=0)
+    verification_decode_ms: int | None = Field(default=None, ge=0)
     # Prefix that agreed across consecutive native streaming passes. It is safe
     # for semantic preassembly but remains replaceable until the utterance final.
     stable_text: str = ""

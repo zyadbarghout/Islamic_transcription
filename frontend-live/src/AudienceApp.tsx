@@ -194,6 +194,7 @@ export function AudienceApp() {
       token,
       handleAudienceEvent,
       setConnected,
+      setError,
     );
     return () => {
       connection.close();

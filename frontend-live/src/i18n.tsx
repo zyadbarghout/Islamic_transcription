@@ -83,6 +83,11 @@ const messages: Record<Exclude<UiLanguage, "en">, Record<string, string>> = {
     "Cohere final unavailable · WhisperKit final used": "تعذّر نص Cohere النهائي · استُخدم نص WhisperKit النهائي",
     "Accuracy finalizer is delayed · WhisperKit fallback is active": "تأخر محرك الدقة · يعمل WhisperKit كبديل",
     "Accuracy specialist unavailable · Nemotron result remains active": "محرك الدقة غير متاح · سيستمر نص Nemotron",
+    "Accuracy specialist is retrying": "جارٍ إعادة تشغيل مدقق الدقة",
+    "Accuracy specialist retrying · audience output held": "جارٍ إعادة تشغيل مدقق الدقة · تم تعليق نص الجمهور",
+    "Accuracy check retrying · audience output held": "جارٍ إعادة فحص الدقة · تم تعليق نص الجمهور",
+    "Accuracy check took longer than expected · Nemotron result remains active": "استغرق فحص الدقة وقتًا أطول من المتوقع · سيستمر نص Nemotron",
+    "Accuracy check was incomplete · Nemotron result remains active": "لم يكتمل فحص الدقة · سيستمر نص Nemotron",
     "Local transcription is recovering · incoming audio is still buffered": "يتعافى محرك التفريغ المحلي · ما زال الصوت الوارد محفوظًا مؤقتًا",
     "Final transcription is delayed · incoming audio is still buffered": "تأخر التفريغ النهائي · ما زال الصوت الوارد محفوظًا مؤقتًا",
     "Audio processing fell behind · part of the audio was not transcribed": "تأخرت معالجة الصوت · لم يُفرَّغ جزء من الصوت",
@@ -111,7 +116,10 @@ const messages: Record<Exclude<UiLanguage, "en">, Record<string, string>> = {
     "Clipping": "تشبّع",
     "Signal active": "الإشارة نشطة",
     "Paused": "متوقف مؤقتًا",
+    "Audio peak": "ذروة الصوت",
     "Audio peak {{percent}} percent": "ذروة الصوت {{percent}} بالمئة",
+    "Retrying accuracy specialist": "جارٍ إعادة تشغيل مدقق الدقة",
+    "Restoring local services": "جارٍ استعادة الخدمات المحلية",
     "Pause capture": "أوقف الالتقاط مؤقتًا",
     "Go live": "ابدأ البث",
     "End session": "أنه الجلسة",
@@ -646,6 +654,11 @@ const messages: Record<Exclude<UiLanguage, "en">, Record<string, string>> = {
     "Cohere final unavailable · WhisperKit final used": "Cohere-Finalisierung nicht verfügbar · WhisperKit-Finaltext verwendet",
     "Accuracy finalizer is delayed · WhisperKit fallback is active": "Der Genauigkeits-Finalisierer ist verzögert · WhisperKit übernimmt",
     "Accuracy specialist unavailable · Nemotron result remains active": "Genauigkeitsmodell nicht verfügbar · der Nemotron-Text bleibt aktiv",
+    "Accuracy specialist is retrying": "Genauigkeitsprüfung wird neu gestartet",
+    "Accuracy specialist retrying · audience output held": "Genauigkeitsprüfung wird neu gestartet · Publikumsausgabe angehalten",
+    "Accuracy check retrying · audience output held": "Genauigkeitsprüfung wird wiederholt · Publikumsausgabe angehalten",
+    "Accuracy check took longer than expected · Nemotron result remains active": "Die Genauigkeitsprüfung dauert länger · der Nemotron-Text bleibt aktiv",
+    "Accuracy check was incomplete · Nemotron result remains active": "Genauigkeitsprüfung unvollständig · der Nemotron-Text bleibt aktiv",
     "Local transcription is recovering · incoming audio is still buffered": "Die lokale Transkription wird wiederhergestellt · eingehendes Audio bleibt gepuffert",
     "Final transcription is delayed · incoming audio is still buffered": "Die finale Transkription ist verzögert · eingehendes Audio bleibt gepuffert",
     "Audio processing fell behind · part of the audio was not transcribed": "Die Audioverarbeitung ist zurückgefallen · ein Teil wurde nicht transkribiert",
@@ -674,7 +687,10 @@ const messages: Record<Exclude<UiLanguage, "en">, Record<string, string>> = {
     "Clipping": "Übersteuerung",
     "Signal active": "Signal aktiv",
     "Paused": "Pausiert",
+    "Audio peak": "Audio-Spitzenwert",
     "Audio peak {{percent}} percent": "Audio-Spitzenwert {{percent}} Prozent",
+    "Retrying accuracy specialist": "Genauigkeitsprüfung wird neu gestartet",
+    "Restoring local services": "Lokale Dienste werden wiederhergestellt",
     "Pause capture": "Aufnahme pausieren",
     "Go live": "Live starten",
     "End session": "Sitzung beenden",
@@ -1239,8 +1255,14 @@ export function translateRuntimeText(
 ): string {
   const degraded = value.match(/^Degraded · (.+)$/);
   const reason = degraded?.[1] ?? value;
+  if (reason === "cohere_finalizer:comparison_timeout") {
+    return t("Accuracy check took longer than expected · Nemotron result remains active");
+  }
+  if (reason.includes("IncompleteVerification")) {
+    return t("Accuracy check was incomplete · Nemotron result remains active");
+  }
   if (reason.startsWith("cohere_finalizer:")) {
-    return t("Accuracy specialist unavailable · Nemotron result remains active");
+    return t("Accuracy specialist retrying · audience output held");
   }
   if (
     reason.startsWith("local_asr:") &&

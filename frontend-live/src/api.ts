@@ -93,6 +93,7 @@ export function connectEvents(
   token: string | null,
   onEvent: (event: LiveEvent) => void,
   onConnection: (connected: boolean) => void,
+  onTerminalError?: (message: string) => void,
 ): EventConnection {
   let closed = false;
   let socket: WebSocket | null = null;
@@ -127,8 +128,17 @@ export function connectEvents(
       onEvent(event);
     };
     socket.onerror = () => socket?.close();
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       onConnection(false);
+      if (event.code === 4401 || event.code === 4404) {
+        closed = true;
+        onTerminalError?.(
+          event.code === 4404
+            ? "This live session no longer exists."
+            : "This caption link is invalid or expired. Scan the current QR code shown by the moderator.",
+        );
+        return;
+      }
       if (!closed) {
         reconnectTimer = window.setTimeout(connect, retry + Math.random() * 300);
         retry = Math.min(10_000, retry * 1.7);

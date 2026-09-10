@@ -127,6 +127,19 @@ class AudioCoverageLedger:
     def missing_accepted_ranges(self, start: int, end: int) -> list[tuple[int, int]]:
         return self.accepted.missing(start, end)
 
+    def unresolved_ranges(self) -> list[tuple[int, int]]:
+        """Accepted samples with neither transcript ownership nor an explicit gap."""
+
+        accounted = _RangeSet()
+        for start, end in self.finalized.ranges:
+            accounted.add(start, end)
+        for start, end in self.gaps.ranges:
+            accounted.add(start, end)
+        unresolved: list[tuple[int, int]] = []
+        for start, end in self.accepted.ranges:
+            unresolved.extend(accounted.missing(start, end))
+        return unresolved
+
     def summary(self) -> AudioCoverageSummary:
         accepted_samples = self.accepted.measure()
         submitted_samples = sum(
@@ -135,12 +148,15 @@ class AudioCoverageLedger:
         finalized_samples = sum(
             self.accepted.overlap(start, end) for start, end in self.finalized.ranges
         )
+        unresolved_samples = sum(
+            end - start for start, end in self.unresolved_ranges()
+        )
         return AudioCoverageSummary(
             accepted_samples=accepted_samples,
             submitted_samples=submitted_samples,
             finalized_samples=finalized_samples,
             explicit_gap_samples=self.gaps.measure(),
-            unresolved_samples=max(0, accepted_samples - finalized_samples),
+            unresolved_samples=unresolved_samples,
             timeline_start_sample=self.origin_sample,
             timeline_end_sample=self.timeline_end_sample,
         )

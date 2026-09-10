@@ -31,6 +31,7 @@ from .live_broker import LiveEventBroker
 from .live_models import (
     AsrCandidate,
     CaptionTextRun,
+    CheckpointVerificationRecord,
     EngineHypothesis,
     LiveDraft,
     LiveReference,
@@ -42,6 +43,7 @@ from .live_models import (
 )
 from .live_providers import (
     CohereArabicClient,
+    IncompleteVerification,
     LocalNemotronClient,
     LocalWhisperKitClient,
     SpeechProviderFactory,
@@ -77,6 +79,16 @@ class _PauseCandidate:
     start_seconds: float
     end_seconds: float
     duration_seconds: float
+
+
+@dataclass
+class _RetryAudioInterval:
+    checkpoint_id: str
+    utterance_id: str | None
+    start_seconds: float
+    end_seconds: float
+    baseline_text: str
+    pcm: bytearray
 
 
 _SEMANTIC_TRAILING_WORDS = {
@@ -448,6 +460,7 @@ class LivePipeline:
         self._pending_final_audio: dict[tuple[UUID, str], bytearray] = {}
         self._semantic_audio: dict[UUID, bytearray] = {}
         self._semantic_audio_start_seconds: dict[UUID, float] = {}
+        self._semantic_retry_audio: dict[UUID, list[_RetryAudioInterval]] = {}
         self._checkpoint_tails: dict[tuple[UUID, int], tuple[float, bytearray, str]] = {}
         self.checkpoint_verification_enabled = os.getenv("COHERE_CHECKPOINT_VERIFICATION", "true").lower() == "true"
         # Adaptive verification consumes a continuous copy of accepted PCM.
@@ -547,7 +560,7 @@ class LivePipeline:
         )
         self.semantic_hard_deadline_seconds = max(
             self.semantic_incomplete_grace_seconds + 1.0,
-            float(os.getenv("SEMANTIC_HARD_DEADLINE_SECONDS", "15")),
+            float(os.getenv("SEMANTIC_HARD_DEADLINE_SECONDS", "20")),
         )
         self.semantic_audio_capacity_seconds = max(
             30.0,
@@ -700,6 +713,30 @@ class LivePipeline:
                 _end, tail, _text = self._checkpoint_tails.pop(key)
                 self._erase_audio(tail)
 
+    async def _adaptive_transcribe(
+        self,
+        pcm: bytes,
+        locale: str,
+        baseline_text: str,
+    ) -> EngineHypothesis:
+        if self.adaptive_finalizer is None:
+            raise RuntimeError("Accuracy specialist is not configured")
+        method = self.adaptive_finalizer.transcribe
+        parameters = inspect.signature(method).parameters.values()
+        supports_baseline = any(
+            parameter.name == "baseline_text"
+            or parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+        if supports_baseline:
+            return await method(
+                pcm,
+                locale,
+                None,
+                baseline_text=baseline_text,
+            )
+        return await method(pcm, locale, None)
+
     async def verify_acoustic_checkpoint(self, session_id: UUID, hypothesis: EngineHypothesis) -> EngineHypothesis:
         """Verify bounded acoustic subparts before waiting for a semantic caption.
 
@@ -708,6 +745,7 @@ class LivePipeline:
         No caption or semantic boundary is created by verification itself.
         """
         session = self.store.session(session_id)
+        checkpoint_id = hypothesis.checkpoint_id or str(uuid4())
         if not self.checkpoint_verification_enabled or session.asr_engine != "adaptive":
             return hypothesis
         if hypothesis.checkpoint_verification is not None:
@@ -719,15 +757,27 @@ class LivePipeline:
                 "status": hypothesis.checkpoint_verification,
                 "provider": hypothesis.provider,
                 "elapsed_ms": hypothesis.asr_latency_ms,
+                "checkpoint_id": checkpoint_id,
+                "start_seconds": hypothesis.start_seconds,
+                "end_seconds": hypothesis.end_seconds,
+                "attempt": 1,
+                "queue_wait_ms": hypothesis.verification_queue_wait_ms,
+                "audio_complete": hypothesis.verification_audio_complete,
             })
-            return hypothesis
+            return hypothesis.model_copy(update={"checkpoint_id": checkpoint_id})
         if "cohere" in hypothesis.provider.lower():
-            return hypothesis.model_copy(update={"checkpoint_verification": "confirmed"})
+            return hypothesis.model_copy(update={
+                "checkpoint_id": checkpoint_id,
+                "checkpoint_verification": "confirmed",
+            })
         key = (session_id, hypothesis.utterance_id or "")
         audio = self._pending_final_audio.get(key)
         start = self._pending_final_audio_start.get(key, hypothesis.start_seconds)
         if not audio or self.adaptive_finalizer is None:
-            return hypothesis.model_copy(update={"checkpoint_verification": "timed_out"})
+            return hypothesis.model_copy(update={
+                "checkpoint_id": checkpoint_id,
+                "checkpoint_verification": "timed_out",
+            })
         retained = bytearray(audio)
         tail_key = (session_id, hypothesis.capture_generation)
         previous = self._checkpoint_tails.pop(tail_key, None)
@@ -741,12 +791,28 @@ class LivePipeline:
         self._checkpoint_tails[tail_key] = (start + len(audio) / 32000, next_tail, hypothesis.text)
         started = time.perf_counter()
         self.broker.publish(session_id, "asr.checkpoint_verifying", {
+            "checkpoint_id": checkpoint_id,
             "utterance_id": hypothesis.utterance_id, "start_seconds": start,
-            "end_seconds": hypothesis.end_seconds,
+            "end_seconds": hypothesis.end_seconds, "attempt": 1,
         })
-        result = hypothesis.model_copy(update={"checkpoint_verification": "timed_out"})
+        result = hypothesis.model_copy(update={
+            "checkpoint_id": checkpoint_id,
+            "checkpoint_verification": "timed_out",
+        })
         try:
-            cohere = await self.adaptive_finalizer.transcribe(bytes(retained), session.source_locale, None)
+            cohere = await self._adaptive_transcribe(
+                bytes(retained),
+                session.source_locale,
+                hypothesis.text,
+            )
+            self.broker.publish(
+                session_id,
+                "pipeline.recovered",
+                {
+                    "component": "cohere_finalizer",
+                    "remaining_reasons": [],
+                },
+            )
             text = sanitize_asr_transcript(cohere.text)
             if previous_text:
                 text = trim_previous_verification_overlap(previous_text, text, hypothesis.text, max_tokens=3)
@@ -768,6 +834,12 @@ class LivePipeline:
                 "provider": cohere.provider if decision.use_cohere else hypothesis.provider,
                 "confidence": cohere.confidence if decision.use_cohere else hypothesis.confidence,
                 "checkpoint_verification": status,
+                "checkpoint_id": checkpoint_id,
+                "verification_audio_complete": cohere.verification_audio_complete,
+                "verification_decoded_windows": cohere.verification_decoded_windows,
+                "verification_retried_windows": cohere.verification_retried_windows,
+                "verification_queue_wait_ms": cohere.verification_queue_wait_ms,
+                "verification_decode_ms": cohere.verification_decode_ms,
                 "uncertainty_reasons": list(dict.fromkeys(reasons)),
                 "candidates": [] if identical else [
                     AsrCandidate(text=hypothesis.text, provider=hypothesis.provider, selected=not decision.use_cohere),
@@ -779,6 +851,25 @@ class LivePipeline:
             return result
         except asyncio.CancelledError:
             raise
+        except IncompleteVerification as exc:
+            result = result.model_copy(update={
+                "verification_audio_complete": bool(
+                    exc.evidence.get("audio_complete", False)
+                ),
+                "verification_decoded_windows": int(
+                    exc.evidence.get("decoded_windows", 0) or 0
+                ),
+                "verification_retried_windows": int(
+                    exc.evidence.get("retried_windows", 0) or 0
+                ),
+                "verification_queue_wait_ms": int(
+                    exc.evidence.get("queue_wait_ms", 0) or 0
+                ),
+                "verification_decode_ms": int(
+                    exc.evidence.get("decode_ms", 0) or 0
+                ),
+            })
+            return result
         except Exception:
             # A verification failure keeps the live words and the next window
             # still gets a fresh attempt. It never kills speech capture.
@@ -786,9 +877,17 @@ class LivePipeline:
         finally:
             self._erase_audio(retained)
             self.broker.publish(session_id, "asr.checkpoint_verified", {
+                "checkpoint_id": checkpoint_id,
                 "utterance_id": hypothesis.utterance_id,
                 "status": result.checkpoint_verification,
                 "elapsed_ms": round((time.perf_counter() - started) * 1000),
+                "start_seconds": start,
+                "end_seconds": hypothesis.end_seconds,
+                "attempt": 1,
+                "queue_wait_ms": result.verification_queue_wait_ms,
+                "audio_complete": result.verification_audio_complete,
+                "decoded_windows": result.verification_decoded_windows,
+                "retried_windows": result.verification_retried_windows,
             })
 
     def release_final_audio(
@@ -876,12 +975,35 @@ class LivePipeline:
         utterance_id: str | None,
         *,
         start_seconds: float | None = None,
+        end_seconds: float | None = None,
+        baseline_text: str = "",
+        checkpoint_id: str | None = None,
+        verification_status: str | None = None,
     ) -> None:
         if not utterance_id:
             return
         audio = self._pending_final_audio.pop((session_id, utterance_id), None)
         start_seconds = self._pending_final_audio_start.pop((session_id, utterance_id), start_seconds)
         if audio is None:
+            return
+        if verification_status == "timed_out":
+            interval_start = max(0.0, start_seconds or 0.0)
+            interval_end = max(
+                interval_start,
+                end_seconds
+                if end_seconds is not None
+                else interval_start + len(audio) / 32_000,
+            )
+            self._semantic_retry_audio.setdefault(segment_id, []).append(
+                _RetryAudioInterval(
+                    checkpoint_id=checkpoint_id or str(uuid4()),
+                    utterance_id=utterance_id,
+                    start_seconds=interval_start,
+                    end_seconds=interval_end,
+                    baseline_text=" ".join(baseline_text.split()),
+                    pcm=audio,
+                )
+            )
             return
         target = self._semantic_audio.setdefault(segment_id, bytearray())
         if start_seconds is not None:
@@ -1089,16 +1211,48 @@ class LivePipeline:
             for value in (current.confidence, hypothesis.confidence)
             if value is not None
         ]
-        merged_text = " ".join(part for part in (current.finalized_text, text) if part)
+        merged_text = (
+            join_semantic_arabic(current.finalized_text, text)
+            if not owned_prefix and hypothesis.start_seconds < finalized_through - 0.05
+            else " ".join(part for part in (current.finalized_text, text) if part)
+        )
         checkpoint_states = [value for value in (current.checkpoint_verification, hypothesis.checkpoint_verification) if value]
         if current.finalized_text and current.checkpoint_verification is None:
             checkpoint_states.append("timed_out")
         checkpoint_state = next((value for value in ("review_required", "timed_out", "pending", "replaced", "confirmed") if value in checkpoint_states), None)
+        checkpoint_records = list(current.checkpoint_verifications)
+        if hypothesis.checkpoint_verification is not None:
+            checkpoint_id = hypothesis.checkpoint_id or str(uuid4())
+            record = CheckpointVerificationRecord(
+                checkpoint_id=checkpoint_id,
+                utterance_id=hypothesis.utterance_id,
+                start_seconds=max(0.0, hypothesis.start_seconds),
+                end_seconds=max(hypothesis.start_seconds, hypothesis.end_seconds),
+                status=hypothesis.checkpoint_verification,
+                attempts=1,
+                audio_complete=hypothesis.verification_audio_complete,
+                decoded_windows=hypothesis.verification_decoded_windows,
+                retried_windows=hypothesis.verification_retried_windows,
+                queue_wait_ms=hypothesis.verification_queue_wait_ms,
+                decode_ms=hypothesis.verification_decode_ms,
+            )
+            checkpoint_records = [
+                existing
+                for existing in checkpoint_records
+                if existing.checkpoint_id != checkpoint_id
+            ]
+            checkpoint_records.append(record)
         updated = current.model_copy(
             update={
                 "finalized_text": merged_text,
                 "checkpoint_verification": checkpoint_state,
-                "checkpoint_count": current.checkpoint_count + int(hypothesis.checkpoint_verification is not None),
+                "checkpoint_count": (
+                    len(checkpoint_records)
+                    if checkpoint_records
+                    else current.checkpoint_count
+                    + int(hypothesis.checkpoint_verification is not None)
+                ),
+                "checkpoint_verifications": checkpoint_records,
                 "active_utterances": active,
                 "active_revisions": active_revisions,
                 "committed_prefixes": {key: value for key, value in current.committed_prefixes.items() if key != hypothesis.utterance_id},
@@ -1176,6 +1330,7 @@ class LivePipeline:
                 combined_text, pauses, times,
                 typical_pause=typical_pause_seconds(self._pause_profiles[session_id]),
                 quran_prefix_count=len(quran[0].split()) if quran else None,
+                acoustic_seam=acoustic_seam if acoustic_checkpoint else None,
             )
             if ranked:
                 # Only actual indexed quotation spans protect a boundary. A
@@ -1388,6 +1543,58 @@ class LivePipeline:
         boundary_seconds: float,
         has_remainder: bool,
     ) -> None:
+        retry_intervals = self._semantic_retry_audio.pop(session_id, [])
+        if retry_intervals:
+            prefix_intervals: list[_RetryAudioInterval] = []
+            suffix_intervals: list[_RetryAudioInterval] = []
+            for interval in retry_intervals:
+                if not has_remainder or interval.end_seconds <= boundary_seconds + 0.02:
+                    prefix_intervals.append(interval)
+                    continue
+                if interval.start_seconds >= boundary_seconds - 0.02:
+                    suffix_intervals.append(interval)
+                    continue
+                duration = max(
+                    0.001,
+                    interval.end_seconds - interval.start_seconds,
+                )
+                ratio = max(
+                    0.0,
+                    min(1.0, (boundary_seconds - interval.start_seconds) / duration),
+                )
+                cut = round(len(interval.pcm) * ratio)
+                cut -= cut % 2
+                words = interval.baseline_text.split()
+                word_cut = max(0, min(len(words), round(len(words) * ratio)))
+                prefix_pcm = bytearray(interval.pcm[:cut])
+                suffix_pcm = bytearray(interval.pcm[cut:])
+                self._erase_audio(interval.pcm)
+                if prefix_pcm:
+                    prefix_intervals.append(
+                        _RetryAudioInterval(
+                            checkpoint_id=interval.checkpoint_id,
+                            utterance_id=interval.utterance_id,
+                            start_seconds=interval.start_seconds,
+                            end_seconds=boundary_seconds,
+                            baseline_text=" ".join(words[:word_cut]),
+                            pcm=prefix_pcm,
+                        )
+                    )
+                if suffix_pcm:
+                    suffix_intervals.append(
+                        _RetryAudioInterval(
+                            checkpoint_id=interval.checkpoint_id,
+                            utterance_id=interval.utterance_id,
+                            start_seconds=boundary_seconds,
+                            end_seconds=interval.end_seconds,
+                            baseline_text=" ".join(words[word_cut:]),
+                            pcm=suffix_pcm,
+                        )
+                    )
+            if prefix_intervals:
+                self._semantic_retry_audio[segment_id] = prefix_intervals
+            if suffix_intervals:
+                self._semantic_retry_audio[session_id] = suffix_intervals
         audio = self._semantic_audio.pop(session_id, None)
         audio_start = self._semantic_audio_start_seconds.pop(session_id, None)
         if audio is None:
@@ -1449,14 +1656,127 @@ class LivePipeline:
             return None
         boundary_seconds = boundary_seconds or draft.end_seconds
         session = self.store.session(session_id)
+
+        def split_asr_candidate(
+            candidate: AsrCandidate,
+        ) -> tuple[AsrCandidate | None, AsrCandidate | None]:
+            candidate_words = candidate.text.split()
+            if not suffix:
+                return candidate, None
+            if not candidate_words:
+                return None, None
+            source_tokens = [normalize_arabic(word) for word in words]
+            candidate_tokens = [
+                normalize_arabic(word) for word in candidate_words
+            ]
+            mapped_boundary: int | None = None
+            left_edge: int | None = None
+            right_edge: int | None = None
+            for block in SequenceMatcher(
+                None,
+                source_tokens,
+                candidate_tokens,
+                autojunk=False,
+            ).get_matching_blocks():
+                if block.a <= split_index <= block.a + block.size:
+                    mapped_boundary = block.b + split_index - block.a
+                    break
+                if block.a + block.size <= split_index:
+                    left_edge = block.b + block.size
+                elif block.a >= split_index and right_edge is None:
+                    right_edge = block.b
+            if mapped_boundary is None:
+                if left_edge is not None and right_edge is not None:
+                    mapped_boundary = round((left_edge + right_edge) / 2)
+                elif left_edge is not None:
+                    mapped_boundary = left_edge
+                elif right_edge is not None:
+                    mapped_boundary = right_edge
+                else:
+                    mapped_boundary = round(
+                        len(candidate_words) * split_index / max(1, len(words))
+                    )
+            mapped_boundary = max(0, min(len(candidate_words), mapped_boundary))
+            candidate_prefix = " ".join(
+                candidate_words[:mapped_boundary]
+            ).strip()
+            candidate_suffix = " ".join(
+                candidate_words[mapped_boundary:]
+            ).strip()
+            return (
+                candidate.model_copy(update={"text": candidate_prefix})
+                if candidate_prefix
+                else None,
+                candidate.model_copy(update={"text": candidate_suffix})
+                if candidate_suffix
+                else None,
+            )
+
+        split_candidates = [
+            split_asr_candidate(candidate) for candidate in draft.asr_candidates
+        ]
+        prefix_asr_candidates = [
+            candidate for candidate, _ in split_candidates if candidate is not None
+        ]
+        remainder_asr_candidates = [
+            candidate for _, candidate in split_candidates if candidate is not None
+        ]
+        prefix_checkpoint_records = [
+            record
+            for record in draft.checkpoint_verifications
+            if record.start_seconds < boundary_seconds + 0.02
+            and record.end_seconds >= draft.start_seconds - 0.02
+        ]
+        remainder_checkpoint_records = [
+            record
+            for record in draft.checkpoint_verifications
+            if record.end_seconds > boundary_seconds - 0.02
+        ]
+
+        def checkpoint_status(
+            records: list[CheckpointVerificationRecord],
+            fallback: str | None = None,
+        ) -> str | None:
+            states = [record.status for record in records]
+            if not states and fallback:
+                states.append(fallback)
+            return next(
+                (
+                    value
+                    for value in (
+                        "review_required",
+                        "timed_out",
+                        "pending",
+                        "replaced",
+                        "confirmed",
+                    )
+                    if value in states
+                ),
+                None,
+            )
+
+        prefix_checkpoint_status = checkpoint_status(
+            prefix_checkpoint_records,
+            draft.checkpoint_verification
+            if not draft.checkpoint_verifications
+            else None,
+        )
+        remainder_checkpoint_status = checkpoint_status(
+            remainder_checkpoint_records
+        )
         remainder_tokens = [
             token
             for token in draft.stable_tokens
             if token.start_seconds >= boundary_seconds - 0.02
         ]
         stage_timings = dict(draft.stage_timings_ms)
-        if draft.checkpoint_count:
-            stage_timings["cohere_checkpoint_count"] = draft.checkpoint_count
+        prefix_checkpoint_count = (
+            len(prefix_checkpoint_records)
+            if draft.checkpoint_verifications
+            else draft.checkpoint_count
+        )
+        if prefix_checkpoint_count:
+            stage_timings["cohere_checkpoint_count"] = prefix_checkpoint_count
         (
             unexplained_gap_ms,
             unexplained_gap_after_token,
@@ -1478,7 +1798,7 @@ class LivePipeline:
             stage="review_required" if hold_incomplete else "final",
             bundle_status="held" if hold_incomplete else "preparing",
             asr_provider=draft.asr_provider,
-            asr_candidates=draft.asr_candidates,
+            asr_candidates=prefix_asr_candidates,
             asr_uncertainty_reasons=draft.asr_uncertainty_reasons,
             review_reasons=(
                 list(
@@ -1492,13 +1812,15 @@ class LivePipeline:
             verification_status=(
                 "review_required"
                 if hold_incomplete
-                else draft.checkpoint_verification
-                if draft.checkpoint_verification is not None
+                else prefix_checkpoint_status
+                if prefix_checkpoint_status is not None
                 else "pending"
                 if session.asr_engine == "adaptive"
                 else "confirmed"
             ),
-            verification_provider=draft.asr_provider if draft.checkpoint_verification else None,
+            verification_provider=(
+                draft.asr_provider if prefix_checkpoint_status else None
+            ),
             confidence=draft.confidence,
             start_seconds=draft.start_seconds,
             end_seconds=boundary_seconds,
@@ -1534,6 +1856,10 @@ class LivePipeline:
                     "active_revisions": active_revisions,
                     "committed_prefixes": committed_prefixes,
                     "stable_tokens": remainder_tokens,
+                    "checkpoint_verification": remainder_checkpoint_status,
+                    "checkpoint_count": len(remainder_checkpoint_records),
+                    "checkpoint_verifications": remainder_checkpoint_records,
+                    "asr_candidates": remainder_asr_candidates,
                     "start_seconds": boundary_seconds,
                     "stage_timings_ms": {
                         key: value
@@ -1904,6 +2230,8 @@ class LivePipeline:
         audio = self._semantic_audio.pop(segment_id, None)
         if audio is not None:
             self._erase_audio(audio)
+        for interval in self._semantic_retry_audio.pop(segment_id, []):
+            self._erase_audio(interval.pcm)
         resolved_session_id = session_id or initial.session_id
         async with self._publication_locks[resolved_session_id]:
             async with self._segment_locks[segment_id]:
@@ -2100,10 +2428,14 @@ class LivePipeline:
             self._semantic_audio_start_seconds.pop(segment.id, None)
             if audio is not None:
                 self._erase_audio(audio)
+            for interval in self._semantic_retry_audio.pop(segment.id, []):
+                self._erase_audio(interval.pcm)
         draft_audio = self._semantic_audio.pop(session_id, None)
         self._semantic_audio_start_seconds.pop(session_id, None)
         if draft_audio is not None:
             self._erase_audio(draft_audio)
+        for interval in self._semantic_retry_audio.pop(session_id, []):
+            self._erase_audio(interval.pcm)
         for key in [key for key in self._pending_final_audio if key[0] == session_id]:
             audio = self._pending_final_audio.pop(key)
             self._pending_final_audio_start.pop(key, None)
@@ -3025,6 +3357,8 @@ class LivePipeline:
         audio = self._semantic_audio.pop(segment_id, None)
         if audio is not None:
             self._erase_audio(audio)
+        for interval in self._semantic_retry_audio.pop(segment_id, []):
+            self._erase_audio(interval.pcm)
         async with self._semantic_locks[segment.session_id]:
             if self._semantic_pending.get(segment.session_id) == segment_id:
                 self._semantic_pending.pop(segment.session_id, None)
@@ -4029,7 +4363,11 @@ class LivePipeline:
                 session_id,
                 session_id,
                 hypothesis.utterance_id,
-                start_seconds=draft.start_seconds,
+                start_seconds=hypothesis.start_seconds,
+                end_seconds=hypothesis.end_seconds,
+                baseline_text=hypothesis.text,
+                checkpoint_id=hypothesis.checkpoint_id,
+                verification_status=hypothesis.checkpoint_verification,
             )
             if session_id in self._semantic_wait_degraded:
                 self._semantic_wait_degraded.discard(session_id)
@@ -4332,6 +4670,11 @@ class LivePipeline:
                 session_id,
                 segment.id,
                 hypothesis.utterance_id,
+                start_seconds=hypothesis.start_seconds,
+                end_seconds=hypothesis.end_seconds,
+                baseline_text=hypothesis.text,
+                checkpoint_id=hypothesis.checkpoint_id,
+                verification_status=hypothesis.checkpoint_verification,
             )
             pause_indices, reconciliation_boundary_times = self._token_pause_indices(
                 session_id,
@@ -4620,6 +4963,404 @@ class LivePipeline:
             supported += token_count * confidence
         return min(1.0, supported / source_token_count)
 
+    async def _reselect_verified_checkpoint(
+        self,
+        segment: LiveSegment,
+        *,
+        processing_generation: int,
+        sacred_near_match: bool,
+        sacred_references: list[LiveReference] | None,
+    ) -> tuple[LiveSegment, bool]:
+        """Reconsider cached checkpoint candidates after source matching.
+
+        Acoustic verification happens before Quran/Hadith lookup so capture is
+        never blocked on corpus work. Once the semantic unit has its reference
+        evidence, score both retained candidates again without decoding audio.
+        """
+
+        cohere = next(
+            (
+                candidate
+                for candidate in segment.asr_candidates
+                if "cohere" in candidate.provider.lower()
+            ),
+            None,
+        )
+        nemo = next(
+            (
+                candidate
+                for candidate in segment.asr_candidates
+                if "cohere" not in candidate.provider.lower()
+            ),
+            None,
+        )
+        if cohere is None or nemo is None:
+            self._publish_verification(segment, similarity=None, changed=False)
+            return segment, False
+
+        selected_normalized = normalize_arabic(segment.arabic_text)
+
+        async def sacred_score(candidate: AsrCandidate) -> float:
+            if normalize_arabic(candidate.text) == selected_normalized:
+                return self._aggregate_sacred_support(
+                    candidate.text,
+                    sacred_references,
+                )
+            try:
+                detected = await asyncio.wait_for(
+                    run_in_threadpool(
+                        self._detect_references_bounded,
+                        candidate.text,
+                        segment.confidence if segment.confidence is not None else 0.8,
+                        self.reference_live_budget_seconds * 0.9,
+                        segment.stage_timings_ms.get(
+                            "asr_unexplained_stable_gap_ms", 0
+                        )
+                        >= 800,
+                        segment.stage_timings_ms.get(
+                            "asr_unexplained_gap_after_token"
+                        ),
+                    ),
+                    timeout=self.reference_live_budget_seconds,
+                )
+                resolved = self._resolve_live_references(
+                    candidate.text,
+                    [
+                        self._to_live_reference(candidate.text, item)
+                        for item in detected
+                        if item.kind in {"quran", "hadith"}
+                    ],
+                )
+                return self._aggregate_sacred_support(candidate.text, resolved)
+            except Exception:
+                return 0.0
+
+        nemo_sacred_score, cohere_sacred_score = await asyncio.gather(
+            sacred_score(nemo),
+            sacred_score(cohere),
+        )
+        baseline = segment.model_copy(
+            update={
+                "arabic_text": nemo.text,
+                "asr_provider": nemo.provider,
+            }
+        )
+        risk = self.asr_selector.verification_decision(
+            baseline,
+            sacred_near_match=sacred_near_match,
+            force=True,
+        )
+        selection = self.asr_selector.choose_candidate(
+            baseline,
+            cohere.text,
+            risk_score=max(0.50, risk.risk_score),
+            nemo_sacred_score=nemo_sacred_score,
+            cohere_sacred_score=cohere_sacred_score,
+        )
+        chosen = cohere if selection.use_cohere else nemo
+        changed = normalize_arabic(chosen.text) != selected_normalized
+        disagreement = selection.hold
+        current = self.store.segment(segment.id)
+        updated = self.store.update_segment(
+            segment.id,
+            expected_processing_generation=processing_generation,
+            arabic_text=chosen.text,
+            asr_provider=chosen.provider,
+            asr_candidates=[
+                candidate.model_copy(
+                    update={"selected": candidate.provider == chosen.provider}
+                )
+                for candidate in segment.asr_candidates
+            ],
+            asr_uncertainty_reasons=(
+                list(
+                    dict.fromkeys(
+                        [
+                            *[
+                                reason
+                                for reason in segment.asr_uncertainty_reasons
+                                if reason
+                                in {
+                                    "asr_audio_gap",
+                                    "audio_gap",
+                                    "asr_sanitizer_removed_content",
+                                    "asr_verification_incomplete",
+                                }
+                            ],
+                            *(
+                                ["asr_engine_disagreement"]
+                                if disagreement
+                                else []
+                            ),
+                        ]
+                    )
+                )
+            ),
+            review_reasons=list(
+                dict.fromkeys(
+                    [
+                        *[
+                            reason
+                            for reason in current.review_reasons
+                            if not reason.startswith("asr_")
+                            or reason
+                            in {
+                                "asr_audio_gap",
+                                "asr_sanitizer_removed_content",
+                                "asr_verification_incomplete",
+                            }
+                        ],
+                        *(
+                            ["asr_engine_disagreement"]
+                            if disagreement
+                            else []
+                        ),
+                    ]
+                )
+            ),
+            verification_status=(
+                "review_required"
+                if disagreement
+                else "replaced"
+                if selection.use_cohere
+                and normalize_arabic(cohere.text) != normalize_arabic(nemo.text)
+                else "confirmed"
+            ),
+            verification_provider=chosen.provider,
+            asr_latency_ms=chosen.latency_ms or segment.asr_latency_ms,
+            stage_timings_ms={
+                **segment.stage_timings_ms,
+                "asr_candidate_advantage_milli": round(
+                    selection.advantage * 1000
+                ),
+                "asr_nemotron_sacred_support_milli": round(
+                    nemo_sacred_score * 1000
+                ),
+                "asr_cohere_sacred_support_milli": round(
+                    cohere_sacred_score * 1000
+                ),
+            },
+        )
+        self._publish_verification(
+            updated,
+            similarity=selection.similarity,
+            changed=changed,
+        )
+        return updated, changed
+
+    async def _retry_timed_out_checkpoint_intervals(
+        self,
+        segment: LiveSegment,
+        intervals: list[_RetryAudioInterval],
+        *,
+        processing_generation: int,
+    ) -> tuple[LiveSegment, bool]:
+        """Retry only retained checkpoint intervals, once and in order."""
+
+        session = self.store.session(segment.session_id)
+        working_text = segment.arabic_text
+        changed = False
+        failed = False
+        held = False
+        queue_wait_ms = 0
+        decode_ms = 0
+        retried_windows = 0
+        try:
+            status = (
+                await self.adaptive_finalizer.status()
+                if self.adaptive_finalizer is not None
+                else {"available": False}
+            )
+            if not status.get("available") and self.adaptive_finalizer is not None:
+                try:
+                    await self.adaptive_finalizer.warm_for_session(
+                        str(segment.session_id)
+                    )
+                except Exception:
+                    pass
+            for interval in sorted(
+                intervals,
+                key=lambda item: (item.start_seconds, item.end_seconds),
+            ):
+                self.broker.publish(
+                    segment.session_id,
+                    "asr.checkpoint_verifying",
+                    {
+                        "checkpoint_id": interval.checkpoint_id,
+                        "start_seconds": interval.start_seconds,
+                        "end_seconds": interval.end_seconds,
+                        "attempt": 2,
+                    },
+                    segment_id=segment.id,
+                    revision=segment.revision,
+                )
+                checkpoint_status = "review_required"
+                evidence: dict[str, Any] = {}
+                replacement_unowned = False
+                try:
+                    cohere = await self._adaptive_transcribe(
+                        bytes(interval.pcm),
+                        session.source_locale,
+                        interval.baseline_text,
+                    )
+                    queue_wait_ms += cohere.verification_queue_wait_ms or 0
+                    decode_ms += cohere.verification_decode_ms or 0
+                    retried_windows += cohere.verification_retried_windows
+                    cohere_text = sanitize_asr_transcript(cohere.text)
+                    if not cohere_text or is_non_speech_transcript(cohere_text):
+                        raise IncompleteVerification(
+                            "Timed-out checkpoint remained empty",
+                            {"audio_complete": False},
+                        )
+                    baseline = LiveSegment(
+                        session_id=segment.session_id,
+                        arabic_text=interval.baseline_text,
+                        asr_provider=segment.asr_provider,
+                        start_seconds=interval.start_seconds,
+                        end_seconds=interval.end_seconds,
+                    )
+                    decision = self.asr_selector.choose_candidate(
+                        baseline,
+                        cohere_text,
+                        risk_score=0.6,
+                    )
+                    if decision.hold:
+                        held = True
+                    elif decision.use_cohere and (
+                        normalize_arabic(cohere_text)
+                        != normalize_arabic(interval.baseline_text)
+                    ):
+                        position = working_text.find(interval.baseline_text)
+                        if position < 0 or not interval.baseline_text:
+                            held = True
+                            replacement_unowned = True
+                        else:
+                            working_text = (
+                                working_text[:position]
+                                + cohere_text
+                                + working_text[
+                                    position + len(interval.baseline_text) :
+                                ]
+                            )
+                            changed = True
+                    checkpoint_status = (
+                        "review_required"
+                        if decision.hold or replacement_unowned
+                        else "replaced"
+                        if decision.use_cohere
+                        and normalize_arabic(cohere_text)
+                        != normalize_arabic(interval.baseline_text)
+                        else "confirmed"
+                    )
+                    evidence = {
+                        "queue_wait_ms": cohere.verification_queue_wait_ms,
+                        "decode_ms": cohere.verification_decode_ms,
+                        "audio_complete": cohere.verification_audio_complete,
+                        "decoded_windows": cohere.verification_decoded_windows,
+                        "retried_windows": cohere.verification_retried_windows,
+                    }
+                except (Exception, asyncio.CancelledError) as exc:
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    failed = True
+                    if isinstance(exc, IncompleteVerification):
+                        evidence = dict(exc.evidence)
+                finally:
+                    self.broker.publish(
+                        segment.session_id,
+                        "asr.checkpoint_verified",
+                        {
+                            "checkpoint_id": interval.checkpoint_id,
+                            "start_seconds": interval.start_seconds,
+                            "end_seconds": interval.end_seconds,
+                            "attempt": 2,
+                            "status": checkpoint_status,
+                            **evidence,
+                        },
+                        segment_id=segment.id,
+                        revision=segment.revision,
+                    )
+            review_required = failed or held
+            current = self.store.segment(segment.id)
+            updated = self.store.update_segment(
+                segment.id,
+                expected_processing_generation=processing_generation,
+                arabic_text=working_text,
+                asr_provider=(
+                    f"{segment.asr_provider} + cohere"
+                    if changed and "cohere" not in segment.asr_provider.lower()
+                    else segment.asr_provider
+                ),
+                verification_status=(
+                    "review_required"
+                    if review_required
+                    else "replaced"
+                    if changed
+                    else "confirmed"
+                ),
+                verification_provider=(
+                    "cohere" if changed else segment.asr_provider
+                ),
+                asr_uncertainty_reasons=(
+                    list(
+                        dict.fromkeys(
+                            [
+                                *segment.asr_uncertainty_reasons,
+                                *(
+                                    ["asr_verification_incomplete"]
+                                    if failed
+                                    else []
+                                ),
+                                *(
+                                    ["asr_engine_disagreement"]
+                                    if held
+                                    else []
+                                ),
+                            ]
+                        )
+                    )
+                    if review_required
+                    else []
+                ),
+                review_reasons=list(
+                    dict.fromkeys(
+                        [
+                            *[
+                                reason
+                                for reason in current.review_reasons
+                                if not reason.startswith("asr_")
+                            ],
+                            *(
+                                ["asr_verification_incomplete"]
+                                if failed
+                                else []
+                            ),
+                            *(
+                                ["asr_engine_disagreement"]
+                                if held
+                                else []
+                            ),
+                        ]
+                    )
+                ),
+                stage_timings_ms={
+                    **segment.stage_timings_ms,
+                    "cohere_retry_count": len(intervals),
+                    "cohere_queue_wait": queue_wait_ms,
+                    "cohere_decode": decode_ms,
+                    "cohere_retried_windows": retried_windows,
+                },
+            )
+            self._publish_verification(
+                updated,
+                similarity=None,
+                changed=changed,
+            )
+            return updated, changed
+        finally:
+            for interval in intervals:
+                self._erase_audio(interval.pcm)
+
     async def _maybe_adaptive_refine(
         self,
         segment: LiveSegment,
@@ -4638,16 +5379,37 @@ class LivePipeline:
         )
         audio = self._semantic_audio.pop(segment.id, None)
         audio_start = self._semantic_audio_start_seconds.pop(segment.id, None)
-        if segment.stage_timings_ms.get("cohere_checkpoint_count", 0):
+        retry_intervals = self._semantic_retry_audio.pop(segment.id, [])
+        checkpoint_count = int(
+            segment.stage_timings_ms.get("cohere_checkpoint_count", 0)
+        )
+        retrying_checkpoint = bool(
+            checkpoint_count and segment.verification_status == "timed_out"
+        )
+        if retrying_checkpoint and retry_intervals:
             if audio is not None:
                 self._erase_audio(audio)
-            # Reuse the independently verified checkpoint text, including its
-            # explicit timed-out state. Re-decoding the complete semantic unit
-            # would repeat already verified audio, delay translation, and cause
-            # exactly the late last-millisecond rewrite the reviewer cannot
-            # safely inspect. A missed checkpoint remains visibly unverified.
-            self._publish_verification(segment, similarity=None, changed=False)
-            return segment, False
+            return await self._retry_timed_out_checkpoint_intervals(
+                segment,
+                retry_intervals,
+                processing_generation=processing_generation,
+            )
+        if retry_intervals:
+            for interval in retry_intervals:
+                self._erase_audio(interval.pcm)
+        if checkpoint_count and not retrying_checkpoint:
+            if audio is not None:
+                self._erase_audio(audio)
+            # Every checkpoint succeeded or produced a deliberate review hold,
+            # so its candidate evidence can be reused without another decode.
+            # Corpus support is available only now; make the final selection
+            # here before translation or audience publication.
+            return await self._reselect_verified_checkpoint(
+                segment,
+                processing_generation=processing_generation,
+                sacred_near_match=sacred_near_match,
+                sacred_references=sacred_references,
+            )
         if audio is None:
             if (self.store.session(segment.session_id).asr_engine == "adaptive"
                     and segment.verification_provider != "moderator" and segment.verification_status == "pending"):
@@ -4709,16 +5471,55 @@ class LivePipeline:
                 },
             )
             status = await self.adaptive_finalizer.status()
+            if retrying_checkpoint and not status.get("available"):
+                try:
+                    await self.adaptive_finalizer.warm_for_session(
+                        str(segment.session_id)
+                    )
+                except Exception:
+                    pass
+                status = await self.adaptive_finalizer.status()
             if not status.get("available"):
                 current = self.store.update_segment(
                     segment.id,
                     expected_processing_generation=processing_generation,
-                    verification_status="timed_out",
+                    verification_status=(
+                        "review_required" if retrying_checkpoint else "timed_out"
+                    ),
                     verification_provider=segment.asr_provider,
+                    asr_uncertainty_reasons=list(
+                        dict.fromkeys(
+                            [
+                                *segment.asr_uncertainty_reasons,
+                                "asr_verification_unavailable",
+                            ]
+                        )
+                    ),
+                    review_reasons=list(
+                        dict.fromkeys(
+                            [
+                                *segment.review_reasons,
+                                "asr_verification_unavailable",
+                            ]
+                        )
+                    ),
                 )
                 self._publish_verification(current, similarity=None, changed=False)
                 return current, False
             started = time.perf_counter()
+            if retrying_checkpoint:
+                self.broker.publish(
+                    segment.session_id,
+                    "asr.checkpoint_verifying",
+                    {
+                        "checkpoint_id": f"semantic:{segment.id}",
+                        "start_seconds": segment.start_seconds,
+                        "end_seconds": segment.end_seconds,
+                        "attempt": 2,
+                    },
+                    segment_id=segment.id,
+                    revision=segment.revision,
+                )
             try:
                 # Verified mode means verification, not a two-second best
                 # effort. The sidecar owns a bounded transport timeout, while
@@ -4726,10 +5527,10 @@ class LivePipeline:
                 # Cancelling at two seconds previously left the shielded local
                 # request running, opened its circuit, and caused every unit
                 # behind it to be skipped as "timed out".
-                cohere = await self.adaptive_finalizer.transcribe(
+                cohere = await self._adaptive_transcribe(
                     bytes(audio),
                     session.source_locale,
-                    None,
+                    segment.arabic_text,
                 )
             except Exception:
                 # An optional refinement miss is telemetry, not a pipeline
@@ -4738,13 +5539,32 @@ class LivePipeline:
                 updated = self.store.update_segment(
                     current.id,
                     expected_processing_generation=processing_generation,
-                    verification_status="timed_out",
+                    verification_status=(
+                        "review_required" if retrying_checkpoint else "timed_out"
+                    ),
                     verification_provider=current.asr_provider,
+                    asr_uncertainty_reasons=list(
+                        dict.fromkeys(
+                            [
+                                *current.asr_uncertainty_reasons,
+                                "asr_verification_incomplete",
+                            ]
+                        )
+                    ),
+                    review_reasons=list(
+                        dict.fromkeys(
+                            [
+                                *current.review_reasons,
+                                "asr_verification_incomplete",
+                            ]
+                        )
+                    ),
                     stage_timings_ms={
                         **current.stage_timings_ms,
                         "cohere_invocation": int(
                             (time.perf_counter() - started) * 1000
                         ),
+                        "cohere_retry_count": int(retrying_checkpoint),
                     },
                 )
                 self._publish_verification(updated, similarity=None, changed=False)
@@ -4869,6 +5689,10 @@ class LivePipeline:
                         "cohere_invocation": int(
                             (time.perf_counter() - started) * 1000
                         ),
+                        "cohere_queue_wait": cohere.verification_queue_wait_ms or 0,
+                        "cohere_decode": cohere.verification_decode_ms or 0,
+                        "cohere_retry_count": int(retrying_checkpoint),
+                        "cohere_retried_windows": cohere.verification_retried_windows,
                     },
                 )
                 self._publish_verification(confirmed, similarity=1.0, changed=False)
@@ -4962,6 +5786,10 @@ class LivePipeline:
                 stage_timings_ms={
                     **segment.stage_timings_ms,
                     "cohere_invocation": int((time.perf_counter() - started) * 1000),
+                    "cohere_queue_wait": cohere.verification_queue_wait_ms or 0,
+                    "cohere_decode": cohere.verification_decode_ms or 0,
+                    "cohere_retry_count": int(retrying_checkpoint),
+                    "cohere_retried_windows": cohere.verification_retried_windows,
                     "asr_candidate_advantage_milli": round(selection.advantage * 1000),
                 },
             )
@@ -4992,6 +5820,31 @@ class LivePipeline:
             )
             return refined, selection.use_cohere
         finally:
+            if retrying_checkpoint:
+                try:
+                    current = self.store.segment(segment.id)
+                    self.broker.publish(
+                        segment.session_id,
+                        "asr.checkpoint_verified",
+                        {
+                            "checkpoint_id": f"semantic:{segment.id}",
+                            "start_seconds": segment.start_seconds,
+                            "end_seconds": segment.end_seconds,
+                            "attempt": 2,
+                            "status": current.verification_status,
+                            "queue_wait_ms": current.stage_timings_ms.get(
+                                "cohere_queue_wait"
+                            ),
+                            "audio_complete": (
+                                current.verification_status
+                                in {"confirmed", "replaced"}
+                            ),
+                        },
+                        segment_id=segment.id,
+                        revision=current.revision,
+                    )
+                except KeyError:
+                    pass
             self._erase_audio(audio)
 
     def _publish_verification(
@@ -7558,7 +8411,7 @@ class LiveAudioStream:
     # Reconnect replay and semantic verification are different buffers. The
     # replay ring keeps only recent packets; LivePipeline independently keeps
     # a bounded continuous semantic-audio copy for adaptive verification.
-    max_buffer_bytes = 30 * bytes_per_second
+    max_buffer_bytes = 120 * bytes_per_second
 
     @dataclass
     class Packet:
@@ -7567,6 +8420,10 @@ class LiveAudioStream:
         start_sample: int
         gap_before_samples: int = 0
         dropped: bool = False
+
+    @dataclass(frozen=True)
+    class RecoveryWakeup:
+        replay_through: int | None
 
     def __init__(
         self,
@@ -7598,10 +8455,12 @@ class LiveAudioStream:
         self._ring_bytes = 0
         self._queued_bytes = 0
         queue_seconds = max(
-            30,
+            120,
             int(os.getenv("AUDIO_INGEST_QUEUE_SECONDS", "90")),
         )
-        self._queue: asyncio.Queue[LiveAudioStream.Packet | None] = asyncio.Queue(
+        self._queue: asyncio.Queue[
+            LiveAudioStream.Packet | LiveAudioStream.RecoveryWakeup | None
+        ] = asyncio.Queue(
             maxsize=queue_seconds * 10
         )
         self._worker: asyncio.Task | None = None
@@ -7622,6 +8481,7 @@ class LiveAudioStream:
         self._dropped_bytes = 0
         self._committed_seq: int | None = None
         self._recovery_requested = False
+        self._recovery_wakeup_pending = False
         self._recovery_attempts = 0
         self._recovery_using_backup = False
         self._primary_probe_task: asyncio.Task | None = None
@@ -7668,9 +8528,12 @@ class LiveAudioStream:
             on_final_audio=self._final_audio,
             on_handoff_state=self._handoff_state,
             on_capture_progress=self._capture_progress,
+            on_audio_gap_interval=self._audio_gap_interval,
         )
         self.engine = await self.factory.create(self.session, callbacks)
         self._worker = asyncio.create_task(self._run())
+        if self._recovery_requested:
+            self._wake_recovery_worker()
         # Starting a new stream is an authoritative readiness boundary. Emit
         # recovery even after an edge-process restart so replayed transient
         # failures cannot remain visible after the local engine is healthy.
@@ -7807,7 +8670,11 @@ class LiveAudioStream:
                     dropped_packet.start_sample,
                     dropped_packet.start_sample + dropped_bytes // 2,
                 )
-                self._report_overflow(dropped_bytes)
+                self._report_overflow(
+                    dropped_bytes,
+                    start_sample=dropped_packet.start_sample,
+                    end_sample=dropped_packet.start_sample + dropped_bytes // 2,
+                )
             self._erase(dropped_packet.pcm)
         try:
             self._queue.put_nowait(packet)
@@ -7822,7 +8689,11 @@ class LiveAudioStream:
                 packet.start_sample + len(packet.pcm) // 2,
             )
             self._erase(packet.pcm)
-            self._report_overflow(len(pcm))
+            self._report_overflow(
+                len(pcm),
+                start_sample=packet.start_sample,
+                end_sample=packet.start_sample + len(pcm) // 2,
+            )
 
     def _drain_reorder_locked(self) -> None:
         while self.last_seq is not None and self.last_seq + 1 in self._reorder:
@@ -7857,14 +8728,24 @@ class LiveAudioStream:
             return
         received = min(self._reorder)
         missing_packets = max(0, received - expected)
+        missing_samples = missing_packets * self._nominal_packet_samples
+        gap_start_sample = self._timeline_cursor_sample
+        gap_end_sample = gap_start_sample + missing_samples
         self._pending_gap_samples = max(
             self._pending_gap_samples,
-            missing_packets * self._nominal_packet_samples,
+            missing_samples,
         )
         event = self.broker.publish(
             self.session.id,
             "audio.gap",
-            {"expected_seq": expected, "received_seq": received},
+            {
+                "reason": "capture_sequence_gap",
+                "expected_seq": expected,
+                "received_seq": received,
+                "start_seconds": gap_start_sample / 16_000,
+                "end_seconds": gap_end_sample / 16_000,
+                "missing_samples": missing_samples,
+            },
             audience_visible=True,
         )
         self.pipeline.mark_audio_gap(self.session.id)
@@ -7883,12 +8764,32 @@ class LiveAudioStream:
             self._primary_probe_task.cancel()
             await asyncio.gather(self._primary_probe_task, return_exceptions=True)
             self._primary_probe_task = None
-        for pcm, _packet_start_sample in self._reorder.values():
-            self._erase(pcm)
-        self._reorder.clear()
+        # Pause may arrive while final browser packets are waiting behind one
+        # missing sequence. Account that exact gap and enqueue every retained
+        # tail packet before draining; erasing the reorder map here used to cut
+        # the final word even though the browser had delivered its PCM.
+        async with self._packet_lock:
+            while self._reorder:
+                expected = (
+                    self.last_seq + 1
+                    if self.last_seq is not None
+                    else min(self._reorder)
+                )
+                if expected in self._reorder:
+                    self._drain_reorder_locked()
+                else:
+                    self._commit_real_gap_locked(expected)
         if drain and self._worker is not None:
+            # A reconnect can deliver a locally buffered burst immediately
+            # before Pause. Give the streaming decoder time proportional to
+            # that owned queue instead of cancelling everything after a fixed
+            # eight seconds and silently cutting the recovered audio.
+            drain_timeout = max(
+                8.0,
+                min(180.0, self.buffered_seconds * 1.4 + 8.0),
+            )
             try:
-                await asyncio.wait_for(self._queue.join(), timeout=8)
+                await asyncio.wait_for(self._queue.join(), timeout=drain_timeout)
             except TimeoutError:
                 await self._degraded("speech_engine:drain_timeout")
         if self._worker is not None:
@@ -7898,6 +8799,13 @@ class LiveAudioStream:
         if self.engine is not None:
             await self.engine.close()
             self.engine = None
+        for start_sample, end_sample in self.coverage.unresolved_ranges():
+            await self._record_audio_gap_interval(
+                "session_close_unowned_interval",
+                (end_sample - start_sample) * 2,
+                start_sample / 16_000,
+                end_sample / 16_000,
+            )
         self._clear_ring()
         self.pipeline.release_stream_audio(
             self.session.id,
@@ -7922,22 +8830,57 @@ class LiveAudioStream:
         # throw away browser packets by replacing the engine from an API task.
         self._recovery_requested = True
         self._recovery_attempts = max(2, self._recovery_attempts)
+        self._wake_recovery_worker()
+
+    def _wake_recovery_worker(self) -> None:
+        """Wake an idle stream worker without waiting for the next word."""
+
+        if (
+            self._recovery_wakeup_pending
+            or not self._accepting
+            or self._worker is None
+            or self._worker.done()
+            or not self._queue.empty()
+        ):
+            return
+        try:
+            # Snapshot the replay boundary. Audio accepted after this marker
+            # remains behind it in the queue and must be pushed only once.
+            self._queue.put_nowait(self.RecoveryWakeup(self.last_seq))
+            self._recovery_wakeup_pending = True
+        except asyncio.QueueFull:
+            # A real audio packet will observe `_recovery_requested`.
+            pass
 
     async def _run(self) -> None:
         while True:
-            packet = await self._queue.get()
-            if packet is None:
+            item = await self._queue.get()
+            if item is None:
                 self._queue.task_done()
                 return
+            if isinstance(item, self.RecoveryWakeup):
+                self._recovery_wakeup_pending = False
+                try:
+                    if self._recovery_requested or self.engine is None:
+                        recovered = await self._restart_and_replay(
+                            replay_through=item.replay_through,
+                            exact_replay_boundary=True,
+                        )
+                        if not recovered:
+                            await asyncio.sleep(
+                                min(3.0, 0.5 * self._recovery_attempts)
+                            )
+                finally:
+                    self._queue.task_done()
+                continue
+            packet = item
             try:
                 if packet.dropped:
                     continue
                 self._processing_seq = packet.seq
                 self._queued_bytes = max(0, self._queued_bytes - len(packet.pcm))
                 if self._recovery_requested or self.engine is None:
-                    if await self._restart_and_replay():
-                        self._recovery_requested = False
-                    else:
+                    if not await self._restart_and_replay():
                         await asyncio.sleep(min(3.0, 0.5 * self._recovery_attempts))
                     continue  # replay already includes this retained packet
                 engine_pcm = (
@@ -7962,8 +8905,22 @@ class LiveAudioStream:
                 self._processing_seq = None
                 self._queue.task_done()
 
-    async def _restart_and_replay(self) -> bool:
-        replay_through = self._processing_seq
+    async def _restart_and_replay(
+        self,
+        *,
+        replay_through: int | None = None,
+        exact_replay_boundary: bool = False,
+    ) -> bool:
+        if replay_through is None and not exact_replay_boundary:
+            replay_through = (
+                self._processing_seq
+                if self._processing_seq is not None
+                else self.last_seq
+            )
+        # Consume the request that led here before constructing the new
+        # engine. If its own startup reports a fatal condition, that callback
+        # sets a fresh request which must survive this recovery attempt.
+        self._recovery_requested = False
         self._recovery_attempts += 1
         previous = self.engine
         self.engine = None
@@ -7986,6 +8943,7 @@ class LiveAudioStream:
                 on_final_audio=self._final_audio,
                 on_handoff_state=self._handoff_state,
                 on_capture_progress=self._capture_progress,
+                on_audio_gap_interval=self._audio_gap_interval,
             )
             # Repeated Nemotron recovery failures must not strand a live
             # venue. The installed local recovery adapter can carry capture
@@ -8085,7 +9043,8 @@ class LiveAudioStream:
                         },
                         audience_visible=True,
                     )
-            self._recovery_attempts = 0
+            if not self._recovery_requested:
+                self._recovery_attempts = 0
             return True
         except Exception as exc:
             self.engine = None
@@ -8135,11 +9094,15 @@ class LiveAudioStream:
         self._committed_bytes += byte_count
         self._committed_seq = seq
 
-    def _report_overflow(self, dropped_bytes: int) -> None:
+    def _report_overflow(
+        self,
+        dropped_bytes: int,
+        *,
+        start_sample: int,
+        end_sample: int,
+    ) -> None:
         self._dropped_bytes += max(0, dropped_bytes)
         self.pipeline.mark_audio_gap(self.session.id)
-        if self._overflow_reported:
-            return
         self._overflow_reported = True
         event = self.broker.publish(
             self.session.id,
@@ -8147,6 +9110,9 @@ class LiveAudioStream:
             {
                 "reason": "edge_buffer_overflow",
                 "dropped_bytes": dropped_bytes,
+                "start_seconds": start_sample / 16_000,
+                "end_seconds": end_sample / 16_000,
+                "missing_samples": max(0, end_sample - start_sample),
             },
             audience_visible=True,
         )
@@ -8222,6 +9188,13 @@ class LiveAudioStream:
                     )
                 )
             hypothesis = await self.pipeline.verify_acoustic_checkpoint(self.session.id, hypothesis)
+            if hypothesis.checkpoint_verification not in {None, "timed_out"}:
+                # Verified checkpoint text now owns this interval. Keep audio
+                # only for timed-out checkpoints, which get one semantic retry.
+                self.pipeline.release_final_audio(
+                    self.session.id,
+                    hypothesis.utterance_id,
+                )
             await self.pipeline.final(
                 self.session.id,
                 hypothesis,
@@ -8354,6 +9327,58 @@ class LiveAudioStream:
         )
         asyncio.create_task(self.pipeline.relay.publish(event.model_dump(mode="json")))
 
+    async def _audio_gap_interval(
+        self,
+        reason: str,
+        dropped_bytes: int,
+        start_seconds: float,
+        end_seconds: float,
+    ) -> None:
+        if self._retired:
+            return
+        # Provider clocks restart at zero whenever the decoder is replaced.
+        # Map them onto the capture timeline just like hypotheses, speech
+        # boundaries, and pause candidates. Without this offset, an overflow
+        # after reconnect could account an old interval while leaving the real
+        # resumed samples unowned.
+        timeline_start = max(0.0, start_seconds + self._engine_time_offset)
+        timeline_end = max(timeline_start, end_seconds + self._engine_time_offset)
+        await self._record_audio_gap_interval(
+            reason,
+            dropped_bytes,
+            timeline_start,
+            timeline_end,
+        )
+
+    async def _record_audio_gap_interval(
+        self,
+        reason: str,
+        dropped_bytes: int,
+        timeline_start: float,
+        timeline_end: float,
+    ) -> None:
+        """Record an interval whose timestamps are already session-absolute."""
+
+        self.pipeline.mark_audio_gap(self.session.id)
+        start_sample = round(timeline_start * 16_000)
+        end_sample = max(start_sample, round(timeline_end * 16_000))
+        self.coverage.gap(start_sample, end_sample)
+        event = self.broker.publish(
+            self.session.id,
+            "audio.gap",
+            {
+                "reason": reason,
+                "dropped_bytes": dropped_bytes,
+                "start_seconds": timeline_start,
+                "end_seconds": timeline_end,
+                "missing_samples": end_sample - start_sample,
+            },
+            audience_visible=True,
+        )
+        asyncio.create_task(
+            self.pipeline.relay.publish(event.model_dump(mode="json"))
+        )
+
     async def _degraded(self, reason: str) -> None:
         if self._retired:
             return
@@ -8371,6 +9396,7 @@ class LiveAudioStream:
         )
         if fatal_asr_failure:
             self._recovery_requested = True
+            self._wake_recovery_worker()
         if reason not in self._degraded_reasons:
             self._degraded_reasons.add(reason)
             event = self.broker.publish(
@@ -8481,6 +9507,39 @@ class LiveRuntime:
         self._session_audio_seconds: dict[UUID, float] = {}
         self._ending_sessions: set[UUID] = set()
         self._model_warm_tasks: dict[UUID, asyncio.Task[bool]] = {}
+        self._model_warm_states: dict[UUID, str] = {}
+        self._closing_audio_tasks: dict[UUID, set[asyncio.Task[None]]] = {}
+
+    def _schedule_audio_close(
+        self,
+        session_id: UUID,
+        stream: LiveAudioStream,
+        *,
+        drain: bool = True,
+    ) -> asyncio.Task[None]:
+        """Finalize a detached capture without keeping Pause blocked."""
+
+        task = asyncio.create_task(stream.close(drain=drain))
+        tasks = self._closing_audio_tasks.setdefault(session_id, set())
+        tasks.add(task)
+
+        def finished(completed: asyncio.Task[None]) -> None:
+            active = self._closing_audio_tasks.get(session_id)
+            if active is not None:
+                active.discard(completed)
+                if not active:
+                    self._closing_audio_tasks.pop(session_id, None)
+            # Retrieve background failures. Provider callbacks already report
+            # actionable degradation without leaking task warnings.
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(finished)
+        return task
+
+    async def _wait_for_audio_closes(self, session_id: UUID) -> None:
+        while tasks := tuple(self._closing_audio_tasks.get(session_id, ())):
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def request_acoustic_checkpoint(self, session_id: UUID) -> None:
         async with self._audio_lock:
@@ -8526,10 +9585,10 @@ class LiveRuntime:
         for session in active_sessions:
             if session.asr_engine == "adaptive":
                 # A restarted API no longer owns the previous session lease.
-                # Re-establish it so selective refinement is warm, while still
-                # allowing Nemotron to continue if the optional model cannot
-                # be loaded.
-                await self.cohere_asr.warm_for_session(str(session.id))
+                # Re-establish it in the background. Waiting through the full
+                # model-load timeout here delayed API/WebSocket recovery and
+                # allowed the browser's reconnect audio ring to grow.
+                await self.prepare_session(session)
                 cohere_status = await self.cohere_asr.status()
             await self.pipeline.flush_semantic_units(session.id)
             await self.pipeline.resume_auto_publish(session.id)
@@ -8570,8 +9629,30 @@ class LiveRuntime:
         if session.asr_engine == "adaptive":
             existing = self._model_warm_tasks.get(session.id)
             if existing is None or existing.done():
+                async def warm_until_ready() -> bool:
+                    delay = 1.0
+                    self._model_warm_states[session.id] = "warming"
+                    while True:
+                        try:
+                            current = self.store.session(session.id)
+                        except KeyError:
+                            return False
+                        if current.status == "ended":
+                            return False
+                        try:
+                            if await self.cohere_asr.warm_for_session(
+                                str(session.id)
+                            ):
+                                self._model_warm_states[session.id] = "ready"
+                                return True
+                        except Exception:
+                            pass
+                        self._model_warm_states[session.id] = "retrying"
+                        await asyncio.sleep(delay)
+                        delay = min(15.0, delay * 2.0)
+
                 self._model_warm_tasks[session.id] = asyncio.create_task(
-                    self.cohere_asr.warm_for_session(str(session.id))
+                    warm_until_ready()
                 )
 
     async def session_models_ready(self, session: LiveSession) -> bool:
@@ -8586,6 +9667,17 @@ class LiveRuntime:
         if session.asr_engine != "adaptive":
             return True
         warm_task = self._model_warm_tasks.get(session.id)
+        warm_succeeded = False
+        if warm_task is not None and warm_task.done() and not warm_task.cancelled():
+            try:
+                warm_succeeded = bool(warm_task.result())
+            except Exception:
+                warm_succeeded = False
+        if warm_task is None or warm_task.cancelled() or (
+            warm_task.done() and not warm_succeeded
+        ):
+            await self.prepare_session(session)
+            warm_task = self._model_warm_tasks.get(session.id)
         if warm_task is not None and not warm_task.done():
             return False
         if warm_task is not None:
@@ -8596,8 +9688,59 @@ class LiveRuntime:
                 return False
         return bool((await self.cohere_asr.status()).get("available"))
 
+    async def session_preflight(self, session: LiveSession) -> dict[str, Any]:
+        ready = await self.session_models_ready(session)
+        nemotron, cohere, translation = await asyncio.gather(
+            self.nemotron_asr.status(),
+            self.cohere_asr.status(),
+            self.translations.local_status(),
+        )
+        # The warm task can finish between the readiness check and these
+        # service probes. Use the fresh service state immediately instead of
+        # making Go live wait for an otherwise identical polling cycle.
+        ready = ready or bool(
+            nemotron.get("available")
+            and translation.get("available")
+            and translation.get("license_accepted")
+            and (
+                session.asr_engine != "adaptive"
+                or cohere.get("available")
+            )
+        )
+        if ready:
+            state = "ready"
+        elif self._model_warm_states.get(session.id) == "retrying":
+            state = "retrying"
+        elif (
+            not nemotron.get("available")
+            or not translation.get("available")
+            or not translation.get("license_accepted")
+        ):
+            state = "degraded"
+        else:
+            state = "warming"
+        return {
+            "ready": ready,
+            "state": state,
+            "services": {
+                "nemotron": "ready" if nemotron.get("available") else "degraded",
+                "cohere": (
+                    "ready"
+                    if cohere.get("available")
+                    else self._model_warm_states.get(session.id, "warming")
+                ),
+                "translation": (
+                    "ready"
+                    if translation.get("available")
+                    and translation.get("license_accepted")
+                    else "degraded"
+                ),
+            },
+        }
+
     async def release_session_models(self, session: LiveSession) -> None:
         warm_task = self._model_warm_tasks.pop(session.id, None)
+        self._model_warm_states.pop(session.id, None)
         if warm_task is not None and not warm_task.done():
             warm_task.cancel()
             await asyncio.gather(warm_task, return_exceptions=True)
@@ -8726,12 +9869,12 @@ class LiveRuntime:
             )
         if not nemotron_asr["available"] and not local_asr["available"]:
             warnings.append("No speech engine is available")
-        elif not cohere_asr.get("configured") and cohere_asr.get(
-            "device_check", {}
-        ).get("valid"):
-            warnings.append(
-                "Accuracy specialist unavailable · Nemotron result remains active"
-            )
+        elif (
+            cohere_asr.get("configured")
+            and cohere_asr.get("adaptive_sessions", 0) > 0
+            and not cohere_asr.get("available")
+        ):
+            warnings.append("Accuracy specialist is retrying")
         if not (
             local_translation["available"] and local_translation["license_accepted"]
         ):
@@ -8827,7 +9970,11 @@ class LiveRuntime:
                 session.id,
                 round(self._session_audio_seconds[session.id] * 16_000),
             )
-            asyncio.create_task(previous.stream.close(drain=False))
+            self._schedule_audio_close(
+                session.id,
+                previous.stream,
+                drain=False,
+            )
             self.broker.publish(
                 session.id,
                 "capture.handed_off",
@@ -8903,7 +10050,10 @@ class LiveRuntime:
                 session_id,
                 round(self._session_audio_seconds[session_id] * 16_000),
             )
-        await current.stream.close()
+        # Ownership and the session clock are committed above. Decoder
+        # finalization can continue in memory while the operator UI becomes
+        # responsive and, if needed, opens the next capture generation.
+        self._schedule_audio_close(session_id, current.stream)
 
     async def stop_session_audio(self, session_id: UUID) -> None:
         async with self._audio_lock:
@@ -8920,7 +10070,10 @@ class LiveRuntime:
                     round(self._session_audio_seconds[session_id] * 16_000),
                 )
         if current is not None:
-            await current.stream.close()
+            self._schedule_audio_close(session_id, current.stream)
+        # Ending a room, unlike pausing capture, is a durability boundary.
+        # Wait for both the current stream and earlier paused generations.
+        await self._wait_for_audio_closes(session_id)
 
     async def _expire_audio(
         self,
@@ -8950,7 +10103,8 @@ class LiveRuntime:
                     round(self._session_audio_seconds[session_id] * 16_000),
                 )
         if stream is not None:
-            await stream.close()
+            task = self._schedule_audio_close(session_id, stream)
+            await asyncio.gather(task, return_exceptions=True)
 
 
 # Imported by the API router. Tests can replace its components independently.

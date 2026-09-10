@@ -29,11 +29,19 @@ export interface CaptureIdentity {
   takeover?: boolean;
 }
 
-interface WorkletPacket {
+interface WorkletAudioPacket {
+  type?: "audio";
   pcm: ArrayBuffer;
   rms: number;
   peak: number;
 }
+
+interface WorkletFlushedPacket {
+  type: "flushed";
+  id: string;
+}
+
+type WorkletPacket = WorkletAudioPacket | WorkletFlushedPacket;
 
 function requireMicrophoneApi(): MediaDevices {
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
@@ -69,6 +77,7 @@ function openSocket(url: string): Promise<AudioSocket> {
         window.clearTimeout(timer);
         socket.onmessage = null;
         socket.onerror = null;
+        socket.onclose = null;
         resolve(socket as AudioSocket);
       } else if (payload.type === "error") {
         window.clearTimeout(timer);
@@ -87,7 +96,12 @@ function openSocket(url: string): Promise<AudioSocket> {
     };
     socket.onerror = () => {
       window.clearTimeout(timer);
+      socket.close();
       reject(new Error("Could not open the edge audio stream"));
+    };
+    socket.onclose = () => {
+      window.clearTimeout(timer);
+      reject(new Error("The edge audio stream closed before capture was ready"));
     };
   });
 }
@@ -253,7 +267,12 @@ async function startNodeAudioCapture({
     throw caught;
   }
   try {
-    await context.audioWorklet.addModule("/live-assets/audio-worklet.js");
+    const workletUrl = new URL("/live-assets/audio-worklet.js", window.location.href);
+    // The worklet lives outside Vite's hashed asset graph. Couple its cache
+    // key to this bundle so a deployed capture fix cannot leave an older
+    // processor running from the browser cache.
+    workletUrl.searchParams.set("v", new URL(import.meta.url).pathname);
+    await context.audioWorklet.addModule(workletUrl.toString());
   } catch (caught) {
     socket.close();
     source.disconnect();
@@ -271,29 +290,104 @@ async function startNodeAudioCapture({
   source.connect(worklet).connect(mute).connect(context.destination);
   if (monitorAudio) source.connect(context.destination);
 
-  let seq = 0;
+  // A fresh browser capture can rejoin a lease retained by the server.
+  // Continue its sequence, otherwise new audio is rejected as replayed PCM.
+  let seq = (socket.__lastAcceptedAudioSeq ?? -1) + 1;
   const sampleOrigin = socket.__sampleCursor ?? 0;
   let capturedSamples = 0;
   let acknowledgedSeq = -1;
   let bufferedSeconds = 0;
   let stopped = false;
+  let stopping = false;
   let reconnectTimer = 0;
   let reconnectDelay = 500;
+  let reconnectAttempt: Promise<AudioSocket> | null = null;
+  let lastAckAt = performance.now();
   let gapPending = false;
   let silentPackets = 0;
   let noSignalWarned = false;
   let captureLost = false;
+  let lastTelemetryAt = 0;
   let resolveStopped: (() => void) | null = null;
+  let resolvePendingDrained: (() => void) | null = null;
   const pending = new Map<number, ArrayBuffer>();
+  const sentOnSocket = new Set<number>();
+  const maxPendingPackets = 1_200;
+  const maxPacketsInFlight = 200;
   function sendPending() {
     if (socket.readyState !== WebSocket.OPEN) return;
-    for (const envelope of pending.values()) socket.send(envelope);
+    for (const [packetSeq, envelope] of pending) {
+      if (sentOnSocket.size >= maxPacketsInFlight) break;
+      if (sentOnSocket.has(packetSeq)) continue;
+      socket.send(envelope);
+      sentOnSocket.add(packetSeq);
+    }
+  }
+
+  function handleSocketMessage(next: AudioSocket, message: MessageEvent) {
+    if (next !== socket) return;
+    const payload = JSON.parse(message.data as string) as {
+      type: string;
+      code?: string;
+      detail?: string;
+      payload?: { audio_seq?: number; buffered_seconds?: number };
+    };
+    if (payload.type === "audio.ack") {
+      lastAckAt = performance.now();
+      acknowledgedSeq = Math.max(
+        acknowledgedSeq,
+        payload.payload?.audio_seq ?? acknowledgedSeq,
+      );
+      bufferedSeconds =
+        payload.payload?.buffered_seconds ??
+        Math.max(0, (seq - acknowledgedSeq) / 10);
+      for (const packetSeq of pending.keys()) {
+        if (packetSeq <= acknowledgedSeq) {
+          pending.delete(packetSeq);
+          sentOnSocket.delete(packetSeq);
+        }
+      }
+      sendPending();
+      if (pending.size === 0) {
+        resolvePendingDrained?.();
+        resolvePendingDrained = null;
+      }
+    } else if (payload.type === "error") {
+      onStatus(payload.detail ?? "The edge rejected an audio packet");
+      if (payload.code === "capture_replaced") {
+        captureLost = true;
+        if (!stopping && !stopped) {
+          worklet.port.onmessage = null;
+          source.disconnect();
+          worklet.disconnect();
+          mute.disconnect();
+          cleanup();
+          void context.close();
+        }
+        next.close();
+      }
+    } else if (payload.type === "audio.stopped") {
+      resolveStopped?.();
+      resolveStopped = null;
+    }
   }
 
   function attachSocket(next: AudioSocket) {
+    if (stopping && !captureLost) {
+      // A graceful stop may already be awaiting this reconnect so it can
+      // deliver the buffered tail and explicit stop marker.
+      socket = next;
+      return;
+    }
+    if (stopped || stopping || captureLost) {
+      next.close(1000, "operator stopped");
+      return;
+    }
     socket = next;
     const connected = () => {
       reconnectDelay = 500;
+      lastAckAt = performance.now();
+      sentOnSocket.clear();
       const committed = next.__lastAcceptedAudioSeq;
       if (typeof committed === "number") {
         acknowledgedSeq = Math.max(acknowledgedSeq, committed);
@@ -305,77 +399,69 @@ async function startNodeAudioCapture({
       onStatus("Live · audio reconnected");
     };
     if (next.readyState === WebSocket.OPEN) connected();
-    else next.onopen = connected;
-    next.onmessage = (message) => {
-      const payload = JSON.parse(message.data as string) as {
-        type: string;
-        detail?: string;
-        payload?: { audio_seq?: number; buffered_seconds?: number };
-      };
-      if (payload.type === "audio.ack") {
-        acknowledgedSeq = payload.payload?.audio_seq ?? acknowledgedSeq;
-        bufferedSeconds =
-          payload.payload?.buffered_seconds ??
-          Math.max(0, (seq - acknowledgedSeq) / 10);
-        for (const packetSeq of pending.keys()) {
-          if (packetSeq <= acknowledgedSeq) pending.delete(packetSeq);
-        }
-      } else if (payload.type === "error") {
-        onStatus(payload.detail ?? "The edge rejected an audio packet");
-        if (
-          (payload as { code?: string }).code === "capture_replaced"
-        ) {
-          captureLost = true;
-          worklet.port.onmessage = null;
-          source.disconnect();
-          worklet.disconnect();
-          mute.disconnect();
-          cleanup();
-          void context.close();
-          next.close();
-        }
-      } else if (payload.type === "audio.stopped") {
-        resolveStopped?.();
-        resolveStopped = null;
-      }
-    };
+    else if (next.readyState === WebSocket.CONNECTING) next.onopen = connected;
+    else {
+      onStatus("Audio reconnecting · speech is buffered on this device");
+      scheduleReconnect();
+      return;
+    }
+    next.onmessage = (message) => handleSocketMessage(next, message);
     next.onerror = () => next.close();
     next.onclose = () => {
-      if (stopped || captureLost) return;
+      if (next !== socket || stopped || captureLost) return;
       onStatus("Audio reconnecting · speech is buffered on this device");
       reconnectTimer = window.setTimeout(() => {
-        const reconnectQuery = new URLSearchParams({
-          capture_id: identity.id,
-          owner: identity.label,
-        });
-        void openSocket(
-          websocketUrl(`/api/v2/sessions/${sessionId}/audio?${reconnectQuery}`),
-        )
+        void reconnectSocket()
           .then(attachSocket)
           .catch(() => scheduleReconnect());
       }, reconnectDelay);
-      reconnectDelay = Math.min(10_000, reconnectDelay * 1.7);
+      reconnectDelay = Math.min(4_000, reconnectDelay * 1.7);
     };
   }
+  function reconnectSocket(): Promise<AudioSocket> {
+    if (reconnectAttempt) return reconnectAttempt;
+    const reconnectQuery = new URLSearchParams({
+      capture_id: identity.id,
+      owner: identity.label,
+    });
+    const attempt = openSocket(
+      websocketUrl(`/api/v2/sessions/${sessionId}/audio?${reconnectQuery}`),
+    );
+    reconnectAttempt = attempt;
+    void attempt.finally(() => {
+      if (reconnectAttempt === attempt) reconnectAttempt = null;
+    }).catch(() => undefined);
+    return attempt;
+  }
   function scheduleReconnect() {
-    if (stopped) return;
+    if (stopped || captureLost) return;
     reconnectTimer = window.setTimeout(() => {
-      const reconnectQuery = new URLSearchParams({
-        capture_id: identity.id,
-        owner: identity.label,
-      });
-      void openSocket(
-        websocketUrl(`/api/v2/sessions/${sessionId}/audio?${reconnectQuery}`),
-      )
+      void reconnectSocket()
         .then(attachSocket)
         .catch(() => scheduleReconnect());
     }, reconnectDelay);
-    reconnectDelay = Math.min(10_000, reconnectDelay * 1.7);
+    // The server retains a disconnected capture for six seconds. Always retry
+    // inside that lease so a network wobble cannot force an acoustic reset.
+    reconnectDelay = Math.min(4_000, reconnectDelay * 1.7);
   }
   attachSocket(socket);
 
   worklet.port.onmessage = (message: MessageEvent<WorkletPacket>) => {
     if (stopped) return;
+    if (message.data.type === "flushed") {
+      // Ask the server to ACK the final sequence immediately. Normal capture
+      // ACKs every fifth packet; without this marker Pause could wait the full
+      // fallback timeout even though the last word was already delivered.
+      const lastPending = Array.from(pending.entries()).at(-1);
+      if (lastPending) {
+        const [packetSeq, envelope] = lastPending;
+        const tailView = new DataView(envelope);
+        tailView.setUint8(12, tailView.getUint8(12) | 1);
+        sentOnSocket.delete(packetSeq);
+        sendPending();
+      }
+      return;
+    }
     if (message.data.rms < 0.0005 && message.data.peak < 0.001) {
       silentPackets += 1;
       if (silentPackets >= 30 && !noSignalWarned) {
@@ -405,9 +491,12 @@ async function startNodeAudioCapture({
     gapPending = false;
     new Uint8Array(envelope, 13).set(pcm);
     pending.set(seq, envelope);
-    if (pending.size > 300) {
+    if (pending.size > maxPendingPackets) {
       const oldest = pending.keys().next().value as number | undefined;
-      if (oldest !== undefined) pending.delete(oldest);
+      if (oldest !== undefined) {
+        pending.delete(oldest);
+        sentOnSocket.delete(oldest);
+      }
       gapPending = true;
       const firstRetained = pending.values().next().value as ArrayBuffer | undefined;
       if (firstRetained) {
@@ -416,37 +505,106 @@ async function startNodeAudioCapture({
       }
       onStatus("Audio gap · the reconnect buffer overflowed");
     }
-    if (socket.readyState === WebSocket.OPEN) socket.send(envelope);
+    if (socket.readyState === WebSocket.OPEN) {
+      if (pending.size >= 80 && performance.now() - lastAckAt > 8_000) {
+        // OPEN only means the browser has not observed a TCP close. If ACKs
+        // stop, reconnect while the complete PCM replay is still in memory.
+        socket.close(4000, "audio acknowledgement timeout");
+      } else {
+        sendPending();
+      }
+    }
     seq += 1;
-    onTelemetry({
-      rms: message.data.rms,
-      peak: message.data.peak,
-      acknowledgedSeq: Math.max(0, acknowledgedSeq),
-      bufferedSeconds,
-    });
+    const telemetryAt = performance.now();
+    if (telemetryAt - lastTelemetryAt >= 200) {
+      lastTelemetryAt = telemetryAt;
+      onTelemetry({
+        rms: message.data.rms,
+        peak: message.data.peak,
+        acknowledgedSeq: Math.max(0, acknowledgedSeq),
+        bufferedSeconds,
+      });
+    }
   };
   await context.resume();
 
   return {
     sessionSeconds: () => (sampleOrigin + capturedSamples) / 16000,
     stop: async () => {
-      stopped = true;
+      if (stopped || stopping) return;
+      stopping = true;
       window.clearTimeout(reconnectTimer);
-      worklet.port.onmessage = null;
       source.disconnect();
+      // AudioWorklet emits 100 ms packets. Flush the final partial packet
+      // before closing the websocket; otherwise every pause can cut as much
+      // as the last 99 ms of the speaker's word.
+      const flushId = crypto.randomUUID();
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          const receive = worklet.port.onmessage;
+          worklet.port.onmessage = (message: MessageEvent<WorkletPacket>) => {
+            receive?.call(worklet.port, message);
+            if (message.data.type === "flushed" && message.data.id === flushId) {
+              resolve();
+            }
+          };
+          worklet.port.postMessage({ type: "flush", id: flushId });
+        }),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 250)),
+      ]);
+      stopped = true;
+      worklet.port.onmessage = null;
       worklet.disconnect();
       mute.disconnect();
       cleanup();
-      if (socket.readyState === WebSocket.OPEN) {
+
+      let stopSocket = socket;
+      if (stopSocket.readyState !== WebSocket.OPEN && !captureLost) {
+        try {
+          stopSocket = await (reconnectAttempt ?? reconnectSocket());
+          socket = stopSocket;
+          sentOnSocket.clear();
+          const committed = stopSocket.__lastAcceptedAudioSeq;
+          if (typeof committed === "number") {
+            acknowledgedSeq = Math.max(acknowledgedSeq, committed);
+            for (const packetSeq of pending.keys()) {
+              if (packetSeq <= committed) pending.delete(packetSeq);
+            }
+          }
+          stopSocket.onmessage = (message) =>
+            handleSocketMessage(stopSocket, message);
+          stopSocket.onerror = () => stopSocket.close();
+          sendPending();
+        } catch {
+          // The server's retained stream will still finalize after its lease.
+        }
+      }
+      if (stopSocket.readyState === WebSocket.OPEN) {
+        if (pending.size > 0) {
+          const pendingDrained = new Promise<void>((resolve) => {
+            resolvePendingDrained = resolve;
+          });
+          sendPending();
+          await Promise.race([
+            pendingDrained,
+            new Promise<void>((resolve) => window.setTimeout(resolve, 8_000)),
+          ]);
+          resolvePendingDrained = null;
+          // Keep WebSocket ordering as a final fallback if ACK delivery was
+          // interrupted after the server had already accepted the packets.
+          for (const [packetSeq, envelope] of pending) {
+            if (!sentOnSocket.has(packetSeq)) stopSocket.send(envelope);
+          }
+        }
         const acknowledgedStop = new Promise<void>((resolve) => {
           resolveStopped = resolve;
         });
-        socket.send("stop");
+        stopSocket.send("stop");
         await Promise.race([
           acknowledgedStop,
           new Promise<void>((resolve) => window.setTimeout(resolve, 25_000)),
         ]);
-        socket.close(1000, "operator stopped");
+        stopSocket.close(1000, "operator stopped");
       }
       pending.clear();
       await context.close();
@@ -493,22 +651,26 @@ export async function startInputMonitor(
   const samples = new Float32Array(analyser.fftSize);
   let stopped = false;
   let frame = 0;
+  let lastTelemetryAt = 0;
 
-  const read = () => {
+  const read = (now = performance.now()) => {
     if (stopped) return;
-    analyser.getFloatTimeDomainData(samples);
-    let energy = 0;
-    let peak = 0;
-    for (const sample of samples) {
-      energy += sample * sample;
-      peak = Math.max(peak, Math.abs(sample));
+    if (now - lastTelemetryAt >= 100) {
+      lastTelemetryAt = now;
+      analyser.getFloatTimeDomainData(samples);
+      let energy = 0;
+      let peak = 0;
+      for (const sample of samples) {
+        energy += sample * sample;
+        peak = Math.max(peak, Math.abs(sample));
+      }
+      onTelemetry({
+        rms: Math.sqrt(energy / samples.length),
+        peak,
+        acknowledgedSeq: 0,
+        bufferedSeconds: 0,
+      });
     }
-    onTelemetry({
-      rms: Math.sqrt(energy / samples.length),
-      peak,
-      acknowledgedSeq: 0,
-      bufferedSeconds: 0,
-    });
     frame = window.requestAnimationFrame(read);
   };
   await context.resume();

@@ -25,8 +25,9 @@ class InferenceGate:
     queued correction gets a turn. Suggestions never displace either.
     """
 
-    def __init__(self, capacity: int = 12) -> None:
+    def __init__(self, capacity: int = 12, *, max_high_priority_streak: int = 2) -> None:
         self.capacity = capacity
+        self.max_high_priority_streak = max(1, max_high_priority_streak)
         self._active = False
         self._waiters: list[_Waiter] = []
         self._order = count()
@@ -40,8 +41,13 @@ class InferenceGate:
         self._waiters = [w for w in self._waiters if not w.future.cancelled()]
         if self._active or not self._waiters:
             return
-        corrections = [w for w in self._waiters if w.priority == 1]
-        candidates = corrections if self._initial_streak >= 3 and corrections else self._waiters
+        lower_priority = [w for w in self._waiters if w.priority > 0]
+        candidates = (
+            lower_priority
+            if self._initial_streak >= self.max_high_priority_streak
+            and lower_priority
+            else self._waiters
+        )
         next_item = min(candidates, key=lambda w: (w.priority, w.order))
         self._waiters.remove(next_item)
         self._active = True
@@ -73,14 +79,14 @@ class InferenceGate:
 
 class InferenceScheduler:
     def __init__(self) -> None:
-        # A translation lease reserves both llama.cpp slots for one bilingual
-        # bundle. Cohere has its own single decoder on the same venue runtime.
-        self.translation = InferenceGate()
-        # One active checkpoint and at most two waiting intervals. The live
-        # Nemotron stream never waits for queue admission; a saturated
-        # specialist falls back to its already-visible local wording and the
-        # complete semantic interval can be verified later.
-        self.verification = InferenceGate(capacity=2)
+        # Cohere and llama.cpp both use the venue's Apple Silicon resources.
+        # Serializing those heavyweight jobs prevents Metal contention from
+        # delaying the always-on Nemotron stream. Verification has priority 0;
+        # translation call sites use priorities 1-3. After two verifications a
+        # waiting translation gets a turn so completed captions still advance.
+        self.heavy = InferenceGate(capacity=16, max_high_priority_streak=2)
+        self.translation = self.heavy
+        self.verification = self.heavy
 
 
 inference_scheduler = InferenceScheduler()

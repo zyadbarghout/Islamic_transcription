@@ -5608,9 +5608,8 @@ input[type="radio"] {
   .studio-header__controls .header-live-controls,
   .studio-header__controls .header-live-controls:has(.toolbar-delay) { grid-template-columns: 48px minmax(0, 1fr) 52px; }
   .studio-header__controls .header-live-controls .toolbar-actions,
-  .studio-header__controls .header-live-controls:has(.toolbar-delay) .toolbar-actions { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 36px auto; gap: 6px; width: 100%; min-width: 0; }
+  .studio-header__controls .header-live-controls:has(.toolbar-delay) .toolbar-actions { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) 36px auto; gap: 6px; width: 100%; min-width: 0; }
   .studio-header__controls .toolbar-actions .button { grid-column: auto; min-width: 0; min-height: 44px; font-size: 11px; padding-inline: 8px; white-space: normal; line-height: 1.3; }
-  .studio-header__controls .toolbar-actions .button--live { order: -1; }
 }
 .overlay-page, .overlay-page body, .overlay-page #root { background: transparent !important; margin: 0; min-height: 100%; }
 .obs-overlay { box-sizing: border-box; position: fixed; inset: 0; display: flex; align-items: end; justify-content: center; padding: var(--overlay-margin, 4%); color: white; pointer-events: none; }

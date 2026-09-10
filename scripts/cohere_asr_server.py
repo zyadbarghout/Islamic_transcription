@@ -118,6 +118,8 @@ async def transcribe(
     model_name: str = Form(alias="model"),
     language: str = Form("ar"),
     response_format: str = Form("json"),
+    baseline_text: str = Form(""),
+    deadline_seconds: float = Form(15.0),
 ) -> dict[str, Any]:
     global last_profile
     if model is None:
@@ -139,8 +141,13 @@ async def transcribe(
         # disconnect. A hard watchdog exits only this sidecar if generation
         # wedges; launchd immediately starts a clean process, preventing one
         # abandoned request from blocking health checks and all future finals.
+        requested_deadline = (
+            deadline_seconds
+            if np.isfinite(deadline_seconds)
+            else HARD_TIMEOUT_SECONDS
+        )
         watchdog = threading.Timer(
-            HARD_TIMEOUT_SECONDS,
+            min(45.0, max(8.0, requested_deadline)),
             lambda: os._exit(70),
         )
         watchdog.daemon = True
@@ -151,6 +158,7 @@ async def transcribe(
                 audio,
                 language=language.split("-", 1)[0],
                 sample_rate=sample_rate,
+                baseline_text=baseline_text,
             )
         finally:
             watchdog.cancel()

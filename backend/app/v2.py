@@ -380,6 +380,14 @@ async def start_session(session_id: UUID) -> LiveSession:
     current = _session_or_404(session_id)
     if not await live_runtime.session_models_ready(current):
         raise HTTPException(409, "Local models are still warming")
+    # Older studio versions exposed a separate output pause. Starting or
+    # resuming capture is now the single operator control, so clear any stale
+    # output hold left by that retired control.
+    if current.output_paused:
+        async with live_runtime.pipeline._publication_locks[session_id]:
+            live_runtime.store.set_output_paused(session_id, False)
+            live_runtime.pipeline.outputs.flush(session_id)
+            await live_runtime.pipeline._flush_publication_queue_locked(session_id)
     session = live_runtime.store.set_session_status(session_id, "live")
     event = live_runtime.broker.publish(
         session_id,
@@ -395,13 +403,9 @@ async def start_session(session_id: UUID) -> LiveSession:
     "/sessions/{session_id}/preflight",
     dependencies=[Depends(live_auth.require_admin)],
 )
-async def session_preflight(session_id: UUID) -> dict[str, bool | str]:
+async def session_preflight(session_id: UUID) -> dict[str, object]:
     session = _session_or_404(session_id)
-    ready = await live_runtime.session_models_ready(session)
-    return {
-        "ready": ready,
-        "state": "ready" if ready else "warming",
-    }
+    return await live_runtime.session_preflight(session)
 
 
 @router.patch(
@@ -906,6 +910,7 @@ async def event_socket(
     try:
         socket_session = live_runtime.store.session(session_id)
     except KeyError:
+        await websocket.accept()
         await websocket.close(code=4404)
         return
     if role == "moderator":
@@ -915,6 +920,10 @@ async def event_socket(
     else:
         allowed = live_auth.audience_allowed(token, session_id)
     if not allowed:
+        # Complete the WebSocket handshake so browsers receive the private
+        # close code. A rejected HTTP upgrade is exposed only as code 1006,
+        # which made expired audience pages reconnect forever.
+        await websocket.accept()
         await websocket.close(code=4401)
         return
     await websocket.accept()
@@ -1206,19 +1215,6 @@ async def audio_socket(
                     {"type": "error", "detail": "Invalid PCM16 payload"}
                 )
                 continue
-            if flags & 2:
-                gap_event = live_runtime.broker.publish(
-                    session_id,
-                    "audio.gap",
-                    {
-                        "reason": "browser_reconnect_buffer_overflow",
-                        "received_seq": seq,
-                    },
-                    audience_visible=True,
-                )
-                asyncio.create_task(
-                    live_runtime.relay.publish(gap_event.model_dump(mode="json"))
-                )
             try:
                 accepted_seq = await stream.push(
                     seq,

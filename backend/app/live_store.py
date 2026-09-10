@@ -160,6 +160,7 @@ class LiveStore:
                     asr_provider TEXT NOT NULL,
                     checkpoint_verification TEXT,
                     checkpoint_count INTEGER NOT NULL DEFAULT 0,
+                    checkpoint_verifications_json TEXT NOT NULL DEFAULT '[]',
                     asr_candidates_json TEXT NOT NULL DEFAULT '[]',
                     asr_uncertainty_reasons_json TEXT NOT NULL DEFAULT '[]',
                     confidence REAL,
@@ -278,6 +279,11 @@ class LiveStore:
                 db.execute("ALTER TABLE live_drafts ADD COLUMN checkpoint_verification TEXT")
             if "checkpoint_count" not in draft_columns:
                 db.execute("ALTER TABLE live_drafts ADD COLUMN checkpoint_count INTEGER NOT NULL DEFAULT 0")
+            if "checkpoint_verifications_json" not in draft_columns:
+                db.execute(
+                    "ALTER TABLE live_drafts ADD COLUMN "
+                    "checkpoint_verifications_json TEXT NOT NULL DEFAULT '[]'"
+                )
             if "id" not in draft_columns:
                 db.execute("ALTER TABLE live_drafts ADD COLUMN id TEXT")
                 db.execute("UPDATE live_drafts SET id = session_id WHERE id IS NULL")
@@ -593,11 +599,12 @@ class LiveStore:
                         session_id, id, revision, token_cursor, finalized_text,
                         active_utterances_json, active_revisions_json,
                         stable_tokens_json, asr_provider, checkpoint_verification,
-                        checkpoint_count, asr_candidates_json,
+                        checkpoint_count, checkpoint_verifications_json,
+                        asr_candidates_json,
                         asr_uncertainty_reasons_json, confidence,
                         start_seconds, end_seconds, asr_latency_ms,
                         stage_timings_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     self._draft_values(saved),
                 )
@@ -672,13 +679,9 @@ class LiveStore:
 
     def create_segment(self, segment: LiveSegment) -> LiveSegment:
         with self._lock, self._write() as db:
-            if (segment.semantic_sequence is None and segment.stage != "assembling"
-                    and self.session(segment.session_id).caption_delivery == "early"):
-                sequence = db.execute(
-                    "SELECT COALESCE(MAX(semantic_sequence), 0) + 1 FROM live_segments WHERE session_id=?",
-                    (str(segment.session_id),),
-                ).fetchone()[0]
-                segment = segment.model_copy(update={"semantic_sequence": sequence})
+            # Only commit_live_draft establishes a permanent semantic order.
+            # Direct/imported rows may arrive out of speech order and must use
+            # the timestamp fallback until an explicit sequence is supplied.
             self._insert_segment(db, segment)
             self._save_revision(db, segment)
         return segment
@@ -1398,6 +1401,11 @@ class LiveStore:
                 if "checkpoint_count" in row.keys()
                 else 0
             ),
+            checkpoint_verifications=json.loads(
+                row["checkpoint_verifications_json"] or "[]"
+            )
+            if "checkpoint_verifications_json" in row.keys()
+            else [],
             asr_candidates=json.loads(row["asr_candidates_json"] or "[]"),
             asr_uncertainty_reasons=json.loads(
                 row["asr_uncertainty_reasons_json"] or "[]"
@@ -1429,6 +1437,12 @@ class LiveStore:
             draft.checkpoint_verification,
             draft.checkpoint_count,
             json.dumps(
+                [
+                    item.model_dump(mode="json")
+                    for item in draft.checkpoint_verifications
+                ]
+            ),
+            json.dumps(
                 [candidate.model_dump(mode="json") for candidate in draft.asr_candidates],
                 ensure_ascii=False,
             ),
@@ -1456,7 +1470,7 @@ class LiveStore:
                 id = ?, revision = ?, token_cursor = ?, finalized_text = ?,
                 active_utterances_json = ?, active_revisions_json = ?,
                 stable_tokens_json = ?, asr_provider = ?, checkpoint_verification = ?,
-                checkpoint_count = ?,
+                checkpoint_count = ?, checkpoint_verifications_json = ?,
                 asr_candidates_json = ?, asr_uncertainty_reasons_json = ?,
                 confidence = ?, start_seconds = ?, end_seconds = ?,
                 asr_latency_ms = ?, stage_timings_json = ?,

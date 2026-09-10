@@ -1,4 +1,15 @@
-import { FormEvent, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  FormEvent,
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import QRCode from "qrcode";
 import { api, connectEvents, type EventConnection } from "./api";
 import { OutputsPanel } from "./OutputsPanel";
@@ -87,7 +98,7 @@ const initialSetup: SetupState = {
   input_profile: "line",
   review_policy: "fast_safe_auto",
   auto_publish_delay_seconds: 0,
-  caption_delivery: "early",
+  caption_delivery: "verified",
   target_locales: ["en", "de"],
   phrase_hints: "",
   capture_source: "device",
@@ -223,6 +234,31 @@ function formatMediaDuration(totalSeconds: number): string {
     : `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
+interface SignalMeterHandle {
+  update: (telemetry: AudioTelemetry) => void;
+}
+
+const SignalMeter = memo(forwardRef<SignalMeterHandle, { label: string }>(
+  function SignalMeter({ label }, ref) {
+    const [peak, setPeak] = useState(0);
+    useImperativeHandle(
+      ref,
+      () => ({
+        update: (next) => setPeak(next.peak),
+      }),
+      [],
+    );
+    return (
+      <div
+        className="meter"
+        aria-label={`${label} ${Math.round(peak * 100)}%`}
+      >
+        <span style={{ width: `${Math.min(100, peak * 100)}%` }} />
+      </div>
+    );
+  },
+));
+
 export function ModeratorApp() {
   const { language: uiLanguage, t } = useI18n();
   const [authEnabled, setAuthEnabled] = useState(false);
@@ -285,12 +321,24 @@ export function ModeratorApp() {
   const capture = useRef<LiveAudioCapture | null>(null);
   const inputMonitor = useRef<LiveAudioCapture | null>(null);
   const videoElement = useRef<HTMLVideoElement | null>(null);
+  const headerSignalMeter = useRef<SignalMeterHandle | null>(null);
+  const testSignalMeter = useRef<SignalMeterHandle | null>(null);
+  const lastTelemetryRenderAt = useRef(0);
   const captureId = useRef(crypto.randomUUID());
   const captureLabel = useRef(
     /iPhone|iPad|Android|Mobile/i.test(navigator.userAgent)
       ? "Phone moderator"
       : "Studio moderator",
   );
+  const updateTelemetry = useCallback((next: AudioTelemetry) => {
+    headerSignalMeter.current?.update(next);
+    testSignalMeter.current?.update(next);
+    const now = performance.now();
+    if (next.peak === 0 || now - lastTelemetryRenderAt.current >= 750) {
+      lastTelemetryRenderAt.current = now;
+      setTelemetry(next);
+    }
+  }, []);
 
   const pendingQueue = useMemo(
     () =>
@@ -487,7 +535,11 @@ export function ModeratorApp() {
     let cancelled = false;
     let timer: number | undefined;
     const check = () => {
-      void api<{ ready: boolean; state: string }>(
+      void api<{
+        ready: boolean;
+        state: "warming" | "retrying" | "ready" | "degraded";
+        services: Record<string, string>;
+      }>(
         `/api/v2/sessions/${session.id}/preflight`,
       )
         .then((result) => {
@@ -498,7 +550,13 @@ export function ModeratorApp() {
               current === "Starting services" ? "Ready to go live" : current,
             );
           } else {
-            setPipelineState("Starting services");
+            setPipelineState(
+              result.state === "retrying"
+                ? "Retrying accuracy specialist"
+                : result.state === "degraded"
+                  ? "Restoring local services"
+                  : "Starting services",
+            );
             timer = window.setTimeout(check, 2_000);
           }
         })
@@ -632,7 +690,7 @@ export function ModeratorApp() {
     }
     if (event.type === "asr.checkpoint_verified") {
       setCheckpointState(event.payload.status === "timed_out"
-        ? "Verification unavailable — live text retained"
+        ? "Accuracy check retrying · audience output held"
         : event.payload.status === "review_required" ? "Recent speech needs review" : "Recent speech verified");
       return;
     }
@@ -902,6 +960,10 @@ export function ModeratorApp() {
       null,
       handleEvent,
       setConnected,
+      (message) => {
+        setError(message);
+        setAuthenticated(false);
+      },
     );
   }
 
@@ -920,7 +982,7 @@ export function ModeratorApp() {
       await inputMonitor.current?.stop();
       inputMonitor.current = null;
       setTestingInput(false);
-      setTelemetry({
+      updateTelemetry({
         rms: 0,
         peak: 0,
         acknowledgedSeq: 0,
@@ -936,7 +998,7 @@ export function ModeratorApp() {
       inputMonitor.current = await startInputMonitor(
         selected,
         setup.input_profile,
-        setTelemetry,
+        updateTelemetry,
       );
       setTestingInput(true);
     } catch (caught) {
@@ -1034,22 +1096,25 @@ export function ModeratorApp() {
       if (mediaSource) {
         const player = videoElement.current;
         if (!player) throw new Error("The video player is not ready");
-        capture.current = await startVideoElementCapture(
-          session.id,
-          player,
-          setTelemetry,
-          captureStatus,
-          {
-            id: captureId.current,
-            label: `Video: ${mediaSource.title}`.slice(0, 80),
-            takeover,
-          },
-        );
         try {
+          capture.current = await startVideoElementCapture(
+            session.id,
+            player,
+            updateTelemetry,
+            captureStatus,
+            {
+              id: captureId.current,
+              label: `Video: ${mediaSource.title}`.slice(0, 80),
+              takeover,
+            },
+          );
           await player.play();
         } catch (caught) {
-          await capture.current.stop();
+          await capture.current?.stop();
           capture.current = null;
+          // MediaElementAudioSourceNode permanently binds this element even
+          // when socket acquisition fails. Retry with a fresh video element.
+          setMediaResumeAt(player.currentTime);
           setMediaPlayerGeneration((current) => current + 1);
           throw caught;
         }
@@ -1058,7 +1123,7 @@ export function ModeratorApp() {
           session.id,
           deviceId,
           session.input_profile,
-          setTelemetry,
+          updateTelemetry,
           captureStatus,
           {
             id: captureId.current,
@@ -1346,18 +1411,7 @@ export function ModeratorApp() {
                   : t("Paused")}
             </strong>
           </div>
-          <div
-            className="meter"
-            aria-label={t("Audio peak {{percent}} percent", {
-              percent: Math.round(telemetry.peak * 100),
-            })}
-          >
-            <span
-              style={{
-                width: `${Math.min(100, telemetry.peak * 100)}%`,
-              }}
-            />
-          </div>
+          <SignalMeter ref={headerSignalMeter} label={t("Audio peak")} />
         </div>
         {mediaSource ? (
           <div className="toolbar-media-source">
@@ -1415,45 +1469,27 @@ export function ModeratorApp() {
           </label>
         )}
         <div className="toolbar-actions">
-          {listening && (
-            <button className="button button--quiet" type="button" disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                setError("");
-                try {
-                  await api(`/api/v2/sessions/${session.id}/recover`, { method: "POST" });
-                  setPipelineState("Restarting transcription");
-                } catch (caught) {
-                  setError(caught instanceof Error ? caught.message : "Could not restart transcription");
-                } finally { setBusy(false); }
-              }}>
-              {t("Restart transcription")}
-            </button>
-          )}
-          <button className="button button--quiet" type="button" aria-pressed={Boolean(session.output_paused)}
-            onClick={() => void api<LiveSession>(`/api/v2/sessions/${session.id}/outputs`, { method: "PATCH", body: JSON.stringify({ paused: !session.output_paused }) }).then(setSession).catch((caught) => setError(String(caught)))}>
-            {t(session.output_paused ? "Resume output" : "Pause output")}
+          <button
+            aria-pressed={listening}
+            className={`button button--live ${
+              listening ? "is-live" : ""
+            }`}
+            disabled={busy || (!listening && !sessionModelsReady)}
+            onClick={toggleListening}
+            type="button"
+          >
+            <i />
+            {listening
+              ? t("Pause live")
+              : sessionModelsReady
+                ? t(session.status === "live" ? "Resume live" : "Go live")
+                : t("Starting services")}
           </button>
           <button className="button button--quiet moment-flag" type="button" aria-label={t("Flag this moment")} title={t(flaggedAt ? "Moment flagged" : "Flag this moment")}
             onClick={() => {
               void api(`/api/v2/sessions/${session.id}/flags`, { method: "POST", body: JSON.stringify({ segment_id: selectedSegmentId && selectedSegmentId !== LIVE_CAPTION_TAB_ID ? selectedSegmentId : undefined }) })
                 .then(() => setFlaggedAt(Date.now())).catch((caught) => setError(String(caught)));
             }}><Icon name={flaggedAt ? "check" : "review"} /></button>
-          <button
-            className={`button button--live ${
-              listening ? "is-live" : ""
-            }`}
-            disabled={busy || !sessionModelsReady}
-            onClick={toggleListening}
-            type="button"
-          >
-            <i />
-            {listening
-              ? t("Pause")
-              : sessionModelsReady
-                ? t("Go live")
-                : t("Starting services")}
-          </button>
           <button
             className="button button--danger button--quiet-danger"
             disabled={busy}
@@ -1719,9 +1755,7 @@ export function ModeratorApp() {
                         : t("Not tested")}
                   </strong>
                 </div>
-                <div className="meter">
-                  <i style={{ width: `${Math.min(100, telemetry.peak * 100)}%` }} />
-                </div>
+                <SignalMeter ref={testSignalMeter} label={t("Audio peak")} />
                 <button className="button button--quiet" type="button" onClick={toggleInputTest}>
                   {testingInput ? t("Stop test") : t("Test signal")}
                 </button>

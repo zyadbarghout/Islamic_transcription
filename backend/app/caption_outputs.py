@@ -166,7 +166,7 @@ class CaptionOutputs:
                 if previous.processing_generation == output.processing_generation:
                     if previous.status != "provisional" and status == "provisional":
                         return
-                    if (previous.source_version, previous.text, previous.status, previous.references) == (
+                    if not manual and (previous.source_version, previous.text, previous.status, previous.references) == (
                         output.source_version, output.text, output.status, output.references
                     ):
                         return

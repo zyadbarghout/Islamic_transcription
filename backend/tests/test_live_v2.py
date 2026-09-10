@@ -73,11 +73,13 @@ class FakeTranslations:
         previous_context=None,
         sacred_replacements=None,
         usage_text=None,
+        locale_sources=None,
     ):
         translations = {}
         for locale in session.target_locales:
-            translated = f"{locale.upper()}: {text}"
-            for placeholder, canonical in (sacred_replacements or {}).items():
+            source, replacements = (locale_sources or {}).get(locale, (text, sacred_replacements or {}))
+            translated = f"{locale.upper()}: {source}"
+            for placeholder, canonical in replacements.items():
                 translated = translated.replace(placeholder, canonical[locale])
             translations[locale] = translated
         return TranslationBatchResult(
@@ -1024,9 +1026,11 @@ def test_final_inference_queue_does_not_block_audio_ingestion(tmp_path):
         accepted_in = asyncio.get_running_loop().time() - started
         await asyncio.wait_for(inference_started.wait(), timeout=0.1)
         assert accepted_in < 0.02
-        assert finalized == [7]
+        # Admission must not erase the replay copy before inference owns it.
+        assert finalized == []
         release_inference.set()
         await speech.close()
+        assert finalized == [7]
 
     async def _append(items, item):
         items.append(item)
@@ -1098,7 +1102,7 @@ def test_final_inference_queue_has_bounded_audio_and_reports_gap(tmp_path):
     assert gaps == [("asr_final_queue_overflow", 8)]
 
 
-def test_cohere_circuit_rejects_new_work_after_cancelled_inference(
+def test_cohere_serializes_new_work_after_cancelled_inference(
     tmp_path,
     monkeypatch,
 ):
@@ -1109,8 +1113,10 @@ def test_cohere_circuit_rejects_new_work_after_cancelled_inference(
     client = CohereArabicClient()
     inference_started = asyncio.Event()
     release_inference = asyncio.Event()
+    calls = []
 
     async def slow_transcribe(_pcm, _locale):
+        calls.append(_pcm)
         inference_started.set()
         await release_inference.wait()
         return EngineHypothesis(
@@ -1126,10 +1132,13 @@ def test_cohere_circuit_rejects_new_work_after_cancelled_inference(
         await asyncio.wait_for(inference_started.wait(), timeout=0.1)
         first.cancel()
         await asyncio.gather(first, return_exceptions=True)
-        with pytest.raises(RuntimeError, match="circuit is open"):
-            await client.transcribe(b"\0\0")
-        release_inference.set()
+        second = asyncio.create_task(client.transcribe(b"\1\0"))
         await asyncio.sleep(0)
+        assert calls == [b"\0\0"]
+        assert not second.done()
+        release_inference.set()
+        await asyncio.wait_for(second, timeout=1)
+        assert calls == [b"\0\0", b"\1\0"]
 
     asyncio.run(exercise())
 
@@ -1300,10 +1309,15 @@ def test_adaptive_session_uses_native_stream_for_partials_and_final(tmp_path):
             self.closed = False
 
         async def start_utterance(self, **kwargs):
+            self.progress = kwargs.get("on_progress")
+            self.processed_bytes = 0
             self.partial = kwargs["on_partial"]
             return "utterance-1"
 
         async def append(self, _utterance_id, pcm):
+            self.processed_bytes += len(pcm)
+            if self.progress:
+                await self.progress(_utterance_id, self.processed_bytes // 32, 1)
             self.appended += len(pcm)
             if self.appended >= 3200 and self.partial is not None:
                 callback = self.partial
@@ -1650,10 +1664,15 @@ def test_decoder_progress_keeps_quiet_speech_in_one_acoustic_stream(tmp_path):
             self.finalized = 0
 
         async def start_utterance(self, **kwargs):
+            self.progress = kwargs.get("on_progress")
+            self.processed_bytes = 0
             self.partial = kwargs["on_partial"]
             return "quiet-utterance"
 
         async def append(self, utterance_id, pcm):
+            self.processed_bytes += len(pcm)
+            if self.progress:
+                await self.progress(utterance_id, self.processed_bytes // 32, 1)
             self.audio_seconds += len(pcm) / 32_000
             if self.emit_progress and self.partial is not None:
                 word_count = max(1, round(self.audio_seconds * 2))
@@ -1746,12 +1765,17 @@ def test_complete_clause_can_checkpoint_before_eight_seconds(tmp_path):
             self.finalized = 0
 
         async def start_utterance(self, **kwargs):
+            self.progress = kwargs.get("on_progress")
+            self.processed_bytes = 0
             self.starts += 1
             utterance_id = f"stream-{self.starts}"
             self.callbacks[utterance_id] = kwargs["on_partial"]
             return utterance_id
 
         async def append(self, utterance_id, pcm):
+            self.processed_bytes += len(pcm)
+            if self.progress:
+                await self.progress(utterance_id, self.processed_bytes // 32, 1)
             if pcm != voice:
                 return
             await self.callbacks[utterance_id](
@@ -2006,7 +2030,7 @@ def test_nemotron_handoff_keeps_receiving_when_vad_misses_next_words(tmp_path):
             if speech._handoff_awaiting_voice:
                 break
         await speech._final_queue.join()
-        assert speech._handoff_awaiting_voice is True
+        assert client.stream.starts == ["stream-1", "stream-2"]
 
         # Silero and the energy bridge both miss these quiet words. The
         # standby manager must nevertheless already own the continuation.
@@ -2036,7 +2060,7 @@ def test_nemotron_handoff_keeps_receiving_when_vad_misses_next_words(tmp_path):
     assert "الْمَلَائِكَةِ رُسُلًا" in partials
 
 
-def test_delayed_standby_output_is_fully_replayed_before_manager_replacement(
+def test_delayed_standby_output_keeps_healthy_manager_and_audio_ownership(
     tmp_path,
 ):
     """Reproduce the venue loss between جاعل الملائك and لأجنحة.
@@ -2182,8 +2206,9 @@ def test_delayed_standby_output_is_fully_replayed_before_manager_replacement(
                 break
 
         await speech._final_queue.join()
-        assert "stream-2" in client.stream.discarded
-        assert "stream-3" in client.stream.starts
+        # Delayed stable output belongs to the standby manager. Keep that
+        # manager alive instead of discarding accepted continuation audio.
+        assert "stream-2" not in client.stream.discarded
         assert any("رُسُلًا أُولِي أَجْنِحَةٍ" in text for text in partials), (
             partials,
             degradeds,
@@ -2304,6 +2329,7 @@ def test_textless_handoff_replays_every_owned_sample_before_replacement(
         speech.pause_sensitive_target_seconds = 0.5
         speech.target_endpoint_silence_seconds = 0.2
         speech.handoff_finalize_seconds = 0.25
+        speech.stream_stall_seconds = 0.001
         speech.vad.is_speech = lambda pcm: pcm == voice
         await speech.start()
         for seq in range(6):
@@ -2326,7 +2352,9 @@ def test_textless_handoff_replays_every_owned_sample_before_replacement(
         )
         assert client.stream.starts[:3] == ["stream-1", "stream-2", "stream-3"]
         assert "stream-2" in client.stream.discarded
-        assert len(replayed) > int(2.0 * speech.bytes_per_second)
+        owned = b"".join(pcm for stream_id, pcm in client.stream.appended if stream_id == "stream-2")
+        assert replayed.startswith(owned)
+        assert quiet_speech in replayed
         assert any("وكل بدعة ضلالة" in text for text in partials)
         await speech.close()
 
@@ -2622,7 +2650,7 @@ def test_quran_continuation_probe_tolerates_an_unfinished_last_asr_token(
     assert speech._semantic_continuation_expected("نحمده ونستعينه ونستغفره") is False
 
 
-def test_boundary_handoff_default_preserves_more_than_one_second(
+def test_boundary_handoff_default_preserves_one_decoder_frame(
     tmp_path,
     monkeypatch,
 ):
@@ -2642,10 +2670,11 @@ def test_boundary_handoff_default_preserves_more_than_one_second(
     assert speech.boundary_overlap_seconds == pytest.approx(1.2)
 
 
-def test_empty_asr_result_is_treated_as_no_speech_not_degradation(tmp_path):
+def test_voiced_empty_asr_result_is_reported_as_an_exact_gap(tmp_path):
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store)
     degraded = []
+    gaps = []
 
     class EmptySpeechClient:
         async def transcribe(self, _pcm, _locale, _prompt):
@@ -2659,6 +2688,10 @@ def test_empty_asr_result_is_treated_as_no_speech_not_degradation(tmp_path):
                 on_hypothesis=lambda _item: _noop(),
                 on_degraded=lambda reason: _append(degraded, reason),
                 on_recovered=lambda _component: _noop(),
+                on_audio_gap_interval=lambda reason, size, start, end: _append(
+                    gaps,
+                    (reason, size, start, end),
+                ),
             ),
         )
         speech.vad.is_speech = lambda _pcm: True
@@ -2672,7 +2705,8 @@ def test_empty_asr_result_is_treated_as_no_speech_not_degradation(tmp_path):
         return None
 
     asyncio.run(run_session())
-    assert degraded == []
+    assert "local_asr_empty_final:voiced_interval_unowned" in degraded
+    assert gaps == [("asr_unrecoverable_voiced_interval", 3_200, 0.0, 0.1)]
 
 
 def test_hybrid_asr_uses_whisper_partials_and_concurrent_cohere_final(tmp_path):
@@ -2850,7 +2884,8 @@ def test_hybrid_asr_surfaces_material_engine_disagreement(tmp_path):
 
     asyncio.run(run_session())
     final = hypotheses[0]
-    assert final.provider == "cohere:test"
+    assert final.provider == "whisperkit:test"
+    assert "لا يجوز" in final.text
     assert len(final.candidates) == 2
     assert "asr_engine_disagreement" in final.uncertainty_reasons
     assert "asr_critical_term_disagreement" in final.uncertainty_reasons
@@ -3010,7 +3045,7 @@ def test_speech_factory_falls_back_when_cohere_is_not_ready(tmp_path):
     assert degraded == ["cohere_finalizer:unavailable"]
 
 
-def test_adaptive_factory_uses_nemotron_without_utterance_cohere(tmp_path):
+def test_adaptive_factory_uses_nemotron_with_checkpoint_cohere(tmp_path):
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store, asr_engine="adaptive")
 
@@ -3038,7 +3073,7 @@ def test_adaptive_factory_uses_nemotron_without_utterance_cohere(tmp_path):
 
     speech = asyncio.run(create())
     assert speech.client is nemotron
-    assert speech.final_client is None
+    assert speech.final_client is cohere
 
 
 def test_review_suggestions_offer_contextual_arabic_and_english_replacements(
@@ -3381,7 +3416,7 @@ def test_german_retry_remasks_stored_reviewed_english_spans():
     assert pivot == "The introduction. REFERENCESPAN1"
 
 
-def test_pipeline_persists_and_emits_the_complete_translation_bundle_atomically(
+def test_pipeline_emits_locales_and_persists_the_complete_translation_bundle(
     tmp_path,
     monkeypatch,
 ):
@@ -3421,8 +3456,8 @@ def test_pipeline_persists_and_emits_the_complete_translation_bundle_atomically(
         if event.type == "translation.ready"
     ]
 
-    assert len(ready) == 1
-    assert ready[0].payload["segment"]["translations"] == {
+    assert {event.payload.get("locale") for event in ready} >= {"en", "de"}
+    assert ready[-1].payload["segment"]["translations"] == {
         "en": "EN: إن الصبر نور",
         "de": "DE: إن الصبر نور",
     }
@@ -3967,6 +4002,7 @@ def test_suggestion_endpoint_is_revision_safe(monkeypatch):
             start_char,
             end_char,
             _previous_context,
+            include_model=True,
         ):
             return SegmentSuggestionResponse(
                 segment_id=segment.id,
@@ -4252,8 +4288,8 @@ def test_adaptive_semantic_boundary_defaults(tmp_path, monkeypatch):
         FakeRelay(),
     )
 
-    assert pipeline.semantic_soft_tokens == 36
-    assert pipeline.semantic_max_tokens == 64
+    assert pipeline.semantic_soft_tokens == 32
+    assert pipeline.semantic_max_tokens == 52
     assert pipeline.semantic_natural_min_tokens == 16
     assert pipeline.semantic_reassignment_max_tail_tokens == 6
     assert pipeline.semantic_reassignment_min_left_tokens == 8
@@ -6421,7 +6457,8 @@ def test_audio_restart_replays_only_through_failed_packet_and_counts_it_once(tmp
         return stream.audio_metrics
 
     metrics = asyncio.run(exercise())
-    assert replacement_packets == [0, 1, 2]
+    # Packet 0 remains in the replay ring until finalized, even if submitted.
+    assert replacement_packets == [0, 0, 1, 2]
     assert metrics["coverage_ratio"] == 1.0
     assert metrics["committed_bytes"] == metrics["accepted_bytes"]
 
@@ -7159,6 +7196,7 @@ def test_v2_audio_ack_uses_sequenced_pcm_without_creating_audio_file(
 
     class FakeStream:
         bytes_per_second = 32_000
+        timeline_end_seconds = 0.0
 
         def __init__(self):
             self.ring = bytearray()
@@ -7169,10 +7207,11 @@ def test_v2_audio_ack_uses_sequenced_pcm_without_creating_audio_file(
         def buffered_seconds(self):
             return len(self.ring) / self.bytes_per_second
 
-        async def push(self, seq, pcm):
+        async def push(self, seq, pcm, *, packet_start_sample=None):
             self.last_seq = seq
             self.received.append((seq, pcm))
             self.ring.extend(pcm)
+            return seq
 
         async def close(self):
             self.ring.clear()
@@ -7244,6 +7283,8 @@ def test_v2_export_contains_text_only_and_ended_session_can_be_deleted(
             "session.json",
             "transcript.txt",
             "transcript.html",
+            "captions-ar.srt", "captions-ar.vtt",
+            "captions-en.srt", "captions-en.vtt",
         }
         assert not any(
             name.endswith((".wav", ".webm", ".pcm", ".mp3"))

@@ -696,7 +696,7 @@ test("moderator exception workflow publishes to a mobile audience", async ({
   await englishEditor.blur();
   await exception.getByRole("button", { name: /Publish/ }).click();
 
-  await page.getByRole("button", { name: "Audience", exact: true }).first().click();
+  await page.getByRole("button", { name: "Outputs", exact: true }).first().click();
   const audienceHref = await page
     .getByRole("link", { name: "Open audience view" })
     .getAttribute("href");
@@ -909,6 +909,7 @@ test("reviewer applies contextual Arabic and English replacements without typing
   expect(
     await arabicPanel.evaluate((element) => getComputedStyle(element).position),
   ).toBe("fixed");
+  await arabicPanel.getByRole("button", { name: "More alternatives" }).click();
   await arabicPanel.getByRole("button", { name: "Add previous word" }).click();
   await expect(arabicPanel.getByText("2 words selected")).toBeVisible();
   await expect(
@@ -1233,6 +1234,7 @@ test("review fills the page and an active word edit survives thought completion"
   const active = page.locator(".active-review .segment-card");
   const arabicEditor = active.getByRole("textbox", { name: "Arabic" });
   await selectEditorText(arabicEditor, "الإمام");
+  await page.getByRole("button", { name: "More alternatives", exact: true }).click();
   const inlineEditor = page.getByLabel("Type a replacement");
   await expect(inlineEditor).toBeVisible();
   await inlineEditor.fill("الشيخ");
@@ -1447,7 +1449,7 @@ test("audience switches between simultaneous English and German captions", async
   await expect(card).toContainText("English");
   await expect(card).toContainText("German");
   await card.getByRole("button", { name: /Publish/ }).click();
-  await page.getByRole("button", { name: "Audience", exact: true }).first().click();
+  await page.getByRole("button", { name: "Outputs", exact: true }).first().click();
   const audienceHref = await page
     .getByRole("link", { name: "Open audience view" })
     .getAttribute("href");
@@ -1529,6 +1531,11 @@ test("audience exposes one continuous cue stream and pauses following while brow
       }),
   );
 
+  await page.routeWebSocket(/\/sessions\/audience-history\/events/, socket => {
+    socket.send(JSON.stringify({ type: "stream.snapshot", seq: 0, payload: {
+      session: { id: "audience-history", title: "Audience history", speaker: "Imam Test", target_locales: ["en"], status: "live", caption_delivery: "verified" }, segments,
+    } }));
+  });
   await page.goto(
     "/audience?session=audience-history&token=audience-history-token",
   );
@@ -1642,6 +1649,13 @@ test("new queued captions are visible and selectable before timed playback reach
   await page.goto(
     "/audience?session=queued-audience&token=queued-audience-token",
   );
+  await page.evaluate((segment) => {
+    (window as unknown as { __emitAudienceEvent: (event: unknown) => void }).__emitAudienceEvent({
+      type: "stream.snapshot", seq: 0, payload: {
+        session: { id: "queued-audience", title: "Queued audience", target_locales: ["en"], status: "live", caption_delivery: "verified" }, segments: [segment],
+      },
+    });
+  }, initial);
   await expect(page.locator(".audience-caption")).toHaveCount(1);
 
   const incoming = Array.from({ length: 3 }, (_, index) => ({
@@ -2431,11 +2445,11 @@ test("focused mode hides technical controls until Advanced is enabled", async ({
   ).toBeVisible();
   await expect(page.locator(".studio-status")).toHaveCount(1);
   await expect(
-    page.getByRole("button", { name: "Audience", exact: true }),
+    page.getByRole("button", { name: "Outputs", exact: true }),
   ).toHaveCount(1);
   await expect(page.getByText("Manual transcript", { exact: true })).toHaveCount(0);
   await expect(page.getByText(/Speechmatics|Azure/i)).toHaveCount(0);
-  await page.getByRole("button", { name: "Audience", exact: true }).click();
+  await page.getByRole("button", { name: "Outputs", exact: true }).click();
   const drawer = page.getByRole("dialog", { name: "Audience & phone access" });
   await expect(drawer).toBeVisible();
   await expect(drawer.getByRole("button", { name: "Close" })).toBeFocused();

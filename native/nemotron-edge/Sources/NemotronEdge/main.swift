@@ -268,6 +268,7 @@ private actor UtteranceStream {
     private let emitter: Emitter
     private let started = ContinuousClock.now
     private var samplesReceived = 0
+    private var samplesProcessed = 0
     private var revision = 0
     // Nemotron may revise the newest token as more audio arrives. Treating
     // every complete partial as an append-only prefix freezes the live UI at
@@ -318,10 +319,11 @@ private actor UtteranceStream {
         let chunkStarted = ContinuousClock.now
         do {
             _ = try await manager.process(samples: samples)
+            samplesProcessed += samples.count
             let chunkMs = milliseconds(from: chunkStarted, to: .now)
             emitter(.chunkProgress(
                 id,
-                audioMilliseconds: samplesReceived * 1000 / sampleRate,
+                audioMilliseconds: samplesProcessed * 1000 / sampleRate,
                 inferenceMilliseconds: chunkMs
             ))
             let partial = await manager.getPartialTranscript()
@@ -379,18 +381,22 @@ private actor UtteranceStream {
                 text: final,
                 timings: result.timings
             )
+            let endpointFinalMilliseconds = milliseconds(from: endpoint, to: .now)
             revision += 1
             emitter(
                 StreamEvent(
                     type: "final", utteranceId: id, text: final,
                     stableText: final, revision: revision,
-                    decodeMilliseconds: milliseconds(from: started, to: .now),
+                    // Streaming inference happens while audio arrives. The
+                    // user-visible final latency is the tail after commit,
+                    // not the full wall duration of the utterance.
+                    decodeMilliseconds: endpointFinalMilliseconds,
                     audioMilliseconds: samplesReceived * 1000 / sampleRate,
                     processedSampleOffset: samplesReceived,
                     firstTokenMilliseconds: firstTokenMilliseconds,
                     firstStableTokenMilliseconds: firstStableTokenMilliseconds,
                     chunkInferenceMilliseconds: nil,
-                    endpointToFinalMilliseconds: milliseconds(from: endpoint, to: .now),
+                    endpointToFinalMilliseconds: endpointFinalMilliseconds,
                     tokenPosteriorMean: posteriorMean,
                     tokenPosteriorP20: posteriorP20,
                     tokenPosteriorMin: posteriorMin,
@@ -452,8 +458,8 @@ private actor UtteranceStream {
                 type: "partial", utteranceId: id, text: text,
                 stableText: stableText, revision: revision,
                 decodeMilliseconds: chunkInferenceMilliseconds,
-                audioMilliseconds: samplesReceived * 1000 / sampleRate,
-                processedSampleOffset: samplesReceived,
+                audioMilliseconds: samplesProcessed * 1000 / sampleRate,
+                processedSampleOffset: samplesProcessed,
                 firstTokenMilliseconds: firstTokenMilliseconds,
                 firstStableTokenMilliseconds: firstStableTokenMilliseconds,
                 chunkInferenceMilliseconds: chunkInferenceMilliseconds,
