@@ -1,0 +1,25 @@
+{
+  "version": "islamic-en.v1",
+  "target_locale": "en",
+  "terms": [
+    {"arabic": "الله", "english": "Allah"},
+    {"arabic": "رسول الله", "english": "the Messenger of Allah"},
+    {"arabic": "لا نبي بعده", "english": "there is no prophet after him"},
+    {"arabic": "صلى الله عليه وسلم", "english": "peace and blessings be upon him"},
+    {"arabic": "سبحانه وتعالى", "english": "Glorified and Exalted is He"},
+    {"arabic": "القرآن", "english": "the Quran"},
+    {"arabic": "الحديث", "english": "Hadith"},
+    {"arabic": "السنة", "english": "the Sunnah"},
+    {"arabic": "التوحيد", "english": "Tawhid"},
+    {"arabic": "الشرك", "english": "shirk"},
+    {"arabic": "التقوى", "english": "God-consciousness"},
+    {"arabic": "الزكاة", "english": "zakat"},
+    {"arabic": "الصدقة", "english": "charity"},
+    {"arabic": "الدعاء", "english": "supplication"},
+    {"arabic": "الوضوء", "english": "ablution"},
+    {"arabic": "الفقه", "english": "Islamic jurisprudence"},
+    {"arabic": "العقيدة", "english": "creed"},
+    {"arabic": "الآخرة", "english": "the Hereafter"},
+    {"arabic": "يوم القيامة", "english": "the Day of Resurrection"}
+  ]
+}

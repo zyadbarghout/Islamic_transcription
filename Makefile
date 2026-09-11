@@ -1,10 +1,23 @@
-.PHONY: dev test up down
+.PHONY: install build-ui dev dev-ui test typecheck up down
 
-dev:
-	PYTHONPATH=backend uvicorn app.main:app --reload --port 8000
+install:
+	uv sync
+	npm ci --prefix frontend-live
+
+build-ui:
+	npm run build --prefix frontend-live
+
+dev: build-ui
+	PYTHONPATH=backend uv run uvicorn app.main:app --reload --port 8000
+
+dev-ui:
+	npm run dev --prefix frontend-live
 
 test:
-	PYTHONPATH=backend pytest backend/tests -q
+	PYTHONPATH=backend uv run pytest backend/tests -q
+
+typecheck:
+	npm run typecheck --prefix frontend-live
 
 up:
 	docker compose up --build

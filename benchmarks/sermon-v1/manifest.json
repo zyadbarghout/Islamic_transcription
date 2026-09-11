@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "suite_id": "sat-mecca-sermons-v1",
+  "description": "Ninety-minute Mecca Friday-sermon evaluation split derived from SAT.",
+  "source": {
+    "name": "Speech Audio and Text Corpus in Arabic for Islamic Preaching",
+    "dataset_id": "fnz5bt24st",
+    "version": 1,
+    "url": "https://data.mendeley.com/datasets/fnz5bt24st/1",
+    "license": "CC BY 4.0",
+    "attribution": "Al-Sarem et al., SAT: Arabic Speech Audio and Text Corpus for Islamic Preaching"
+  },
+  "splits": {
+    "dev": {"target_minutes": 60, "locked": false},
+    "test": {"target_minutes": 30, "locked": true}
+  },
+  "boundary_annotations": {
+    "path": "boundaries.jsonl",
+    "status": "pending_human_review",
+    "note": "SAT rows are phrase alignments, not semantic-boundary labels. Do not score boundary quality until these annotations are reviewed."
+  },
+  "audio_reconstruction": {
+    "separator_silence_ms": 450,
+    "note": "SAT removed detected pauses and retained 200 ms at each chunk edge. A documented 450 ms PCM silence is inserted between chunks so the production VAD receives realistic endpoint candidates; spoken PCM is unchanged."
+  },
+  "windows": [
+    {"id":"sat_sermon_1_dev","split":"dev","sermon":"sermon_1","start_index":45,"end_index":192,"duration_seconds":300.870,"reference_words":538},
+    {"id":"sat_sermon_5_dev","split":"dev","sermon":"sermon_5","start_index":80,"end_index":208,"duration_seconds":299.049,"reference_words":496},
+    {"id":"sat_sermon_9_dev","split":"dev","sermon":"sermon_9","start_index":544,"end_index":709,"duration_seconds":301.101,"reference_words":559},
+    {"id":"sat_sermon_13_dev","split":"dev","sermon":"sermon_13","start_index":31,"end_index":128,"duration_seconds":303.048,"reference_words":456},
+    {"id":"sat_sermon_17_dev","split":"dev","sermon":"sermon_17","start_index":210,"end_index":322,"duration_seconds":301.669,"reference_words":461},
+    {"id":"sat_sermon_21_dev","split":"dev","sermon":"sermon_21","start_index":374,"end_index":495,"duration_seconds":300.115,"reference_words":483},
+    {"id":"sat_sermon_25_dev","split":"dev","sermon":"sermon_25","start_index":16,"end_index":129,"duration_seconds":300.271,"reference_words":458},
+    {"id":"sat_sermon_29_dev","split":"dev","sermon":"sermon_29","start_index":231,"end_index":420,"duration_seconds":300.272,"reference_words":604},
+    {"id":"sat_sermon_33_dev","split":"dev","sermon":"sermon_33","start_index":303,"end_index":425,"duration_seconds":300.565,"reference_words":552},
+    {"id":"sat_sermon_37_dev","split":"dev","sermon":"sermon_37","start_index":32,"end_index":146,"duration_seconds":301.182,"reference_words":428},
+    {"id":"sat_sermon_41_dev","split":"dev","sermon":"sermon_41","start_index":182,"end_index":302,"duration_seconds":302.867,"reference_words":490},
+    {"id":"sat_sermon_45_dev","split":"dev","sermon":"sermon_45","start_index":373,"end_index":484,"duration_seconds":301.107,"reference_words":427},
+    {"id":"sat_sermon_3_test","split":"test","sermon":"sermon_3","start_index":21,"end_index":87,"duration_seconds":300.283,"reference_words":430},
+    {"id":"sat_sermon_11_test","split":"test","sermon":"sermon_11","start_index":211,"end_index":334,"duration_seconds":300.934,"reference_words":474},
+    {"id":"sat_sermon_19_test","split":"test","sermon":"sermon_19","start_index":226,"end_index":334,"duration_seconds":298.128,"reference_words":485},
+    {"id":"sat_sermon_27_test","split":"test","sermon":"sermon_27","start_index":79,"end_index":191,"duration_seconds":301.611,"reference_words":498},
+    {"id":"sat_sermon_35_test","split":"test","sermon":"sermon_35","start_index":191,"end_index":298,"duration_seconds":302.502,"reference_words":461},
+    {"id":"sat_sermon_43_test","split":"test","sermon":"sermon_43","start_index":344,"end_index":533,"duration_seconds":300.315,"reference_words":607}
+  ]
+}

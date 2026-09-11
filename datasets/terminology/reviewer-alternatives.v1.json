@@ -1,0 +1,112 @@
+{
+  "version": "reviewer-alternatives.v1",
+  "target_locale": "en",
+  "entries": [
+    {
+      "arabic": ["الله"],
+      "english": ["Allah", "God"],
+      "german": ["Allah", "Gott"]
+    },
+    {
+      "arabic": ["القرآن", "القران"],
+      "english": ["the Quran", "the Qur’an"],
+      "german": ["der Koran", "der Qur’an"]
+    },
+    {
+      "arabic": ["الحديث"],
+      "english": ["Hadith", "the Prophetic narration", "the narration"],
+      "german": ["Hadith", "die prophetische Überlieferung", "die Überlieferung"]
+    },
+    {
+      "arabic": ["السنة"],
+      "english": ["the Sunnah", "the Prophetic practice"],
+      "german": ["die Sunnah", "die prophetische Praxis"]
+    },
+    {
+      "arabic": ["التوحيد"],
+      "english": ["Tawhid", "the oneness of Allah", "Islamic monotheism"],
+      "german": ["Tauhid", "die Einzigkeit Allahs", "islamischer Monotheismus"]
+    },
+    {
+      "arabic": ["الشرك"],
+      "english": ["shirk", "associating partners with Allah", "polytheism"],
+      "german": ["Schirk", "Allah Teilhaber beigesellen", "Polytheismus"]
+    },
+    {
+      "arabic": ["التقوى"],
+      "english": ["God-consciousness", "piety", "mindfulness of Allah"],
+      "german": ["Gottesbewusstsein", "Frömmigkeit", "Bewusstsein für Allah"]
+    },
+    {
+      "arabic": ["الصلاة", "الصلاه"],
+      "english": ["prayer", "Salah", "the ritual prayer"],
+      "german": ["Gebet", "Salah", "das rituelle Gebet"]
+    },
+    {
+      "arabic": ["الزكاة", "الزكاه"],
+      "english": ["zakat", "obligatory almsgiving"],
+      "german": ["Zakat", "verpflichtende Abgabe"]
+    },
+    {
+      "arabic": ["الصدقة", "الصدقه"],
+      "english": ["charity", "voluntary charity", "sadaqah"],
+      "german": ["Wohltätigkeit", "freiwillige Spende", "Sadaqa"]
+    },
+    {
+      "arabic": ["الدعاء"],
+      "english": ["supplication", "invocation", "du‘a"],
+      "german": ["Bittgebet", "Anrufung", "Duʿa"]
+    },
+    {
+      "arabic": ["الوضوء"],
+      "english": ["ablution", "wudu"],
+      "german": ["Gebetswaschung", "Wudu"]
+    },
+    {
+      "arabic": ["الفقه"],
+      "english": ["Islamic jurisprudence", "fiqh", "understanding of Islamic law"],
+      "german": ["islamische Rechtslehre", "Fiqh", "Verständnis des islamischen Rechts"]
+    },
+    {
+      "arabic": ["العقيدة", "العقيده"],
+      "english": ["creed", "Islamic creed", "‘aqidah"],
+      "german": ["Glaubenslehre", "islamische Glaubenslehre", "Aqida"]
+    },
+    {
+      "arabic": ["الآخرة", "الاخره"],
+      "english": ["the Hereafter", "the life to come"],
+      "german": ["das Jenseits", "das kommende Leben"]
+    },
+    {
+      "arabic": ["يوم القيامة", "يوم القيامه"],
+      "english": ["the Day of Resurrection", "Judgment Day"],
+      "german": ["der Tag der Auferstehung", "der Tag des Gerichts"]
+    },
+    {
+      "arabic": ["رسول الله"],
+      "english": ["the Messenger of Allah", "Allah’s Messenger"],
+      "german": ["der Gesandte Allahs", "Allahs Gesandter"]
+    },
+    {
+      "arabic": ["الأعمال", "العمال"],
+      "context_arabic": ["بالنيات", "النيات"],
+      "english": ["deeds", "actions", "works"],
+      "german": ["Taten", "Handlungen", "Werke"]
+    },
+    {
+      "arabic": ["النية", "النيه"],
+      "english": ["intention", "intent"],
+      "german": ["Absicht", "Intention"]
+    },
+    {
+      "arabic": ["الرحمة", "الرحمه"],
+      "english": ["mercy", "compassion"],
+      "german": ["Barmherzigkeit", "Mitgefühl"]
+    },
+    {
+      "arabic": ["المؤمن", "المومن"],
+      "english": ["the believer", "the faithful person"],
+      "german": ["der Gläubige", "die gläubige Person"]
+    }
+  ]
+}

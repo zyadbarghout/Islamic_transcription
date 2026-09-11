@@ -126,11 +126,6 @@ class HuggingFaceWhisperService:
         }
 
     def _client(self):
-        try:
-            from huggingface_hub import InferenceClient
-        except ImportError as exc:
-            raise RuntimeError("huggingface-hub is not installed") from exc
-
         token = self._token()
         if not token:
             raise RuntimeError(
@@ -138,7 +133,13 @@ class HuggingFaceWhisperService:
             )
         with self._client_lock:
             if self._cached_client is None:
-                factory = self._client_factory or InferenceClient
+                factory = self._client_factory
+                if factory is None:
+                    try:
+                        from huggingface_hub import InferenceClient
+                    except ImportError as exc:
+                        raise RuntimeError("huggingface-hub is not installed") from exc
+                    factory = InferenceClient
                 self._cached_client = factory(
                     provider=os.getenv("HF_ASR_PROVIDER", "hf-inference"),
                     token=token,

@@ -1,0 +1,1 @@
+{"schema_version":1,"status":"instructions","note":"Add human-reviewed records with window_id, boundaries (word offsets), and reviewer. SAT chunk boundaries are deliberately not copied here because they are phrase alignments rather than semantic boundaries."}

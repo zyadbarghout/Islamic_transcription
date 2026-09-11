@@ -1,0 +1,345 @@
+"""Focused runtime invariants; no model downloads, audio files, or WER benchmark."""
+import asyncio
+from io import BytesIO
+from zipfile import ZipFile
+
+from app.caption_outputs import CaptionOutputs, MediaClockAnchor
+from app.inference_scheduler import InferenceGate
+from app.live_broker import LiveEventBroker
+from app.live_exports import subtitle_text
+from app.live_models import AsrCandidate, EngineHypothesis, LiveDraft, LiveSegment, LiveSessionCreate
+from app.live_store import LiveStore
+from app.review_corrections import alternative_phrase, rebase_candidates
+
+
+def setup_store(tmp_path, **settings):
+    store = LiveStore(tmp_path / "live.sqlite")
+    session = store.create_session(LiveSessionCreate(title="Rehearsal", speaker="Test", target_locales=["en", "de"], **settings), selected_asr="test", selected_translation="test")
+    broker = LiveEventBroker(store)
+    return store, session, broker, CaptionOutputs(store, broker)
+
+
+def caption(store, session, text="هذا مثال واضح يبين المقصود من الكلام", **kwargs):
+    return store.create_segment(LiveSegment(session_id=session.id, arabic_text=text, asr_provider="test", start_seconds=1, end_seconds=4, **kwargs))
+
+
+def test_independent_languages_order_corrections_and_reopen(tmp_path):
+    store, session, broker, outputs = setup_store(tmp_path)
+    first, second = caption(store, session), caption(store, session)
+    outputs.offer(first, "en", "First", status="provisional")
+    outputs.offer(second, "en", "Second", status="provisional")
+    outputs.offer(second, "de", "Zweite", status="provisional")
+    assert [(o.locale, o.text) for o in outputs.published(session.id)] == [("en", "First"), ("en", "Second")]
+    outputs.offer(first, "de", "Erste", status="verified")
+    before = next(o for o in outputs.published(session.id) if o.segment_id == first.id and o.locale == "en").published_at
+    outputs.offer(first, "en", "Corrected first", status="verified")
+    public = outputs.published(session.id)
+    assert len(public) == 4
+    corrected = next(o for o in public if o.segment_id == first.id and o.locale == "en")
+    assert corrected.text == "Corrected first" and corrected.revision == 2
+    assert corrected.published_at == before
+    assert CaptionOutputs(LiveStore(store.path), broker).published(session.id) == public
+
+
+def test_stale_generation_and_hold_do_not_publish(tmp_path):
+    store, session, _, outputs = setup_store(tmp_path)
+    old = caption(store, session)
+    edited = store.update_segment(old.id, processing_generation=2, arabic_text="النص الجديد", review_reasons=["moderator_editing"])
+    outputs.offer(old, "en", "Stale result", status="verified")
+    outputs.offer(edited, "en", "New result", status="verified")
+    assert not outputs.published(session.id)
+    store.update_segment(old.id, review_reasons=[])
+    outputs.flush(session.id)
+    assert outputs.published(session.id)[0].text == "New result"
+
+
+def test_output_pause_and_revoke_are_persisted(tmp_path):
+    from app.live_auth import LiveAuth
+    store, session, _, outputs = setup_store(tmp_path)
+    store.set_output_paused(session.id, True)
+    item = caption(store, session)
+    outputs.offer(item, "en", "Waiting", status="provisional")
+    assert not outputs.published(session.id)
+    store.set_output_paused(session.id, False)
+    outputs.flush(session.id)
+    assert len(outputs.published(session.id)) == 1
+    auth = LiveAuth()
+    token = auth.issue_output(session.id, 0)
+    assert auth.output_allowed(token, session.id, 0)
+    assert not auth.audience_allowed(token, session.id)
+    changed = store.revoke_output_tokens(session.id)
+    assert not auth.output_allowed(token, session.id, changed.output_token_version)
+
+
+def test_review_delay_immediate_reschedule(tmp_path):
+    async def run():
+        store, session, _, outputs = setup_store(tmp_path, auto_publish_delay_seconds=30)
+        item = caption(store, session)
+        outputs.offer(item, "en", "Waiting", status="provisional")
+        assert not outputs.published(session.id)
+        outputs.reschedule(session.id, 0)
+        assert outputs.published(session.id)[0].text == "Waiting"
+        outputs.close_session(session.id)
+    asyncio.run(run())
+
+
+def test_subtitles_use_speech_time_offset_and_drift(tmp_path):
+    store, session, _, _ = setup_store(tmp_path)
+    item = caption(store, session, translations={"en": "Good morning", "de": "Guten Morgen"})
+    markers = [MediaClockAnchor(session_seconds=0, media_seconds=10), MediaClockAnchor(session_seconds=10, media_seconds=21)]
+    srt = subtitle_text([item], "de", "srt", anchors=markers, offset_seconds=2)
+    assert "00:00:13,100 --> 00:00:16,400" in srt
+    assert "Guten Morgen" in srt
+    assert subtitle_text([item], "en", "vtt").startswith("WEBVTT\n")
+
+
+def test_pending_start_cancellation_and_correction_fairness():
+    async def run():
+        gate = InferenceGate()
+        order = []
+        async def work(name, priority):
+            async with gate.lease(priority):
+                order.append(name)
+        async with gate.lease():
+            cancelled = asyncio.create_task(work("cancelled", 0))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            await asyncio.gather(cancelled, return_exceptions=True)
+            tasks = [asyncio.create_task(work(str(i), 0)) for i in range(5)]
+            tasks.append(asyncio.create_task(work("correction", 1)))
+            tasks.append(asyncio.create_task(work("suggestion", 2)))
+            await asyncio.sleep(0)
+        await asyncio.gather(*tasks)
+        assert "cancelled" not in order
+        assert order.index("correction") < 5
+        assert order[-1] == "suggestion"
+        assert not gate._waiters and not gate._active
+    asyncio.run(run())
+
+
+def test_partial_prefix_commit_and_later_final_keep_ownership(tmp_path):
+    from app.live_service import LivePipeline
+    from app.semantic_boundaries import score_boundary
+    store, session, broker, _ = setup_store(tmp_path, asr_engine="whisperkit")
+    pipeline = LivePipeline(store, broker, None, None)
+    prefix = "إن الحمد لله نحمده ونستعينه ونستغفره ونعوذ بالله من شرور أنفسنا ومن سيئات أعمالنا"
+    tail = "أما بعد فإن أصدق الحديث كتاب الله"
+    text = prefix + " " + tail
+    draft = store.save_live_draft(LiveDraft(session_id=session.id, active_utterances={"live": text}, start_seconds=0, end_seconds=12))
+    pipeline._semantic_audio[session.id] = bytearray(12 * 32000)
+    pipeline._semantic_audio_start_seconds[session.id] = 0
+    result = pipeline._commit_draft_locked(session.id, split_index=len(prefix.split()), decision=score_boundary(prefix), boundary_seconds=8)
+    assert result is not None
+    committed, remainder = result
+    assert committed.arabic_text == prefix
+    assert pipeline._draft_display_text(remainder) == tail
+    assert remainder.committed_prefixes["live"] == prefix
+    hypothesis = EngineHypothesis(text=text, final=True, provider="test", utterance_id="live", start_seconds=0, end_seconds=12)
+    final_draft = pipeline._save_final_draft_locked(session.id, hypothesis, text)
+    assert pipeline._draft_display_text(final_draft) == tail
+    assert len(pipeline._semantic_audio[session.id]) + len(pipeline._semantic_audio[committed.id]) >= 12 * 32000
+    pipeline.clear_session_transient(session.id)
+
+
+def test_rebase_keeps_only_unresolved_corrections():
+    old = "قال أحمد إن الخبر صحيح اليوم"
+    candidate = AsrCandidate(text="قال محمد إن الخبر سليم اليوم", provider="cohere", selected=False)
+    rebased = rebase_candidates(old, "قال محمد إن الخبر صحيح اليوم", [candidate])
+    assert rebased and rebased[0].text == "قال محمد إن الخبر سليم اليوم"
+
+
+def test_existing_asr_phrase_applies_all_changes_together():
+    source = "قال أحمد إن الخبر صحيح اليوم"
+    candidate = "قال محمد إن الخبر سليم اليوم"
+    start, end = source.index("أحمد"), source.index(" اليوم")
+    replacement = alternative_phrase(source, candidate, start, end)
+    assert replacement == "محمد إن الخبر سليم"
+    assert source[:start] + replacement + source[end:] == candidate
+    assert alternative_phrase("abcd", "xyz", 1, 3) is None
+
+
+def test_checkpoint_verification_precedes_commit_and_is_not_repeated(tmp_path):
+    from app.live_service import LivePipeline
+    from app.semantic_boundaries import score_boundary
+    async def run():
+        store, session, broker, _ = setup_store(tmp_path)
+        class Finalizer:
+            calls = 0
+            async def transcribe(self, *_args):
+                self.calls += 1
+                return EngineHypothesis(text="الحمد لله رب العالمين والصلاة والسلام على رسول الله", final=True, provider="cohere:test")
+        finalizer = Finalizer()
+        pipeline = LivePipeline(store, broker, None, None, finalizer)
+        hypothesis = EngineHypothesis(text="الحمد لله رب العالمين والصلاة على رسول الله", final=True,
+            provider="nemotron:test", start_seconds=0, end_seconds=4, utterance_id="part-1")
+        pipeline._pending_final_audio[(session.id, "part-1")] = bytearray(4 * 32000)
+        pipeline._pending_final_audio_start[(session.id, "part-1")] = 0
+        checked = await pipeline.verify_acoustic_checkpoint(session.id, hypothesis)
+        assert checked.checkpoint_verification == "replaced"
+        assert "والسلام" in checked.text and finalizer.calls == 1
+        draft = pipeline._save_final_draft_locked(session.id, checked, checked.text)
+        pipeline._attach_semantic_audio(session.id, session.id, "part-1")
+        committed, _ = pipeline._commit_draft_locked(session.id, split_index=len(checked.text.split()),
+            decision=score_boundary(checked.text), boundary_seconds=4)
+        assert committed.verification_status == "replaced"
+        assert committed.stage_timings_ms["cohere_checkpoint_count"] == 1
+        await pipeline._maybe_adaptive_refine(committed)
+        assert finalizer.calls == 1
+        assert committed.id not in pipeline._semantic_audio
+        pipeline.clear_session_transient(session.id)
+        assert not pipeline._checkpoint_tails
+    asyncio.run(run())
+
+
+def test_cropped_verification_audio_cannot_confirm_complete_source(tmp_path):
+    from app.live_service import LivePipeline
+    async def run():
+        store, session, broker, _ = setup_store(tmp_path)
+        item = caption(store, session, verification_status="pending")
+        class Finalizer:
+            async def status(self): raise AssertionError("A cropped interval must not be verified")
+        pipeline = LivePipeline(store, broker, None, None, Finalizer())
+        retained = bytearray(32000)
+        pipeline._semantic_audio[item.id] = retained
+        pipeline._semantic_audio_start_seconds[item.id] = 2  # caption spans 1–4s
+        updated, changed = await pipeline._maybe_adaptive_refine(item)
+        assert not changed
+        assert updated.verification_status == "review_required"
+        assert "asr_audio_gap" in updated.review_reasons
+        assert updated.stage_timings_ms["verification_missing_prefix_ms"] == 1000
+        assert updated.stage_timings_ms["verification_missing_suffix_ms"] == 1000
+        assert not retained and not pipeline._semantic_audio_start_seconds
+        pipeline.clear_session_transient(session.id)
+    asyncio.run(run())
+
+
+def test_per_language_reviewed_excerpts_never_expand_partial_quote():
+    from app.live_service import LivePipeline
+    from app.live_models import LiveReference
+    text = "قول معروف"
+    reference = LiveReference(kind="quran", reference="2:263", title="", confidence=1, status="verified", source_name="test", accepted=True,
+        start_char=0, end_char=len(text), detected_text=text, canonical_arabic_text="قول معروف ومغفرة خير من صدقة يتبعها أذى",
+        canonical_translations={"en": "The full verse", "de": "Der ganze Vers"},
+        canonical_translation_replacements={"en": "Kind words"})
+    sources = LivePipeline._reference_translation_sources(text, [reference], ["en", "de"])
+    assert sources["en"][0] == "REFERENCESPAN1"
+    assert sources["en"][1]["REFERENCESPAN1"]["en"] == "Kind words"
+    assert sources["de"] == (text, {})
+
+
+def test_pipeline_publishes_english_before_verification_and_german(tmp_path, monkeypatch):
+    from app.live_service import LivePipeline
+    from app.live_providers import TranslationBatchResult
+    async def run():
+        english_ready, verify_started, finish_verify, finish_german = (asyncio.Event() for _ in range(4))
+        store, session, broker, outputs = setup_store(tmp_path)
+        item = caption(store, session)
+        calls = []
+        class Translator:
+            async def translate_many(self, text, session, previous_context=None, sacred_replacements=None, usage_text=None, on_locale_ready=None, **kwargs):
+                calls.append(text)
+                await on_locale_ready("en", "A clear example", "fake", 1)
+                english_ready.set()
+                await finish_german.wait()
+                await on_locale_ready("de", "Ein klares Beispiel", "fake", 2)
+                return TranslationBatchResult({"en": "A clear example", "de": "Ein klares Beispiel"}, {"en": "fake", "de": "fake"}, {"en": 1, "de": 2}, {})
+        class Finalizer:
+            async def status(self): return {"available": True}
+            async def transcribe(self, *args):
+                verify_started.set()
+                await finish_verify.wait()
+                return EngineHypothesis(text=item.arabic_text, final=True, provider="cohere:test")
+        class Relay:
+            async def publish(self, event): pass
+        pipeline = LivePipeline(store, broker, Translator(), Relay(), Finalizer())
+        monkeypatch.setattr(pipeline, "_detect_references_bounded", lambda *args: [])
+        pipeline._semantic_audio[item.id] = bytearray(32000)
+        task = asyncio.create_task(pipeline.enrich(item.id))
+        await asyncio.wait_for(english_ready.wait(), 2)
+        await asyncio.wait_for(verify_started.wait(), 2)
+        assert [o.locale for o in outputs.published(session.id)] == ["en"]
+        assert outputs.published(session.id)[0].status == "provisional"
+        held = await pipeline.hold_auto_publish(item.id, store.segment(item.id).revision)
+        assert "moderator_hold" in held.review_reasons
+        finish_verify.set()
+        finish_german.set()
+        result = await asyncio.wait_for(task, 3)
+        assert "moderator_hold" in result.review_reasons
+        assert len(calls) == 1  # identical verification reuses the initial decode
+        assert [o.locale for o in outputs.published(session.id)] == ["en"]
+        assert not pipeline._semantic_audio
+        pipeline.clear_session_transient(session.id)
+    asyncio.run(run())
+
+
+def test_newer_active_partial_is_not_evidence_of_repeated_audio(tmp_path):
+    from app.live_service import LivePipeline
+    from app.live_models import StableAsrToken
+    store, session, broker, _ = setup_store(tmp_path)
+    pipeline = LivePipeline(store, broker, None, None)
+    store.save_live_draft(LiveDraft(
+        session_id=session.id, finalized_text="هذا ذكر الله",
+        active_utterances={"next": "الله أكبر والله"}, end_seconds=9,
+        stage_timings_ms={"asr_finalized_through": 3000},
+    ))
+    hypothesis = EngineHypothesis(
+        text="الله أكبر والله", final=True, provider="test", utterance_id="next",
+        start_seconds=4, end_seconds=9,
+        stable_tokens=[StableAsrToken(text="الله", start_seconds=4, end_seconds=4.4, stable=True)],
+    )
+    result = pipeline._save_final_draft_locked(session.id, hypothesis, hypothesis.text)
+    assert result.finalized_text == "هذا ذكر الله الله أكبر والله"
+    pipeline.clear_session_transient(session.id)
+
+
+def test_output_routes_are_scoped_and_export_speech_times(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app import v2
+    store, session, broker, outputs = setup_store(tmp_path)
+    item = caption(store, session, translations={"en": "A timed thought"})
+    outputs.offer(item, "en", "A timed thought", status="provisional")
+    monkeypatch.setattr(v2, "live_runtime", SimpleNamespace(store=store, broker=broker, pipeline=SimpleNamespace(outputs=outputs)))
+    app = FastAPI()
+    app.include_router(v2.router)
+    client = TestClient(app)
+    token = v2.live_auth.issue_output(session.id, session.output_token_version)
+    url = f"/api/v2/sessions/{session.id}"
+    assert client.get(f"{url}/outputs?token=invalid").status_code == 401
+    snapshot = client.get(f"{url}/outputs", params={"token": token}).json()
+    assert snapshot["outputs"][0]["text"] == "A timed thought"
+    assert "audience_token" not in snapshot["session"]
+    assert "phrase_hints" not in snapshot["session"]
+    with client.websocket_connect(f"{url}/events?role=output&token={token}") as socket:
+        event = socket.receive_json()
+        assert event["type"] == "caption.published"
+        event = socket.receive_json()
+        assert event["type"] == "stream.snapshot"
+        assert event["payload"]["segments"] == []
+        assert "phrase_hints" not in event["payload"]["session"]
+    app.dependency_overrides[v2.live_auth.require_admin] = lambda: None
+    subtitles = client.get(f"{url}/subtitles?locale=en&format=srt")
+    assert subtitles.status_code == 200
+    assert "00:00:01,000 --> 00:00:04,000" in subtitles.text
+    assert client.get(f"{url}/subtitles?clock=media").status_code == 422
+    store.revoke_output_tokens(session.id)
+    assert client.get(f"{url}/outputs", params={"token": token}).status_code == 401
+
+
+def test_legacy_output_fallback_never_exposes_managed_unpublished_candidate(tmp_path):
+    store, session, _, outputs = setup_store(tmp_path, caption_delivery="verified")
+    item = caption(store, session, published=True, translations={"en": "Previously broadcast"})
+    assert outputs.published(session.id)[0].text == "Previously broadcast"
+    store.set_output_paused(session.id, True)
+    outputs.offer(item, "en", "Not broadcast", status="provisional")
+    assert not outputs.published(session.id)
+
+
+def test_manual_publication_releases_an_identical_held_locale(tmp_path):
+    store, session, _, outputs = setup_store(tmp_path, review_policy="review_all")
+    item = caption(store, session)
+    outputs.offer(item, "en", "Reviewed text", status="verified")
+    assert outputs.published(session.id) == []
+    outputs.offer(item, "en", "Reviewed text", status="verified", manual=True)
+    assert [output.text for output in outputs.published(session.id)] == ["Reviewed text"]

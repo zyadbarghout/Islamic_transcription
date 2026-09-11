@@ -1,0 +1,11 @@
+{
+  "version": "asr-selector-v1",
+  "calibration_status": "baseline_pending_full_sat_pair_run",
+  "risk_threshold": 0.45,
+  "cohere_advantage_threshold": 0.0,
+  "material_disagreement_similarity": 0.65,
+  "targets": {
+    "risk_recall_for_three_point_cohere_gain": 0.95,
+    "maximum_final_verification_seconds": 2.0
+  }
+}
