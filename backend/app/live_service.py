@@ -316,6 +316,24 @@ def venue_lan_url() -> str | None:
     if configured:
         return configured
     candidates: list[str] = []
+    certificate = (
+        Path(
+            os.getenv(
+                "VENUE_TLS_CERT_PATH",
+                ROOT / "data" / "certs" / "venue-server.crt",
+            )
+        )
+        .expanduser()
+        .resolve()
+    )
+    marker = certificate.with_name("venue-server-address.txt")
+    try:
+        # The LAN proxy derives this address from the active physical macOS
+        # interface. Prefer it over a UDP route, which can point at a VPN utun
+        # interface and disagree with the certificate used by venue phones.
+        candidates.append(marker.read_text().strip())
+    except OSError:
+        pass
     try:
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -349,6 +367,13 @@ def venue_lan_url() -> str | None:
             and not address.is_loopback
             and not address.is_unspecified
         ):
+            local_probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                local_probe.bind((candidate, 0))
+            except OSError:
+                continue
+            finally:
+                local_probe.close()
             port = int(os.getenv("VENUE_LAN_PORT", "8000"))
             return f"http://{address}:{port}"
     return None

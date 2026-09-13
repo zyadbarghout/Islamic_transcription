@@ -375,6 +375,30 @@ def test_configured_venue_lan_url_is_normalized(monkeypatch):
     assert venue_lan_url() == "http://172.20.10.6:8000"
 
 
+def test_venue_lan_url_prefers_bindable_certificate_address(tmp_path, monkeypatch):
+    certificate = tmp_path / "venue-server.crt"
+    certificate.write_text("certificate")
+    certificate.with_name("venue-server-address.txt").write_text("192.168.1.20\n")
+    monkeypatch.setenv("VENUE_TLS_CERT_PATH", str(certificate))
+
+    class FakeLocalSocket:
+        def connect(self, address):
+            assert address == ("1.1.1.1", 80)
+
+        def getsockname(self):
+            return ("172.19.10.170", 50123)
+
+        def bind(self, address):
+            assert address == ("192.168.1.20", 0)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("app.live_service.socket.socket", lambda *args: FakeLocalSocket())
+
+    assert venue_lan_url() == "http://192.168.1.20:8000"
+
+
 def test_venue_tls_status_requires_certificate_for_current_address(
     tmp_path,
     monkeypatch,
