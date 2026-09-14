@@ -85,7 +85,8 @@ class LiveStore:
                     title TEXT NOT NULL,
                     speaker TEXT NOT NULL,
                     mode TEXT NOT NULL,
-                    asr_engine TEXT NOT NULL DEFAULT 'adaptive',
+                    asr_engine TEXT NOT NULL DEFAULT 'nemotron',
+                    translation_engine TEXT NOT NULL DEFAULT 'local',
                     source_locale TEXT NOT NULL,
                     target_locale TEXT NOT NULL,
                     target_locales_json TEXT NOT NULL DEFAULT '["en"]',
@@ -222,7 +223,12 @@ class LiveStore:
             if "asr_engine" not in session_columns:
                 db.execute(
                     "ALTER TABLE live_sessions "
-                    "ADD COLUMN asr_engine TEXT NOT NULL DEFAULT 'adaptive'"
+                    "ADD COLUMN asr_engine TEXT NOT NULL DEFAULT 'nemotron'"
+                )
+            if "translation_engine" not in session_columns:
+                db.execute(
+                    "ALTER TABLE live_sessions "
+                    "ADD COLUMN translation_engine TEXT NOT NULL DEFAULT 'local'"
                 )
             if "auto_publish_delay_seconds" not in session_columns:
                 db.execute(
@@ -398,7 +404,7 @@ class LiveStore:
             # choice and cloud-only accounting table are removed.
             db.execute(
                 "UPDATE live_sessions SET mode = 'local_only' "
-                "WHERE mode <> 'local_only'"
+                "WHERE mode NOT IN ('local_only', 'cloud_allowed')"
             )
             db.execute("DROP TABLE IF EXISTS live_usage")
 
@@ -418,11 +424,11 @@ class LiveStore:
             db.execute(
                 """
                 INSERT INTO live_sessions (
-                    id, title, speaker, mode, asr_engine, source_locale, target_locale, target_locales_json,
+                    id, title, speaker, mode, asr_engine, translation_engine, source_locale, target_locale, target_locales_json,
                     input_profile, review_policy, auto_publish_delay_seconds, caption_delivery,
                     audio_sample_cursor, phrase_hints_json, status,
                     selected_asr, selected_translation, created_at, started_at, ended_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(session.id),
@@ -430,6 +436,7 @@ class LiveStore:
                     session.speaker,
                     session.mode,
                     session.asr_engine,
+                    session.translation_engine,
                     session.source_locale,
                     session.target_locale,
                     json.dumps(session.target_locales),
@@ -1199,6 +1206,11 @@ class LiveStore:
             speaker=row["speaker"],
             mode=row["mode"],
             asr_engine=row["asr_engine"],
+            translation_engine=(
+                row["translation_engine"]
+                if "translation_engine" in row.keys()
+                else "local"
+            ),
             source_locale=row["source_locale"],
             target_locale=row["target_locale"],
             target_locales=json.loads(row["target_locales_json"] or "[]")

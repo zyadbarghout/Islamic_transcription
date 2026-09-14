@@ -13,6 +13,9 @@ from app.review_corrections import alternative_phrase, rebase_candidates
 
 
 def setup_store(tmp_path, **settings):
+    # These focused delivery invariants exercise the verified/adaptive path;
+    # the production default is intentionally the faster Nemotron-only mode.
+    settings.setdefault("asr_engine", "adaptive")
     store = LiveStore(tmp_path / "live.sqlite")
     session = store.create_session(LiveSessionCreate(title="Rehearsal", speaker="Test", target_locales=["en", "de"], **settings), selected_asr="test", selected_translation="test")
     broker = LiveEventBroker(store)

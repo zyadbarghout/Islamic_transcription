@@ -31,8 +31,8 @@ private struct EdgeConfiguration {
                     .appendingPathComponent(".cache/iltp-whisperkit").path
         )
         tokenizerPath = environment["WHISPERKIT_TOKENIZER_PATH"].map(URL.init(fileURLWithPath:))
-        audioCompute = Self.computeUnits(environment["WHISPERKIT_AUDIO_COMPUTE_UNITS"] ?? "cpuAndNeuralEngine")
-        textCompute = Self.computeUnits(environment["WHISPERKIT_TEXT_COMPUTE_UNITS"] ?? "cpuAndNeuralEngine")
+        audioCompute = Self.computeUnits(environment["WHISPERKIT_AUDIO_COMPUTE_UNITS"] ?? "cpuAndGPU")
+        textCompute = Self.computeUnits(environment["WHISPERKIT_TEXT_COMPUTE_UNITS"] ?? "cpuAndGPU")
         let initialSeconds = max(0.5, Double(environment["WHISPERKIT_STREAM_INITIAL_SECONDS"] ?? "0.9") ?? 0.9)
         let updateSeconds = max(0.25, Double(environment["WHISPERKIT_STREAM_UPDATE_SECONDS"] ?? "0.4") ?? 0.4)
         minimumAudioSamples = Int(initialSeconds * Double(sampleRate))
@@ -44,7 +44,7 @@ private struct EdgeConfiguration {
         case "all": return .all
         case "cpuonly": return .cpuOnly
         case "cpuandgpu": return .cpuAndGPU
-        default: return .cpuAndNeuralEngine
+        default: return .cpuAndGPU
         }
     }
 }

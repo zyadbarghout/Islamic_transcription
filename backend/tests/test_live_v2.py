@@ -31,6 +31,7 @@ from app.live_providers import (
     LocalWhisperKitClient,
     NoSpeechDetected,
     SpeechProviderFactory,
+    SpeechmaticsBatchClient,
     SpeechSessionCallbacks,
     TranslationBatchResult,
     TranslationProviderSet,
@@ -138,10 +139,11 @@ def isolated_api_runtime(tmp_path, monkeypatch):
 
 def session_body(**changes):
     changes.setdefault("auto_publish_delay_seconds", 0)
+    mode = changes.pop("mode", "local_only")
     return LiveSessionCreate(
         title="Friday Khutbah",
         speaker="Imam",
-        mode="local_only",
+        mode=mode,
         **changes,
     )
 
@@ -154,8 +156,8 @@ def create_session(store: LiveStore, **changes):
     )
 
 
-def test_new_sessions_default_to_adaptive_asr():
-    assert session_body().asr_engine == "adaptive"
+def test_new_sessions_default_to_fast_local_asr():
+    assert session_body().asr_engine == "nemotron"
 
 
 def test_sqlite_restart_replays_text_and_enforces_revisions(tmp_path):
@@ -395,6 +397,10 @@ def test_venue_lan_url_prefers_bindable_certificate_address(tmp_path, monkeypatc
             pass
 
     monkeypatch.setattr("app.live_service.socket.socket", lambda *args: FakeLocalSocket())
+    monkeypatch.setattr(
+        "app.live_service.socket.getaddrinfo",
+        lambda *args: pytest.fail("venue readiness must not perform hostname DNS"),
+    )
 
     assert venue_lan_url() == "http://192.168.1.20:8000"
 
@@ -720,6 +726,66 @@ def test_local_translation_has_longer_deadline_and_retries_transient_failure(
     assert result.translations == {"en": "Patience is a light."}
     assert result.errors == {}
     assert len(attempts) == 2
+
+
+def test_cloud_translation_engine_is_used_when_explicitly_allowed(tmp_path):
+    class FakeDeepL:
+        def available(self):
+            return True
+
+        def translate(self, request):
+            assert request.source_lang == "ar"
+            assert request.target_lang == "en"
+            assert request.text == "إن الصبر نور"
+            return "Patience is a light."
+
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(
+        store,
+        mode="cloud_allowed",
+        translation_engine="deepl",
+        target_locales=["en"],
+    )
+    translations = TranslationProviderSet()
+    translations.cloud_router.providers["deepl"] = FakeDeepL()
+
+    result = asyncio.run(translations.translate_many("إن الصبر نور", session))
+
+    assert result.translations == {"en": "Patience is a light."}
+    assert result.providers == {"en": "deepl"}
+
+
+def test_translation_engine_status_has_actionable_missing_key_reason(monkeypatch):
+    monkeypatch.delenv("DEEPL_API_KEY", raising=False)
+    statuses = asyncio.run(TranslationProviderSet().engine_statuses())
+
+    assert statuses["deepl"]["available"] is False
+    assert statuses["deepl"]["reason"] == "DEEPL_API_KEY is not configured"
+
+
+def test_speechmatics_live_adapter_erases_its_temporary_audio(tmp_path):
+    paths = []
+
+    class FakeSpeechmatics:
+        def status(self):
+            return {"available": True, "configured": True, "reason": None}
+
+        def transcribe(self, path, language):
+            paths.append(path)
+            assert path.exists()
+            assert language == "ar"
+            return {
+                "text": "الحمد لله",
+                "confidence": 0.94,
+            }
+
+    client = SpeechmaticsBatchClient()
+    client.service = FakeSpeechmatics()
+    result = asyncio.run(client.transcribe(b"\0\0" * 1600, "ar-SA"))
+
+    assert result.text == "الحمد لله"
+    assert result.provider == "speechmatics:enhanced"
+    assert paths and not paths[0].exists()
 
 
 @pytest.mark.parametrize(

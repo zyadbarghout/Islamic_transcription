@@ -1,5 +1,18 @@
-export type LiveMode = "local_only";
-export type AsrEngine = "adaptive" | "nemotron" | "whisperkit" | "cohere_arabic";
+export type LiveMode = "local_only" | "cloud_allowed";
+export type AsrEngine =
+  | "adaptive"
+  | "nemotron"
+  | "whisperkit"
+  | "cohere_arabic"
+  | "speechmatics";
+export type TranslationEngine =
+  | "local"
+  | "auto"
+  | "deepl"
+  | "microsoft"
+  | "google"
+  | "libretranslate"
+  | "smartcat";
 export type InputProfile = "line" | "microphone";
 export type CaptureSource = "device" | "video_url";
 
@@ -21,6 +34,7 @@ export interface LiveSession {
   speaker: string;
   mode: LiveMode;
   asr_engine: AsrEngine;
+  translation_engine: TranslationEngine;
   source_locale: string;
   target_locale: TargetLocale;
   target_locales: TargetLocale[];
@@ -292,8 +306,10 @@ export interface Readiness {
   ready: boolean;
   local_asr: {
     available: boolean;
+    configured?: boolean;
     provider: string;
     model: string;
+    reason?: string | null;
   };
   nemotron_asr: {
     available: boolean;
@@ -316,11 +332,25 @@ export interface Readiness {
       sample_seconds?: number;
     };
   };
+  asr_engines: Record<string, {
+    available: boolean;
+    configured?: boolean;
+    provider: string;
+    model: string;
+    reason?: string | null;
+  }>;
   local_translation: {
     available: boolean;
     model: string;
     license_accepted: boolean;
   };
+  translation_engines: Record<string, {
+    available: boolean;
+    configured?: boolean;
+    provider: string;
+    model: string;
+    reason?: string | null;
+  }>;
   references: {
     local_database?: {
       quran_ayahs: number;

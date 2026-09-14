@@ -82,7 +82,8 @@ The optional sermon research suite is documented in
 - A native FluidAudio/Nemotron edge incrementally consumes 560 ms Core ML
   chunks and keeps its decoder cache between chunks. It emits append-only live
   Arabic and flushes cached frames at an acoustic final; it never retranscribes
-  the growing utterance. WhisperKit remains an unloaded recovery adapter.
+  the growing utterance. WhisperKit is an on-demand local alternative and
+  recovery adapter, so it does not add to normal startup time.
 - Verified mode invokes Cohere once per completed semantic unit, through a
   bounded serial scheduler. Fast mode uses Nemotron alone. Major disagreements
   preserve changed-word alternatives; the initial usable translation need not
@@ -170,8 +171,8 @@ report ready. The app uses:
 
 - Nemotron 3.5 multilingual 0.6B: FluidAudio, 560 ms cache-aware Core ML
   streaming with the `ar-AR` prompt, port 50062.
-- WhisperKit: `large-v3-v20240930_626MB`, started only if Nemotron readiness
-  fails or a stored legacy session explicitly requests it, port 50060.
+- WhisperKit: `large-v3-v20240930_626MB`, started on demand when selected or
+  needed for recovery, using CPU+GPU by default on this Mac, port 50060.
 - Hy-MT2: `tencent/Hy-MT2-1.8B-GGUF:Q4_K_M`, `llama.cpp`/Metal, port 8081.
 - FastAPI: one loopback-only process, port 8780.
 - Venue LAN proxy: content-blind system-Python TCP forwarding from HTTP port
@@ -238,12 +239,20 @@ and is eager to transcribe silence.
 Launch-agent templates and log paths are documented in
 [`infra/README.md`](infra/README.md).
 
-## Local-only live runtime
+## Model selection and privacy
 
-The v2 live path has no hosted speech, translation, reference, or caption-relay
-provider. Nemotron and Hy-MT2 bind to loopback; audience delivery goes through
-the venue-LAN proxy. Model and corpus installation can require internet access,
-but a running session makes no cloud inference request.
+Advanced session settings choose transcription and translation independently.
+Nemotron or WhisperKit plus Hy-MT2 keep inference local. Speechmatics can be
+selected for cloud transcription; DeepL, Microsoft Translator, Google
+Translate, LibreTranslate, and Smartcat can be selected for cloud translation.
+Cloud choices stay disabled until their documented environment variables are
+configured and the session explicitly allows cloud APIs. Automatic translation
+prefers Hy-MT2 when it is available. The selected choices can be saved as this
+browser's defaults.
+
+Local engines bind only to loopback and audience delivery goes through the
+venue-LAN proxy. A local-only session makes no cloud inference request. Model
+and corpus installation can still require internet access.
 
 ## Security
 

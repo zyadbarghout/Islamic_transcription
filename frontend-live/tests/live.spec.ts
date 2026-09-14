@@ -2475,3 +2475,33 @@ test("focused studio has no serious accessibility violations", async ({
     ),
   ).toEqual([]);
 });
+
+test("advanced model choices expose provider reasons and persist defaults", async ({
+  page,
+  request,
+}) => {
+  await endActiveSessions(request);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Advanced" }).click();
+
+  const transcription = page.getByLabel("Transcription mode");
+  const translation = page.getByLabel("Translation model");
+  await expect(transcription).toHaveValue("nemotron");
+  await expect(translation).toHaveValue("local");
+  await expect(
+    translation.locator('option[value="deepl"]'),
+  ).toHaveAttribute("disabled", "");
+
+  await translation.selectOption("auto");
+  await page.getByLabel("Processing location").selectOption("local_only");
+  await page.getByRole("button", { name: "Set selected models as default" }).click();
+  await expect(
+    page.getByText("Default models saved on this device", { exact: true }),
+  ).toBeVisible();
+
+  await page.reload();
+  await page.getByRole("button", { name: "Advanced" }).click();
+  await expect(transcription).toHaveValue("nemotron");
+  await expect(translation).toHaveValue("auto");
+  await expect(page.getByLabel("Processing location")).toHaveValue("local_only");
+});

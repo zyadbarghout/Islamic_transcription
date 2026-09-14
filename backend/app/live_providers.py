@@ -11,6 +11,7 @@ import json
 import os
 import re
 import time
+import tempfile
 import unicodedata
 import wave
 from collections import deque
@@ -38,6 +39,8 @@ from .semantic_boundaries import (
     score_boundary,
     typical_pause_seconds,
 )
+from .translation.base import TranslationRequest
+from .translation.router import TranslationRouter
 
 
 TARGET_LANGUAGE_NAMES: dict[TargetLocale, str] = {
@@ -748,11 +751,47 @@ class LocalWhisperKitClient:
                 and str(payload.get("streaming_pcm", "")).lower()
                 in {"1", "true", "yes"}
             )
+        binary = (
+            self.root
+            / "native"
+            / "whisperkit-edge"
+            / ".build"
+            / "release"
+            / "iltp-whisperkit-edge"
+        )
+        configured_model = os.getenv("WHISPERKIT_MODEL_PATH", "").strip()
+        model_path = (
+            Path(configured_model).expanduser()
+            if configured_model
+            else self.root
+            / "models"
+            / "huggingface"
+            / "models"
+            / "argmaxinc"
+            / "whisperkit-coreml"
+            / f"openai_whisper-{self.model}"
+        )
+        configured = bool(
+            available
+            or (
+                binary.is_file()
+                and os.access(binary, os.X_OK)
+                and model_path.is_dir()
+            )
+        )
+        reason = None
+        if not configured:
+            if not binary.is_file() or not os.access(binary, os.X_OK):
+                reason = "WhisperKit runtime is not built"
+            elif not model_path.is_dir():
+                reason = "WhisperKit model is not installed"
         return {
             "available": available,
+            "configured": configured,
             "provider": "whisperkit",
             "model": self.model,
             "url": self.base_url,
+            "reason": reason,
             "circuit_open": circuit_open,
             "request_busy": request_busy,
             "streaming_pcm": self._streaming_available,
@@ -1400,8 +1439,66 @@ class CohereArabicClient:
             self._schedule_recovery()
 
 
+class SpeechmaticsBatchClient:
+    """Use the proven v1 Speechmatics adapter as a v2 cloud finalizer."""
+
+    def __init__(self) -> None:
+        from .asr import speechmatics
+
+        self.service = speechmatics
+        self.model = os.getenv("SPEECHMATICS_MODEL", "enhanced")
+
+    async def status(self) -> dict:
+        status = self.service.status()
+        return {
+            **status,
+            "provider": "speechmatics",
+            "server_available": status.get("available", False),
+        }
+
+    async def transcribe(
+        self,
+        pcm: bytes,
+        locale: str = "ar-SA",
+        prompt: str | None = None,
+    ) -> EngineHypothesis:
+        del prompt
+        if not pcm:
+            raise NoSpeechDetected("Speechmatics received no audio")
+        started = time.perf_counter()
+        wav_bytes = pcm_to_wav(pcm)
+        path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="iltp-speechmatics-live-",
+                suffix=".wav",
+                delete=False,
+            ) as handle:
+                handle.write(wav_bytes)
+                path = Path(handle.name)
+            result = await asyncio.to_thread(
+                self.service.transcribe,
+                path,
+                locale.split("-", 1)[0],
+            )
+        finally:
+            wav_bytes = b""
+            if path is not None:
+                path.unlink(missing_ok=True)
+        text = str(result.get("text") or "").strip()
+        if not text:
+            raise NoSpeechDetected("Speechmatics returned no speech")
+        return EngineHypothesis(
+            text=text,
+            final=True,
+            provider=f"speechmatics:{self.model}",
+            confidence=result.get("confidence"),
+            asr_latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+
 class TranslationProviderSet:
     def __init__(self) -> None:
+        self.cloud_router = TranslationRouter()
         self.local_url = local_sidecar_url(
             os.getenv(
                 "HY_MT_URL",
@@ -1481,6 +1578,82 @@ class TranslationProviderSet:
             "license_acceptance_path": str(self.hy_mt_acceptance_path),
         }
 
+    async def engine_statuses(self) -> dict[str, dict]:
+        """Return fast, side-effect-free availability for every UI choice."""
+        local = await self.local_status()
+        configured = {
+            "deepl": bool(os.getenv("DEEPL_API_KEY")),
+            "microsoft": bool(
+                os.getenv("MICROSOFT_TRANSLATOR_KEY")
+                and os.getenv("MICROSOFT_TRANSLATOR_REGION")
+            ),
+            "google": bool(os.getenv("GOOGLE_TRANSLATE_API_KEY")),
+            "libretranslate": bool(os.getenv("LIBRETRANSLATE_URL")),
+            "smartcat": bool(
+                os.getenv("SMARTCAT_ACCOUNT_ID")
+                and os.getenv("SMARTCAT_API_KEY")
+                and os.getenv("SMARTCAT_PROFILE_ID")
+            ),
+        }
+        reasons = {
+            "deepl": "DEEPL_API_KEY is not configured",
+            "microsoft": "Microsoft Translator key and region are not configured",
+            "google": "GOOGLE_TRANSLATE_API_KEY is not configured",
+            "libretranslate": "LIBRETRANSLATE_URL is not configured",
+            "smartcat": "Smartcat account, API key, and profile are not configured",
+        }
+        engines = {
+            "local": {
+                **local,
+                "configured": local.get("license_accepted", False),
+                "reason": None
+                if local.get("available") and local.get("license_accepted")
+                else "Hy-MT2 is unavailable or its license has not been accepted",
+            }
+        }
+        for name, available in configured.items():
+            engines[name] = {
+                "available": available,
+                "configured": available,
+                "provider": name,
+                "model": name,
+                "reason": None if available else reasons[name],
+            }
+        engines["auto"] = {
+            "available": any(item["available"] for item in engines.values()),
+            "configured": True,
+            "provider": "automatic",
+            "model": "Best available provider",
+            "reason": None,
+        }
+        return engines
+
+    async def engine_ready(self, engine: str, mode: str) -> bool:
+        statuses = await self.engine_statuses()
+        if engine not in {"local", "auto"} and mode != "cloud_allowed":
+            return False
+        if engine == "auto" and mode == "local_only":
+            return bool(statuses["local"]["available"])
+        return bool(statuses.get(engine, {}).get("available"))
+
+    def _resolved_engine(self, session: LiveSession) -> str:
+        requested = session.translation_engine
+        if requested == "auto":
+            if session.mode == "local_only":
+                return "local"
+            request = TranslationRequest(
+                text="availability probe",
+                source_lang="ar",
+                target_lang=session.target_locale,
+                privacy_mode=False,
+            )
+            return self.cloud_router.select_provider(request, "auto")
+        if requested != "local" and session.mode != "cloud_allowed":
+            raise RuntimeError(
+                f"{requested} translation requires Cloud APIs to be allowed"
+            )
+        return requested
+
     def _license_accepted(self) -> bool:
         explicitly_accepted = (
             os.getenv("HY_MT_LICENSE_ACCEPTED", "false").lower() == "true"
@@ -1534,8 +1707,9 @@ class TranslationProviderSet:
         targets = list(dict.fromkeys(session.target_locales))
         if not targets:
             return TranslationBatchResult({}, {}, {}, {})
+        selected_engine = self._resolved_engine(session)
         license_accepted = self._license_accepted()
-        if not license_accepted:
+        if selected_engine == "local" and not license_accepted:
             return TranslationBatchResult(
                 translations={},
                 providers={},
@@ -1624,6 +1798,22 @@ class TranslationProviderSet:
                 locale: TargetLocale,
             ) -> _DirectTranslationResult:
                 locale_text, locale_protected = (locale_sources or {}).get(locale, (text, {}))
+                if selected_engine != "local":
+                    provider = self.cloud_router.providers.get(selected_engine)
+                    if provider is None or not provider.available():
+                        raise RuntimeError(
+                            f"{selected_engine} translation is not configured or reachable"
+                        )
+                    translated = await asyncio.to_thread(
+                        provider.translate,
+                        TranslationRequest(
+                            text=locale_text,
+                            source_lang=session.source_locale.split("-", 1)[0],
+                            target_lang=locale,
+                            privacy_mode=False,
+                        ),
+                    )
+                    return await report_ready(locale, translated, selected_engine)
                 if locale_protected:
                     # Reviewed excerpts are inserted by code, never reproduced
                     # by the model. Other locales may have no reviewed excerpt.
@@ -5054,23 +5244,26 @@ class SpeechProviderFactory:
         whisper_client: LocalWhisperKitClient,
         cohere_client: CohereArabicClient,
         nemotron_client: LocalNemotronClient | None = None,
+        speechmatics_client: SpeechmaticsBatchClient | None = None,
         semantic_completion_probe: Callable[[str], bool] | None = None,
         semantic_continuation_probe: Callable[[str], bool] | None = None,
     ) -> None:
         self.nemotron_client = nemotron_client or LocalNemotronClient()
         self.whisper_client = whisper_client
         self.cohere_client = cohere_client
+        self.speechmatics_client = speechmatics_client or SpeechmaticsBatchClient()
         self.semantic_completion_probe = semantic_completion_probe
         self.semantic_continuation_probe = semantic_continuation_probe
 
     async def create(self, session: LiveSession, callbacks: SpeechSessionCallbacks):
-        nemotron_status, whisper_status, cohere_status = await asyncio.gather(
+        nemotron_status, whisper_status, cohere_status, speechmatics_status = await asyncio.gather(
             self.nemotron_client.status(),
             self.whisper_client.status(),
             self.cohere_client.status(),
+            self.speechmatics_client.status(),
         )
         client = self.whisper_client
-        if session.asr_engine in {"adaptive", "nemotron"}:
+        if session.asr_engine in {"adaptive", "nemotron", "speechmatics"}:
             if nemotron_status["available"]:
                 client = self.nemotron_client
             elif session.asr_engine == "adaptive":
@@ -5099,6 +5292,16 @@ class SpeechProviderFactory:
                 final_client = self.cohere_client
             else:
                 await callbacks.on_degraded("cohere_finalizer:unavailable")
+        elif session.asr_engine == "speechmatics":
+            if session.mode != "cloud_allowed":
+                raise RuntimeError("Speechmatics requires Cloud APIs to be allowed")
+            if speechmatics_status["available"]:
+                final_client = self.speechmatics_client
+            else:
+                raise RuntimeError(
+                    speechmatics_status.get("reason")
+                    or "Speechmatics is not configured"
+                )
         speech_session = AdaptiveLocalSpeechSession(
             session,
             client,

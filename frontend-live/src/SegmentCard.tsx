@@ -1323,6 +1323,8 @@ export function SegmentCard({
       selection.field,
       direction === "previous" ? adjacent.start : selection.start,
       direction === "next" ? adjacent.end : selection.end,
+      undefined,
+      true,
     );
   }
 
@@ -2448,7 +2450,7 @@ export function SegmentCard({
               ×
             </button>
           </header>
-          {selection && moreAlternatives && (
+          {selection && (
             <div className="selection-tools">
               <div className="selection-expander">
                 <button
@@ -2480,6 +2482,7 @@ export function SegmentCard({
               <div className="correction-input-row">
                 <input
                   aria-label={t("Type a replacement")}
+                  autoFocus
                   dir={selection.field === "arabic" ? "rtl" : "ltr"}
                   onChange={(event) => setInlineReplacement(event.target.value)}
                   onKeyDown={(event) => {
@@ -2530,7 +2533,7 @@ export function SegmentCard({
             <p className="suggestion-loading">{t("Finding contextual alternatives…")}</p>
           ) : suggestionResult && suggestionResult.suggestions.length > 0 ? (
             <div className="suggestion-options">
-              {suggestionResult.suggestions.slice(0, moreAlternatives ? undefined : 1).map((suggestion, index) => (
+              {suggestionResult.suggestions.slice(0, moreAlternatives ? undefined : 2).map((suggestion, index) => (
                 <button
                   type="button"
                   disabled={busy}

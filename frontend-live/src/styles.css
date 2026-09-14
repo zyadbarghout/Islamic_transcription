@@ -2435,6 +2435,18 @@ html[lang="ar"] .audience-history > header {
 }
 .advanced-panel .engine-row small,
 .advanced-panel .engine-row > span { color: var(--muted); }
+.advanced-default-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+.advanced-default-actions small {
+  color: var(--green);
+  font-size: 10px;
+  font-weight: 700;
+}
 
 .setup-actions {
   display: flex;

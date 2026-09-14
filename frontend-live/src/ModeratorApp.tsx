@@ -66,6 +66,7 @@ import type {
   Readiness,
   ReviewPolicy,
   TargetLocale,
+  TranslationEngine,
 } from "./types";
 
 interface PipelineIssue {
@@ -80,6 +81,7 @@ interface SetupState {
   speaker: string;
   mode: LiveMode;
   asr_engine: AsrEngine;
+  translation_engine: TranslationEngine;
   input_profile: InputProfile;
   review_policy: ReviewPolicy;
   auto_publish_delay_seconds: number;
@@ -90,20 +92,37 @@ interface SetupState {
   video_url: string;
 }
 
-const initialSetup: SetupState = {
+const modelDefaultsKey = "iltp:model-defaults:v1";
+
+const baseSetup: SetupState = {
   title: "Friday Khutbah",
   speaker: "Imam",
   mode: "local_only",
-  asr_engine: "adaptive",
+  asr_engine: "nemotron",
+  translation_engine: "local",
   input_profile: "line",
   review_policy: "fast_safe_auto",
   auto_publish_delay_seconds: 0,
-  caption_delivery: "verified",
+  caption_delivery: "early",
   target_locales: ["en", "de"],
   phrase_hints: "",
   capture_source: "device",
   video_url: "",
 };
+
+function initialSetup(): SetupState {
+  try {
+    const saved = JSON.parse(localStorage.getItem(modelDefaultsKey) || "{}");
+    return {
+      ...baseSetup,
+      asr_engine: saved.asr_engine ?? baseSetup.asr_engine,
+      translation_engine: saved.translation_engine ?? baseSetup.translation_engine,
+      mode: saved.mode ?? baseSetup.mode,
+    };
+  } catch {
+    return baseSetup;
+  }
+}
 
 interface UnifiedArabicFlowProps {
   listening: boolean;
@@ -252,6 +271,10 @@ const SignalMeter = memo(forwardRef<SignalMeterHandle, { label: string }>(
       <div
         className="meter"
         aria-label={`${label} ${Math.round(peak * 100)}%`}
+        role="meter"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(peak * 100)}
       >
         <span style={{ width: `${Math.min(100, peak * 100)}%` }} />
       </div>
@@ -266,6 +289,7 @@ export function ModeratorApp() {
   const [password, setPassword] = useState("");
   const [readiness, setReadiness] = useState<Readiness | null>(null);
   const [setup, setSetup] = useState(initialSetup);
+  const [defaultsSaved, setDefaultsSaved] = useState(false);
   const [session, setSession] = useState<LiveSession | null>(null);
   const [sessionModelsReady, setSessionModelsReady] = useState(false);
   const [segments, setSegments] = useState<LiveSegment[]>([]);
@@ -399,8 +423,10 @@ export function ModeratorApp() {
         : session?.asr_engine === "nemotron"
           ? t("Fast local")
           : session?.asr_engine === "cohere_arabic"
-            ? t("Legacy accuracy mode")
-            : t("Legacy Whisper mode");
+            ? t("Cohere-assisted")
+            : session?.asr_engine === "speechmatics"
+              ? t("Speechmatics cloud")
+              : t("WhisperKit recovery");
 
   useEffect(() => {
     const resolved = resolveReviewSelection(
@@ -445,9 +471,17 @@ export function ModeratorApp() {
   useEffect(() => {
     async function restoreSession() {
       const sessions = await api<LiveSession[]>("/api/v2/sessions");
-      const candidate = sessions.find(
-        (item) => !["ending", "ended"].includes(item.status),
-      );
+      // Always recover a real live room. A preflight draft is recoverable only
+      // if model selection succeeded; older builds persisted unavailable
+      // drafts and then trapped every reload on an endless warming screen.
+      const candidate =
+        sessions.find((item) => item.status === "live") ??
+        sessions.find(
+          (item) =>
+            item.status === "preflight" &&
+            item.selected_asr !== "unavailable" &&
+            item.selected_translation !== "unavailable",
+        );
       if (!candidate) return;
       const [restored, restoredSegments] = await Promise.all([
         api<LiveSession>(`/api/v2/sessions/${candidate.id}`),
@@ -470,7 +504,6 @@ export function ModeratorApp() {
     void api<Readiness>("/api/v2/health/ready")
       .then((ready) => {
         setReadiness(ready);
-        setSetup((current) => ({ ...current, asr_engine: "adaptive" }));
       })
       .catch(() => undefined);
     void api<{ authentication_enabled: boolean }>("/api/v2/auth/status")
@@ -500,11 +533,11 @@ export function ModeratorApp() {
   }, []);
 
   useEffect(() => {
-    if (
-      readiness?.nemotron_asr?.available &&
-      readiness.local_translation.available &&
-      (setup.asr_engine !== "adaptive" || readiness.cohere_asr.available)
-    ) {
+    const asrReady = Boolean(readiness?.asr_engines?.[setup.asr_engine]?.available);
+    const translationReady = Boolean(
+      readiness?.translation_engines?.[setup.translation_engine]?.available,
+    );
+    if (asrReady && translationReady) {
       return;
     }
     let cancelled = false;
@@ -515,16 +548,16 @@ export function ModeratorApp() {
         })
         .catch(() => undefined);
     };
-    const timer = window.setInterval(refresh, 3_000);
+    const timer = window.setInterval(refresh, 10_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
   }, [
-    readiness?.nemotron_asr?.available,
-    readiness?.cohere_asr.available,
-    readiness?.local_translation.available,
+    readiness?.asr_engines,
+    readiness?.translation_engines,
     setup.asr_engine,
+    setup.translation_engine,
   ]);
 
   useEffect(() => {
@@ -1046,6 +1079,7 @@ export function ModeratorApp() {
           speaker: setup.speaker,
           mode: setup.mode,
           asr_engine: setup.asr_engine,
+          translation_engine: setup.translation_engine,
           source_locale: "ar-SA",
           target_locale: setup.target_locales[0],
           target_locales: setup.target_locales,
@@ -1793,13 +1827,22 @@ export function ModeratorApp() {
                       {t("Transcription mode")}
                       <select
                         value={setup.asr_engine}
-                        onChange={(event) =>
-                          setSetup({ ...setup, asr_engine: event.target.value as AsrEngine })
-                        }
+                        onChange={(event) => {
+                          const asr_engine = event.target.value as AsrEngine;
+                          setDefaultsSaved(false);
+                          setSetup({
+                            ...setup,
+                            asr_engine,
+                            mode: asr_engine === "speechmatics" ? "cloud_allowed" : setup.mode,
+                          });
+                        }}
                       >
                         <option
                           value="adaptive"
-                          disabled={!readiness?.nemotron_asr?.available && !readiness?.local_asr.available}
+                          disabled={
+                            !readiness?.nemotron_asr?.available ||
+                            !(readiness?.cohere_asr.available || readiness?.cohere_asr.configured)
+                          }
                         >
                           {t("Verified")}
                         </option>
@@ -1809,7 +1852,92 @@ export function ModeratorApp() {
                         >
                           {t("Fast local")}
                         </option>
+                        <option
+                          value="whisperkit"
+                          disabled={
+                            !readiness?.local_asr.available &&
+                            !readiness?.local_asr.configured
+                          }
+                        >
+                          {t("WhisperKit recovery")}
+                        </option>
+                        <option
+                          value="cohere_arabic"
+                          disabled={
+                            (!readiness?.local_asr.available &&
+                              !readiness?.local_asr.configured) ||
+                            !(readiness?.cohere_asr.available || readiness?.cohere_asr.configured)
+                          }
+                        >
+                          {t("Cohere-assisted")}
+                        </option>
+                        <option
+                          value="speechmatics"
+                          disabled={!readiness?.asr_engines?.speechmatics?.available}
+                        >
+                          {t("Speechmatics cloud")}
+                          {!readiness?.asr_engines?.speechmatics?.available
+                            ? ` — ${t("not configured")}`
+                            : ""}
+                        </option>
                       </select>
+                      <small>
+                        {setup.asr_engine === "adaptive" && !readiness?.cohere_asr.configured
+                          ? t("Cohere is not installed, so Verified mode cannot start.")
+                          : readiness?.asr_engines?.[setup.asr_engine]?.reason ?? null}
+                      </small>
+                    </label>
+                    <label>
+                      {t("Translation model")}
+                      <select
+                        value={setup.translation_engine}
+                        onChange={(event) => {
+                          const translation_engine = event.target.value as TranslationEngine;
+                          setDefaultsSaved(false);
+                          setSetup({
+                            ...setup,
+                            translation_engine,
+                            mode: translation_engine === "local" ? setup.mode : "cloud_allowed",
+                          });
+                        }}
+                      >
+                        {([
+                          ["local", "Hy-MT2 local"],
+                          ["auto", "Automatic"],
+                          ["deepl", "DeepL API"],
+                          ["microsoft", "Microsoft Translator API"],
+                          ["google", "Google Translate API"],
+                          ["libretranslate", "LibreTranslate API"],
+                          ["smartcat", "Smartcat API"],
+                        ] as [TranslationEngine, string][]).map(([value, label]) => (
+                          <option
+                            key={value}
+                            value={value}
+                            disabled={!readiness?.translation_engines?.[value]?.available}
+                          >
+                            {t(label)}
+                            {!readiness?.translation_engines?.[value]?.available
+                              ? ` — ${t("not configured")}`
+                              : ""}
+                          </option>
+                        ))}
+                      </select>
+                      {readiness?.translation_engines?.[setup.translation_engine]?.reason && (
+                        <small>{readiness.translation_engines[setup.translation_engine].reason}</small>
+                      )}
+                    </label>
+                    <label>
+                      {t("Processing location")}
+                      <select
+                        value={setup.mode}
+                        onChange={(event) =>
+                          setSetup({ ...setup, mode: event.target.value as LiveMode })
+                        }
+                      >
+                        <option value="local_only">{t("Local only")}</option>
+                        <option value="cloud_allowed">{t("Allow selected cloud APIs")}</option>
+                      </select>
+                      <small>{t("Cloud providers receive the audio or text needed for their task.")}</small>
                     </label>
                     <label>
                       {t("Names and terms")}
@@ -1822,6 +1950,23 @@ export function ModeratorApp() {
                         {t("Used for review suggestions only; never inserted into speech.")}
                       </small>
                     </label>
+                  </div>
+                  <div className="advanced-default-actions">
+                    <button
+                      className="button button--quiet"
+                      type="button"
+                      onClick={() => {
+                        localStorage.setItem(modelDefaultsKey, JSON.stringify({
+                          asr_engine: setup.asr_engine,
+                          translation_engine: setup.translation_engine,
+                          mode: setup.mode,
+                        }));
+                        setDefaultsSaved(true);
+                      }}
+                    >
+                      {t("Set selected models as default")}
+                    </button>
+                    {defaultsSaved && <small role="status">{t("Default models saved on this device")}</small>}
                   </div>
                   <div className="readiness-list">
                     <EngineRow
@@ -2234,7 +2379,7 @@ export function ModeratorApp() {
         <StudioDrawer
           description={t("Share captions and connect another moderator device.")}
           onClose={() => setAudienceDrawerOpen(false)}
-          title={t("Outputs")}
+          title={t("Audience & phone access")}
         >
           {session ? (
             <>

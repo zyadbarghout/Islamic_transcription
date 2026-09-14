@@ -8,8 +8,51 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
-LiveMode = Literal["local_only"]
-AsrEngine = Literal["adaptive", "nemotron", "whisperkit", "cohere_arabic"]
+LiveMode = Literal["local_only", "cloud_allowed"]
+AsrEngine = Literal[
+    "adaptive",
+    "nemotron",
+    "whisperkit",
+    "cohere_arabic",
+    "speechmatics",
+]
+TranslationEngine = Literal[
+    "local",
+    "auto",
+    "deepl",
+    "microsoft",
+    "google",
+    "libretranslate",
+    "smartcat",
+]
+
+
+def default_asr_engine() -> AsrEngine:
+    configured = os.getenv("ASR_ENGINE_DEFAULT", "nemotron")
+    if configured in {
+        "adaptive",
+        "nemotron",
+        "whisperkit",
+        "cohere_arabic",
+        "speechmatics",
+    }:
+        return configured  # type: ignore[return-value]
+    return "nemotron"
+
+
+def default_translation_engine() -> TranslationEngine:
+    configured = os.getenv("TRANSLATION_ENGINE_DEFAULT", "local")
+    if configured in {
+        "local",
+        "auto",
+        "deepl",
+        "microsoft",
+        "google",
+        "libretranslate",
+        "smartcat",
+    }:
+        return configured  # type: ignore[return-value]
+    return "local"
 InputProfile = Literal["line", "microphone"]
 ReviewPolicy = Literal["fast_safe_auto", "review_all"]
 TargetLocale = Literal["en", "de"]
@@ -58,7 +101,8 @@ class LiveSessionCreate(BaseModel):
     title: str = Field(min_length=2, max_length=160)
     speaker: str = Field(min_length=2, max_length=120)
     mode: LiveMode = "local_only"
-    asr_engine: AsrEngine = "adaptive"
+    asr_engine: AsrEngine = Field(default_factory=default_asr_engine)
+    translation_engine: TranslationEngine = Field(default_factory=default_translation_engine)
     source_locale: str = Field(default="ar-SA", min_length=2, max_length=16)
     # target_locale remains for v2 clients created before multi-language output.
     target_locale: TargetLocale = "en"
@@ -94,7 +138,8 @@ class LiveSession(BaseModel):
     title: str
     speaker: str
     mode: LiveMode
-    asr_engine: AsrEngine = "adaptive"
+    asr_engine: AsrEngine = "nemotron"
+    translation_engine: TranslationEngine = "local"
     source_locale: str
     target_locale: TargetLocale = "en"
     target_locales: list[TargetLocale] = Field(default_factory=lambda: ["en"])
@@ -541,7 +586,9 @@ class Readiness(BaseModel):
     local_asr: dict[str, Any]
     nemotron_asr: dict[str, Any] = Field(default_factory=dict)
     cohere_asr: dict[str, Any]
+    asr_engines: dict[str, dict[str, Any]] = Field(default_factory=dict)
     local_translation: dict[str, Any]
+    translation_engines: dict[str, dict[str, Any]] = Field(default_factory=dict)
     references: dict[str, Any]
     relay: dict[str, Any]
     warnings: list[str] = Field(default_factory=list)

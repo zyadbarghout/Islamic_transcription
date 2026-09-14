@@ -334,6 +334,12 @@ def list_sessions() -> list[LiveSession]:
 )
 async def create_session(body: LiveSessionCreate) -> LiveSession:
     selected_asr, selected_translation = await live_runtime.select_engines(body)
+    if "unavailable" in {selected_asr, selected_translation}:
+        failures = await live_runtime.selection_failures(body)
+        raise HTTPException(
+            409,
+            "; ".join(failures) or "The selected models are unavailable",
+        )
     session = live_runtime.store.create_session(
         body,
         selected_asr=selected_asr,

@@ -13,8 +13,8 @@ MODEL=${WHISPERKIT_MODEL:-large-v3-v20240930_626MB}
 PORT=${WHISPERKIT_PORT:-50060}
 CACHE_ROOT=${WHISPERKIT_CACHE_ROOT:-"$ROOT/models/huggingface"}
 CACHED_MODEL=${WHISPERKIT_MODEL_PATH:-"$CACHE_ROOT/models/argmaxinc/whisperkit-coreml/openai_whisper-$MODEL"}
-AUDIO_COMPUTE=${WHISPERKIT_AUDIO_COMPUTE_UNITS:-cpuAndNeuralEngine}
-TEXT_COMPUTE=${WHISPERKIT_TEXT_COMPUTE_UNITS:-cpuAndNeuralEngine}
+AUDIO_COMPUTE=${WHISPERKIT_AUDIO_COMPUTE_UNITS:-cpuAndGPU}
+TEXT_COMPUTE=${WHISPERKIT_TEXT_COMPUTE_UNITS:-cpuAndGPU}
 
 if [ ! -x "$BIN" ]; then
   echo "WhisperKit PCM edge is not built. Run scripts/install_edge_runtime.sh first." >&2

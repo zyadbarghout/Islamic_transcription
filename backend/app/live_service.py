@@ -47,6 +47,7 @@ from .live_providers import (
     LocalNemotronClient,
     LocalWhisperKitClient,
     SpeechProviderFactory,
+    SpeechmaticsBatchClient,
     SpeechSessionCallbacks,
     SileroVad,
     TranslationBatchResult,
@@ -345,18 +346,12 @@ def venue_lan_url() -> str | None:
             probe.close()
     except OSError:
         pass
-    try:
-        candidates.extend(
-            item[4][0]
-            for item in socket.getaddrinfo(
-                socket.gethostname(),
-                None,
-                socket.AF_INET,
-                socket.SOCK_STREAM,
-            )
-        )
-    except OSError:
-        pass
+    # Do not resolve the Mac hostname here. ``getaddrinfo(gethostname())`` can
+    # enter mDNS and block indefinitely when the active network/VPN changes.
+    # This helper is reached by the async readiness endpoint, so that one
+    # synchronous lookup used to freeze the only Uvicorn worker. The proxy's
+    # marker and the non-I/O UDP route probe already cover the supported venue
+    # network paths; returning no LAN URL is safer than taking the API down.
     for candidate in dict.fromkeys(candidates):
         try:
             address = ipaddress.ip_address(candidate)
@@ -9527,6 +9522,7 @@ class LiveRuntime:
         self.nemotron_asr = LocalNemotronClient()
         self.local_asr = LocalWhisperKitClient()
         self.cohere_asr = CohereArabicClient()
+        self.speechmatics_asr = SpeechmaticsBatchClient()
         self.translations = TranslationProviderSet()
         self.suggestions = ReviewSuggestionService(
             self.translations,
@@ -9537,6 +9533,7 @@ class LiveRuntime:
             self.local_asr,
             self.cohere_asr,
             nemotron_client=self.nemotron_asr,
+            speechmatics_client=self.speechmatics_asr,
             semantic_completion_probe=references.has_complete_quran_ending,
             semantic_continuation_probe=references.has_likely_quran_continuation,
         )
@@ -9675,7 +9672,18 @@ class LiveRuntime:
                 )
 
     async def prepare_session(self, session: LiveSession) -> None:
-        if session.asr_engine == "adaptive":
+        if session.asr_engine in {"adaptive", "whisperkit", "cohere_arabic"}:
+            whisper_status = await self.local_asr.status()
+            cohere_status = await self.cohere_asr.status()
+            if (
+                session.asr_engine in {"whisperkit", "cohere_arabic"}
+                and not whisper_status.get("configured")
+            ) or (
+                session.asr_engine in {"adaptive", "cohere_arabic"}
+                and not cohere_status.get("configured")
+            ):
+                self._model_warm_states[session.id] = "unavailable"
+                return
             existing = self._model_warm_tasks.get(session.id)
             if existing is None or existing.done():
                 async def warm_until_ready() -> bool:
@@ -9689,9 +9697,17 @@ class LiveRuntime:
                         if current.status == "ended":
                             return False
                         try:
-                            if await self.cohere_asr.warm_for_session(
-                                str(session.id)
-                            ):
+                            whisper_ready = (
+                                await self.local_asr.ensure_recovery_running()
+                                if session.asr_engine in {"whisperkit", "cohere_arabic"}
+                                else True
+                            )
+                            cohere_ready = (
+                                await self.cohere_asr.warm_for_session(str(session.id))
+                                if session.asr_engine in {"adaptive", "cohere_arabic"}
+                                else True
+                            )
+                            if whisper_ready and cohere_ready:
                                 self._model_warm_states[session.id] = "ready"
                                 return True
                         except Exception:
@@ -9705,15 +9721,33 @@ class LiveRuntime:
                 )
 
     async def session_models_ready(self, session: LiveSession) -> bool:
-        nemotron, translation = await asyncio.gather(
+        nemotron, whisperkit, cohere, speechmatics, translation_ready = await asyncio.gather(
             self.nemotron_asr.status(),
-            self.translations.local_status(),
+            self.local_asr.status(),
+            self.cohere_asr.status(),
+            self.speechmatics_asr.status(),
+            self.translations.engine_ready(
+                session.translation_engine,
+                session.mode,
+            ),
         )
-        if not nemotron.get("available") or not (
-            translation.get("available") and translation.get("license_accepted")
-        ):
+        primary_ready = (
+            bool(nemotron.get("available") or whisperkit.get("available"))
+            if session.asr_engine == "adaptive"
+            else bool(nemotron.get("available"))
+            if session.asr_engine in {"nemotron", "speechmatics"}
+            else bool(whisperkit.get("available"))
+        )
+        specialist_ready = (
+            cohere.get("available")
+            if session.asr_engine in {"adaptive", "cohere_arabic"}
+            else speechmatics.get("available")
+            if session.asr_engine == "speechmatics"
+            else True
+        )
+        if not primary_ready or not specialist_ready or not translation_ready:
             return False
-        if session.asr_engine != "adaptive":
+        if session.asr_engine not in {"adaptive", "whisperkit", "cohere_arabic"}:
             return True
         warm_task = self._model_warm_tasks.get(session.id)
         warm_succeeded = False
@@ -9735,36 +9769,39 @@ class LiveRuntime:
                     return False
             except Exception:
                 return False
+        if session.asr_engine == "whisperkit":
+            return bool((await self.local_asr.status()).get("available"))
         return bool((await self.cohere_asr.status()).get("available"))
 
     async def session_preflight(self, session: LiveSession) -> dict[str, Any]:
         ready = await self.session_models_ready(session)
-        nemotron, cohere, translation = await asyncio.gather(
+        nemotron, whisperkit, cohere, speechmatics, translation_engines = await asyncio.gather(
             self.nemotron_asr.status(),
+            self.local_asr.status(),
             self.cohere_asr.status(),
-            self.translations.local_status(),
+            self.speechmatics_asr.status(),
+            self.translations.engine_statuses(),
         )
-        # The warm task can finish between the readiness check and these
-        # service probes. Use the fresh service state immediately instead of
-        # making Go live wait for an otherwise identical polling cycle.
-        ready = ready or bool(
-            nemotron.get("available")
-            and translation.get("available")
-            and translation.get("license_accepted")
-            and (
-                session.asr_engine != "adaptive"
-                or cohere.get("available")
-            )
+        translation = translation_engines.get(session.translation_engine, {})
+        primary = (
+            nemotron
+            if session.asr_engine in {"adaptive", "nemotron", "speechmatics"}
+            else whisperkit
+        )
+        specialist = (
+            cohere
+            if session.asr_engine in {"adaptive", "cohere_arabic"}
+            else speechmatics
+            if session.asr_engine == "speechmatics"
+            else {"available": True}
         )
         if ready:
             state = "ready"
         elif self._model_warm_states.get(session.id) == "retrying":
             state = "retrying"
-        elif (
-            not nemotron.get("available")
-            or not translation.get("available")
-            or not translation.get("license_accepted")
-        ):
+        elif self._model_warm_states.get(session.id) == "warming":
+            state = "warming"
+        elif not primary.get("available") or not translation.get("available"):
             state = "degraded"
         else:
             state = "warming"
@@ -9772,16 +9809,21 @@ class LiveRuntime:
             "ready": ready,
             "state": state,
             "services": {
-                "nemotron": "ready" if nemotron.get("available") else "degraded",
-                "cohere": (
+                "transcription": (
                     "ready"
-                    if cohere.get("available")
+                    if primary.get("available")
+                    else "warming"
+                    if self._model_warm_states.get(session.id) == "warming"
+                    else "degraded"
+                ),
+                "specialist": (
+                    "ready"
+                    if specialist.get("available")
                     else self._model_warm_states.get(session.id, "warming")
                 ),
                 "translation": (
                     "ready"
                     if translation.get("available")
-                    and translation.get("license_accepted")
                     else "degraded"
                 ),
             },
@@ -9793,7 +9835,7 @@ class LiveRuntime:
         if warm_task is not None and not warm_task.done():
             warm_task.cancel()
             await asyncio.gather(warm_task, return_exceptions=True)
-        if session.asr_engine == "adaptive":
+        if session.asr_engine in {"adaptive", "cohere_arabic"}:
             await self.cohere_asr.release_session(str(session.id))
         if not any(
             active.status != "ended"
@@ -9862,40 +9904,114 @@ class LiveRuntime:
             self.store.delete_session(session_id)
 
     async def select_engines(self, body: LiveSessionCreate) -> tuple[str, str]:
-        nemotron_asr, local_asr, cohere_asr = await asyncio.gather(
+        nemotron_asr, local_asr, cohere_asr, speechmatics_asr = await asyncio.gather(
             self.nemotron_asr.status(),
             self.local_asr.status(),
             self.cohere_asr.status(),
+            self.speechmatics_asr.status(),
         )
-        local_translation = await self.translations.local_status()
+        translation_engines = await self.translations.engine_statuses()
         if body.asr_engine == "nemotron" and nemotron_asr["available"]:
             selected_asr = f"nemotron:{self.nemotron_asr.model}"
-        elif body.asr_engine == "adaptive" and nemotron_asr["available"]:
+        elif (
+            body.asr_engine == "adaptive"
+            and nemotron_asr["available"]
+            and cohere_asr.get("configured")
+        ):
             selected_asr = f"nemotron:{self.nemotron_asr.model}:adaptive"
-        elif body.asr_engine == "adaptive" and local_asr["available"]:
+        elif (
+            body.asr_engine == "adaptive"
+            and local_asr["available"]
+            and cohere_asr.get("configured")
+        ):
             selected_asr = f"whisperkit-recovery:{self.local_asr.model}"
-        elif not local_asr["available"]:
-            selected_asr = "unavailable"
-        elif body.asr_engine == "cohere_arabic" and cohere_asr["available"]:
+        elif body.asr_engine == "whisperkit" and (
+            local_asr["available"] or local_asr.get("configured")
+        ):
+            selected_asr = f"whisperkit:{self.local_asr.model}"
+        elif (
+            body.asr_engine == "cohere_arabic"
+            and (local_asr["available"] or local_asr.get("configured"))
+            and cohere_asr.get("configured")
+        ):
             selected_asr = (
                 f"whisperkit:{self.local_asr.model}"
                 f" + cohere-final:{self.cohere_asr.model}"
             )
+        elif body.asr_engine == "speechmatics" and (
+            body.mode == "cloud_allowed"
+            and nemotron_asr["available"]
+            and speechmatics_asr["available"]
+        ):
+            selected_asr = (
+                f"nemotron:{self.nemotron_asr.model}"
+                f" + speechmatics-final:{self.speechmatics_asr.model}"
+            )
         else:
-            selected_asr = f"whisperkit:{self.local_asr.model}"
+            selected_asr = "unavailable"
         return (
             selected_asr,
-            self.translations.provider_name
-            if local_translation["available"] and local_translation["license_accepted"]
+            (
+                self.translations.provider_name
+                if body.translation_engine == "local"
+                else body.translation_engine
+            )
+            if await self.translations.engine_ready(body.translation_engine, body.mode)
             else "unavailable",
         )
 
-    async def readiness(self) -> dict[str, Any]:
-        nemotron_asr, local_asr, cohere_asr, local_translation = await asyncio.gather(
+    async def selection_failures(self, body: LiveSessionCreate) -> list[str]:
+        nemotron, whisperkit, cohere, speechmatics, translations = await asyncio.gather(
             self.nemotron_asr.status(),
             self.local_asr.status(),
             self.cohere_asr.status(),
+            self.speechmatics_asr.status(),
+            self.translations.engine_statuses(),
+        )
+        failures: list[str] = []
+        if body.asr_engine in {"nemotron", "speechmatics"} and not nemotron.get("available"):
+            failures.append("Nemotron streaming ASR is not running")
+        if body.asr_engine == "adaptive" and not (
+            nemotron.get("available") or whisperkit.get("configured")
+        ):
+            failures.append("Neither Nemotron nor WhisperKit ASR is configured")
+        if body.asr_engine in {"whisperkit", "cohere_arabic"} and not whisperkit.get("configured"):
+            failures.append(
+                whisperkit.get("reason") or "WhisperKit ASR is not configured"
+            )
+        if body.asr_engine in {"adaptive", "cohere_arabic"} and not cohere.get("configured"):
+            failures.append(
+                cohere.get("reason")
+                or "Cohere Arabic is not installed or has not passed its device check"
+            )
+        if body.asr_engine == "speechmatics":
+            if body.mode != "cloud_allowed":
+                failures.append("Speechmatics requires Cloud APIs to be allowed")
+            if not speechmatics.get("available"):
+                failures.append(
+                    speechmatics.get("reason")
+                    or "Speechmatics is not configured"
+                )
+        translation = translations.get(body.translation_engine, {})
+        if body.translation_engine not in {"local", "auto"} and body.mode != "cloud_allowed":
+            failures.append(
+                f"{body.translation_engine} translation requires Cloud APIs to be allowed"
+            )
+        if not translation.get("available"):
+            failures.append(
+                translation.get("reason")
+                or f"{body.translation_engine} translation is unavailable"
+            )
+        return list(dict.fromkeys(failures))
+
+    async def readiness(self) -> dict[str, Any]:
+        nemotron_asr, local_asr, cohere_asr, speechmatics_asr, local_translation, translation_engines = await asyncio.gather(
+            self.nemotron_asr.status(),
+            self.local_asr.status(),
+            self.cohere_asr.status(),
+            self.speechmatics_asr.status(),
             self.translations.local_status(),
+            self.translations.engine_statuses(),
         )
         reference_status = await run_in_threadpool(references.status)
         vad = SileroVad()
@@ -9942,7 +10058,26 @@ class LiveRuntime:
             "local_asr": local_asr,
             "nemotron_asr": nemotron_asr,
             "cohere_asr": cohere_asr,
+            "asr_engines": {
+                "nemotron": nemotron_asr,
+                "whisperkit": local_asr,
+                "cohere_arabic": cohere_asr,
+                "adaptive": {
+                    "available": bool(
+                        nemotron_asr.get("available")
+                        and (cohere_asr.get("available") or cohere_asr.get("configured"))
+                    ),
+                    "configured": bool(cohere_asr.get("configured")),
+                    "provider": "nemotron+cohere",
+                    "model": "Verified (Nemotron + Cohere Arabic)",
+                    "reason": None
+                    if cohere_asr.get("configured")
+                    else "Cohere Arabic is not installed or has not passed its device check",
+                },
+                "speechmatics": speechmatics_asr,
+            },
             "local_translation": local_translation,
+            "translation_engines": translation_engines,
             "references": reference_status,
             "relay": relay_status,
             "warnings": warnings,
