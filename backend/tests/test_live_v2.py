@@ -2063,9 +2063,11 @@ def test_stalled_stream_is_replaced_and_unprocessed_audio_is_replayed(tmp_path):
         await speech.start()
         voice = array("h", [1600] * 1600).tobytes()
         await speech.push(voice, 0)
+        # Model a long retained interval at the moment a decoder stalls. A
+        # replacement must not receive the whole interval in one append.
+        speech.buffer.extend(voice * 100)
         speech._stream_progress_at -= speech.stream_stall_seconds + 0.1
-        for seq in range(1, 13):
-            await speech.push(voice, seq)
+        await speech.push(voice, 1)
         assert [item[0] for item in client.stream.starts] == [
             "stream-1",
             "stream-2",
@@ -2077,6 +2079,7 @@ def test_stalled_stream_is_replaced_and_unprocessed_audio_is_replayed(tmp_path):
             if utterance_id == "stream-2"
         )
         assert len(replayed) >= int(1.12 * speech.bytes_per_second)
+        assert len(replayed) <= int(3 * 0.56 * speech.bytes_per_second)
         with pytest.raises(RuntimeError, match="did not resume"):
             await speech._recover_stalled_stream()
         await speech.close()
@@ -3131,6 +3134,57 @@ def test_hybrid_asr_suppresses_optional_whisper_comparison_timeout(tmp_path):
     assert hypothesis.provider == "cohere:test"
     assert failures == []
     assert elapsed < 0.08
+
+
+def test_speechmatics_finalizer_gets_the_full_final_deadline(tmp_path):
+    store = LiveStore(tmp_path / "speechmatics-deadline.sqlite3")
+    session = create_session(store, asr_engine="speechmatics")
+
+    class FastNemotron:
+        async def transcribe(self, _pcm, _locale, _prompt):
+            return EngineHypothesis(
+                text="الحمد لله",
+                final=True,
+                provider="nemotron:test",
+            )
+
+    class DelayedSpeechmatics:
+        async def transcribe(self, _pcm, _locale, _prompt):
+            await asyncio.sleep(0.04)
+            return EngineHypothesis(
+                text="الحمد لله",
+                final=True,
+                provider="speechmatics:test",
+            )
+
+    async def run_session():
+        speech = AdaptiveLocalSpeechSession(
+            session,
+            FastNemotron(),
+            SpeechSessionCallbacks(
+                on_hypothesis=lambda _item: _noop(),
+                on_degraded=lambda _reason: _noop(),
+                on_recovered=lambda _component: _noop(),
+            ),
+            final_client=DelayedSpeechmatics(),
+        )
+        speech.final_comparison_grace_seconds = 0.01
+        speech.final_deadline_seconds = 0.1
+        started = asyncio.get_running_loop().time()
+        hypothesis, failures = await speech._hybrid_final(b"\0\0", None)
+        return hypothesis, failures, asyncio.get_running_loop().time() - started
+
+    async def _noop():
+        return None
+
+    hypothesis, failures, elapsed = asyncio.run(run_session())
+    assert hypothesis is not None
+    assert {candidate.provider for candidate in hypothesis.candidates} == {
+        "nemotron:test",
+        "speechmatics:test",
+    }
+    assert failures == []
+    assert elapsed >= 0.03
 
 
 def test_speech_factory_keeps_whisper_streaming_when_cohere_is_selected(tmp_path):
@@ -6813,6 +6867,23 @@ def test_pipeline_recovery_resolves_one_component_without_hiding_others(
     assert recovered.payload["remaining_reasons"] == ["cohere_finalizer:unavailable"]
 
 
+def test_internal_stream_recovery_does_not_restart_the_outer_engine(tmp_path):
+    store = LiveStore(tmp_path / "stream-recovery-state.sqlite3")
+    session = create_session(store)
+    broker = LiveEventBroker(store)
+    pipeline = LivePipeline(store, broker, FakeTranslations(), FakeRelay())
+    stream = LiveAudioStream(session, pipeline, broker, object())
+
+    async def exercise():
+        await stream._degraded("local_asr_stream:stalled_recovering")
+        assert stream._recovery_requested is False
+        await stream._recovered("local_asr_stream")
+        await stream._degraded("local_asr_stream:RuntimeError")
+        assert stream._recovery_requested is True
+
+    asyncio.run(exercise())
+
+
 def test_edge_restart_reconciles_persisted_asr_degradations(
     monkeypatch,
 ):
@@ -7002,6 +7073,40 @@ def test_complete_bundle_starts_review_window_and_emits_bundle_ready(
     event_types = [event.type for event in store.events_after(session.id, 0)]
     assert event_types.index("translation.ready") < event_types.index(
         "segment.bundle_ready"
+    )
+
+
+def test_final_enrichment_during_session_end_is_held_without_failure(
+    tmp_path,
+    monkeypatch,
+):
+    store = LiveStore(tmp_path / "ending-enrichment.sqlite3")
+    session = create_session(store, target_locales=["en", "de"])
+    broker = LiveEventBroker(store)
+    pipeline = LivePipeline(store, broker, FakeTranslations(), FakeRelay())
+    segment = store.create_segment(
+        LiveSegment(
+            session_id=session.id,
+            arabic_text="المرء على دين خليله",
+            asr_provider="speechmatics:test",
+            confidence=0.95,
+        )
+    )
+    store.set_session_status(session.id, "ending")
+    monkeypatch.setattr(
+        "app.live_service.references.detect_local",
+        lambda text, confidence: [],
+    )
+
+    updated = asyncio.run(pipeline.enrich(segment.id))
+
+    assert updated.stage == "review_required"
+    assert updated.bundle_status == "held"
+    assert updated.translations.keys() == {"en", "de"}
+    assert updated.review_reasons == ["session_ended_before_publication"]
+    assert not any(
+        event.type == "pipeline.degraded"
+        for event in store.events_after(session.id, 0)
     )
 
 

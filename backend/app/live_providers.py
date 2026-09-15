@@ -2931,6 +2931,11 @@ class AdaptiveLocalSpeechSession:
         self.session = session
         self.client = client
         self.final_client = final_client
+        self.finalizer_component = (
+            "speechmatics_finalizer"
+            if session.asr_engine == "speechmatics"
+            else "cohere_finalizer"
+        )
         self.recovery_client = recovery_client
         self.secondary_recovery_client = secondary_recovery_client
         self.callbacks = callbacks
@@ -3068,7 +3073,11 @@ class AdaptiveLocalSpeechSession:
             float(
                 os.getenv(
                     "ASR_FINAL_COMPARISON_GRACE_SECONDS",
-                    "3.0" if session.asr_engine == "adaptive" else "1.4",
+                    "3.0"
+                    if session.asr_engine == "adaptive"
+                    else "8.0"
+                    if session.asr_engine == "speechmatics"
+                    else "1.4",
                 )
             ),
         )
@@ -3258,6 +3267,7 @@ class AdaptiveLocalSpeechSession:
         self._stream_progress_event.set()
         if self._stream_recovering:
             self._stream_recovering = False
+            await self.callbacks.on_recovered("local_asr_stream")
             await self.callbacks.on_recovered("local_asr")
         if self.callbacks.on_capture_progress is not None:
             await self.callbacks.on_capture_progress(
@@ -3329,7 +3339,16 @@ class AdaptiveLocalSpeechSession:
             self._stream_utterance_id = replacement_id
             self._active_utterance_id = replacement_id
             self._stream_recovery_prefixes[replacement_id] = prefix
-            self._stream_sent_bytes = len(self.buffer)
+            # Replay through the same bounded in-flight window as ordinary
+            # capture. Sending an entire 20-90 second retained buffer in one
+            # WebSocket command overwhelms a replacement manager and prevents
+            # it from producing text, which then starts an endless replacement
+            # loop while the outer capture ring fills up.
+            maximum_unacknowledged = int(3 * 0.56 * self.bytes_per_second)
+            replay_through = min(
+                len(self.buffer), replay_start + maximum_unacknowledged
+            )
+            self._stream_sent_bytes = replay_through
             self._stream_processed_bytes = replay_start
             self._stream_replay_start_bytes = replay_start
             self._stream_stable_tokens = []
@@ -3337,7 +3356,7 @@ class AdaptiveLocalSpeechSession:
             if replay_from_start:
                 self._handoff_started_at = self._elapsed_seconds
                 self._handoff_seed_bytes = len(self.buffer)
-            replay = bytes(self.buffer[replay_start:])
+            replay = bytes(self.buffer[replay_start:replay_through])
             if replay:
                 await self._pcm_stream.append(replacement_id, replay)
         except Exception:
@@ -3758,12 +3777,9 @@ class AdaptiveLocalSpeechSession:
             # that accumulated context and created the visible handoff hole.
             # Recover only when decoder progress itself has stopped.
             progress_stalled = bool(
-                (
-                    self._stream_progress_at > 0
-                    and time.monotonic() - self._stream_progress_at
-                    >= self.stream_stall_seconds
-                )
-                or handoff_age >= self.handoff_finalize_seconds
+                self._stream_progress_at > 0
+                and time.monotonic() - self._stream_progress_at
+                >= self.stream_stall_seconds
             ) and bool(
                 self._stream_sent_bytes - self._stream_processed_bytes
                 >= int(1.12 * self.bytes_per_second)
@@ -3787,6 +3803,19 @@ class AdaptiveLocalSpeechSession:
             ((self.last_voice_at or 0.0) - (self.speech_started_at or 0.0))
             * self.bytes_per_second
         ))
+        textless_handoff_endpoint = bool(
+            handoff_no_text_boundary
+            # Give a healthy Arabic decoder enough cache frames to expose its
+            # first stable word. The normal 2.4-second handoff window is too
+            # short for quiet continuation speech; six seconds is still well
+            # below the forced and emergency ownership boundaries.
+            and handoff_age >= max(6.0, self.handoff_finalize_seconds * 2.5)
+            and self._handoff_post_signal_seen
+            and not voiced
+            and silence >= self.target_endpoint_silence_seconds
+            and self._stream_sent_bytes >= len(self.buffer)
+            and self._stream_processed_bytes >= voiced_through_bytes
+        )
         safe_native_pause = not self._stream_mode or (
             not voiced
             and not unstable_tail
@@ -3806,6 +3835,7 @@ class AdaptiveLocalSpeechSession:
             or rolling_boundary
             or emergency_boundary
             or handoff_recovery_finalize
+            or textless_handoff_endpoint
         ):
             if not has_stable_text and silero_signal is False and rms > 0:
                 # A false energy-only start with no decoded speech is room
@@ -4625,10 +4655,10 @@ class AdaptiveLocalSpeechSession:
                 await self.callbacks.on_recovered("local_asr")
             if final and self.final_client is not None:
                 if not any(
-                    failure.startswith("cohere_finalizer:")
+                    failure.startswith(f"{self.finalizer_component}:")
                     for failure in engine_failures
                 ):
-                    await self.callbacks.on_recovered("cohere_finalizer")
+                    await self.callbacks.on_recovered(self.finalizer_component)
                 for failure in engine_failures:
                     await self.callbacks.on_degraded(failure)
             return True
@@ -4806,9 +4836,10 @@ class AdaptiveLocalSpeechSession:
                     prompt,
                 )
             )
+        finalizer_component = self.finalizer_component
         tasks = {
             "local_asr": local_task,
-            "cohere_finalizer": asyncio.create_task(
+            finalizer_component: asyncio.create_task(
                 self.final_client.transcribe(
                     pcm,
                     self.session.source_locale,
@@ -4844,7 +4875,8 @@ class AdaptiveLocalSpeechSession:
             remaining = max(0.0, deadline - loop.time())
             followup_timeout = (
                 min(self.final_comparison_grace_seconds, remaining)
-                if usable_first and self.session.asr_engine != "adaptive"
+                if usable_first
+                and self.session.asr_engine not in {"adaptive", "speechmatics"}
                 else remaining
             )
             if pending and followup_timeout > 0:
@@ -4871,7 +4903,7 @@ class AdaptiveLocalSpeechSession:
                 results[component] = TimeoutError("ASR comparison deadline exceeded")
 
         whisper = results["local_asr"]
-        cohere = results["cohere_finalizer"]
+        finalizer = results[finalizer_component]
         usable = {
             component: result
             for component, result in results.items()
@@ -4886,13 +4918,14 @@ class AdaptiveLocalSpeechSession:
 
         if not usable:
             if all(
-                isinstance(result, NoSpeechDetected) for result in (whisper, cohere)
+                isinstance(result, NoSpeechDetected)
+                for result in (whisper, finalizer)
             ):
                 return None, []
             real_failure = next(
                 (
                     result
-                    for result in (whisper, cohere)
+                    for result in (whisper, finalizer)
                     if isinstance(result, BaseException)
                     and not isinstance(result, NoSpeechDetected)
                     and not (
@@ -4906,13 +4939,13 @@ class AdaptiveLocalSpeechSession:
                 raise real_failure
             raise TimeoutError("Final ASR deadline exceeded")
 
-        selected = usable.get("cohere_finalizer") or usable.get("local_asr")
+        selected = usable.get(finalizer_component) or usable.get("local_asr")
         assert isinstance(selected, EngineHypothesis)
-        # Missing the short comparison grace is not a live-pipeline failure
-        # when Cohere already produced the selected final. WhisperKit may still
-        # be serving healthy partials, and exposing a raw timeout in this case
-        # incorrectly tells the operator that transcription failed.
-        if "cohere_finalizer" in usable:
+        # Missing the comparison grace is not a live-pipeline failure when the
+        # configured finalizer already produced the selected result. The local
+        # engine may still be serving healthy partials, and exposing its raw
+        # timeout in this case incorrectly reports that transcription failed.
+        if finalizer_component in usable:
             failures = [
                 failure
                 for failure in failures
@@ -4923,9 +4956,9 @@ class AdaptiveLocalSpeechSession:
         elif "local_asr" in usable:
             failures = [
                 (
-                    "cohere_finalizer:comparison_timeout"
+                    f"{finalizer_component}:comparison_timeout"
                     if failure.startswith(
-                        "cohere_finalizer:TimeoutError:"
+                        f"{finalizer_component}:TimeoutError:"
                         "ASR comparison deadline exceeded"
                     )
                     else failure
@@ -4935,7 +4968,7 @@ class AdaptiveLocalSpeechSession:
         uncertainty: list[str] = []
         candidate_decision = None
         if isinstance(whisper, EngineHypothesis) and isinstance(
-            cohere, EngineHypothesis
+            finalizer, EngineHypothesis
         ):
             baseline = LiveSegment(
                 session_id=self.session.id,
@@ -4946,14 +4979,14 @@ class AdaptiveLocalSpeechSession:
             )
             candidate_decision = self.asr_selector.choose_candidate(
                 baseline,
-                cohere.text,
+                finalizer.text,
                 risk_score=0.6,
             )
-            selected = cohere if candidate_decision.use_cohere else whisper
+            selected = finalizer if candidate_decision.use_cohere else whisper
             if candidate_decision.hold:
                 uncertainty = self._asr_disagreement_reasons(
                     whisper.text,
-                    cohere.text,
+                    finalizer.text,
                 ) or ["asr_engine_disagreement"]
         candidates = [
             AsrCandidate(
@@ -4962,29 +4995,29 @@ class AdaptiveLocalSpeechSession:
                 latency_ms=result.asr_latency_ms,
                 selected=result is selected,
             )
-            for result in (whisper, cohere)
+            for result in (whisper, finalizer)
             if isinstance(result, EngineHypothesis) and result.text.strip()
         ]
-        selected_is_cohere = selected is cohere
+        selected_is_finalizer = selected is finalizer
         normalized_equal = bool(
             isinstance(whisper, EngineHypothesis)
-            and isinstance(cohere, EngineHypothesis)
+            and isinstance(finalizer, EngineHypothesis)
             and self._normalized_tokens(whisper.text)
-            == self._normalized_tokens(cohere.text)
+            == self._normalized_tokens(finalizer.text)
         )
         verification_status = (
             "review_required"
             if uncertainty
             else "confirmed"
-            if selected_is_cohere and normalized_equal
+            if selected_is_finalizer and normalized_equal
             else "replaced"
-            if selected_is_cohere and isinstance(whisper, EngineHypothesis)
+            if selected_is_finalizer and isinstance(whisper, EngineHypothesis)
             else "confirmed"
-            if selected_is_cohere
+            if selected_is_finalizer
             else "timed_out"
         )
         verified_tokens = selected.stable_tokens
-        if selected_is_cohere and isinstance(whisper, EngineHypothesis):
+        if selected_is_finalizer and isinstance(whisper, EngineHypothesis):
             verified_tokens = self._retime_verified_tokens(
                 whisper,
                 selected.text,

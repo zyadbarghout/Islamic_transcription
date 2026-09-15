@@ -88,6 +88,8 @@ const messages: Record<Exclude<UiLanguage, "en">, Record<string, string>> = {
     "Accuracy check retrying · audience output held": "جارٍ إعادة فحص الدقة · تم تعليق نص الجمهور",
     "Accuracy check took longer than expected · Nemotron result remains active": "استغرق فحص الدقة وقتًا أطول من المتوقع · سيستمر نص Nemotron",
     "Accuracy check was incomplete · Nemotron result remains active": "لم يكتمل فحص الدقة · سيستمر نص Nemotron",
+    "Speechmatics final transcription took longer than expected · Nemotron result remains active": "استغرق التفريغ النهائي عبر Speechmatics وقتًا أطول من المتوقع · سيستمر نص Nemotron",
+    "Speechmatics final transcription is retrying · Nemotron result remains active": "تجري إعادة محاولة التفريغ النهائي عبر Speechmatics · سيستمر نص Nemotron",
     "Local transcription is recovering · incoming audio is still buffered": "يتعافى محرك التفريغ المحلي · ما زال الصوت الوارد محفوظًا مؤقتًا",
     "Final transcription is delayed · incoming audio is still buffered": "تأخر التفريغ النهائي · ما زال الصوت الوارد محفوظًا مؤقتًا",
     "Audio processing fell behind · part of the audio was not transcribed": "تأخرت معالجة الصوت · لم يُفرَّغ جزء من الصوت",
@@ -672,6 +674,8 @@ const messages: Record<Exclude<UiLanguage, "en">, Record<string, string>> = {
     "Accuracy check retrying · audience output held": "Genauigkeitsprüfung wird wiederholt · Publikumsausgabe angehalten",
     "Accuracy check took longer than expected · Nemotron result remains active": "Die Genauigkeitsprüfung dauert länger · der Nemotron-Text bleibt aktiv",
     "Accuracy check was incomplete · Nemotron result remains active": "Genauigkeitsprüfung unvollständig · der Nemotron-Text bleibt aktiv",
+    "Speechmatics final transcription took longer than expected · Nemotron result remains active": "Die finale Speechmatics-Transkription dauert länger als erwartet · der Nemotron-Text bleibt aktiv",
+    "Speechmatics final transcription is retrying · Nemotron result remains active": "Die finale Speechmatics-Transkription wird wiederholt · der Nemotron-Text bleibt aktiv",
     "Local transcription is recovering · incoming audio is still buffered": "Die lokale Transkription wird wiederhergestellt · eingehendes Audio bleibt gepuffert",
     "Final transcription is delayed · incoming audio is still buffered": "Die finale Transkription ist verzögert · eingehendes Audio bleibt gepuffert",
     "Audio processing fell behind · part of the audio was not transcribed": "Die Audioverarbeitung ist zurückgefallen · ein Teil wurde nicht transkribiert",
@@ -1284,11 +1288,17 @@ export function translateRuntimeText(
   if (reason === "cohere_finalizer:comparison_timeout") {
     return t("Accuracy check took longer than expected · Nemotron result remains active");
   }
+  if (reason === "speechmatics_finalizer:comparison_timeout") {
+    return t("Speechmatics final transcription took longer than expected · Nemotron result remains active");
+  }
   if (reason.includes("IncompleteVerification")) {
     return t("Accuracy check was incomplete · Nemotron result remains active");
   }
   if (reason.startsWith("cohere_finalizer:")) {
     return t("Accuracy specialist retrying · audience output held");
+  }
+  if (reason.startsWith("speechmatics_finalizer:")) {
+    return t("Speechmatics final transcription is retrying · Nemotron result remains active");
   }
   if (
     reason.startsWith("local_asr:") &&

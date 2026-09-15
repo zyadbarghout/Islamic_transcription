@@ -6536,8 +6536,16 @@ class LivePipeline:
             has_all_translations = all(
                 bool(translations.get(locale)) for locale in session.target_locales
             )
+            session_is_ending = session.status in {"ending", "ended"}
+            if session_is_ending and has_all_translations and not review_reasons:
+                # Stop/End fences audience publication before the final audio
+                # tail is enriched. Persist that completed tail as a held
+                # caption instead of calling the publication path (which must
+                # reject ending sessions) and misreporting a RuntimeError.
+                review_reasons.append("session_ended_before_publication")
             ready_for_automatic_publication = (
                 not preserve_publication
+                and not session_is_ending
                 and session.review_policy == "fast_safe_auto"
                 and has_all_translations
                 and not review_reasons
@@ -8583,7 +8591,10 @@ class LiveAudioStream:
         # failures cannot remain visible after the local engine is healthy.
         await self._recovered("local_asr", force=True)
         if getattr(self.engine, "final_client", None) is not None:
-            await self._recovered("cohere_finalizer", force=True)
+            await self._recovered(
+                getattr(self.engine, "finalizer_component", "cohere_finalizer"),
+                force=True,
+            )
 
     async def push(
         self,
@@ -9433,7 +9444,10 @@ class LiveAudioStream:
         fatal_asr_failure = (
             reason.startswith("asr_final:")
             or reason.startswith("asr_final_queue:drain_timeout")
-            or reason.startswith("local_asr_stream:")
+            or (
+                reason.startswith("local_asr_stream:")
+                and reason != "local_asr_stream:stalled_recovering"
+            )
             or reason.startswith("local_asr_empty_final:")
             or reason.startswith("local_asr_overlap_only_final:unresolved")
             or reason.startswith("speech_engine:")
