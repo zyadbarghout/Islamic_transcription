@@ -2,12 +2,6 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-if [ -f "$ROOT/.env" ]; then
-  set -a
-  # shellcheck disable=SC1091
-  . "$ROOT/.env"
-  set +a
-fi
 BIN="$ROOT/native/whisperkit-edge/.build/release/iltp-whisperkit-edge"
 MODEL=${WHISPERKIT_MODEL:-large-v3-v20240930_626MB}
 PORT=${WHISPERKIT_PORT:-50060}

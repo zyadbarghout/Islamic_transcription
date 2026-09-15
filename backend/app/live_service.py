@@ -9629,11 +9629,15 @@ class LiveRuntime:
             self.cohere_asr.status(),
         )
         for session in active_sessions:
-            if session.asr_engine == "adaptive":
+            if session.status == "live" and session.asr_engine in {
+                "adaptive",
+                "whisperkit",
+                "cohere_arabic",
+            }:
                 # A restarted API no longer owns the previous session lease.
-                # Re-establish it in the background. Waiting through the full
-                # model-load timeout here delayed API/WebSocket recovery and
-                # allowed the browser's reconnect audio ring to grow.
+                # Re-establish live leases in the background. Preflight rooms
+                # are warmed only when their preflight endpoint is used; old
+                # drafts must not load multi-gigabyte models during startup.
                 await self.prepare_session(session)
                 cohere_status = await self.cohere_asr.status()
             await self.pipeline.flush_semantic_units(session.id)

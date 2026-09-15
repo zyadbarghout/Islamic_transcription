@@ -150,7 +150,10 @@ def transcribe_with_evidence(
         model._to_mono(audio, sample_rate=sample_rate),
         dtype=np.float32,
     )
-    windows, metadata = model._prepare_segments(waveform)
+    # The pinned MLX backend accepts a batch of waveforms. Passing the
+    # one-dimensional waveform directly makes it iterate over scalar samples
+    # and then fail while reading ``shape[0]``.
+    windows, metadata = model._prepare_segments([waveform])
     if not windows or len(windows) != len(metadata):
         raise RuntimeError("Cohere did not prepare the full verification interval")
     longest = max(float(item["end"]) - float(item["start"]) for item in metadata)

@@ -889,36 +889,35 @@ class LocalWhisperKitClient:
         prompt: str | None,
     ) -> EngineHypothesis:
         started = time.perf_counter()
-        wav_bytes = pcm_to_wav(pcm)
-        data = {
-            "model": self.model,
-            "language": locale.split("-", 1)[0],
-            "response_format": "json",
-            "temperature": "0",
-        }
-        if prompt:
-            data["prompt"] = prompt[:800]
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(
-                    f"{self.base_url}/v1/audio/transcriptions",
-                    data=data,
-                    files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
-                )
-                response.raise_for_status()
-                payload = response.json()
-        finally:
-            wav_bytes = b""
-        text = str(payload.get("text") or "").strip()
-        if is_non_speech_transcript(text):
-            raise NoSpeechDetected("WhisperKit returned an empty transcript")
-        return EngineHypothesis(
-            text=text,
-            final=True,
-            provider=f"whisperkit:{self.model}",
-            confidence=None,
-            asr_latency_ms=int((time.perf_counter() - started) * 1000),
+        stream = await WhisperKitPCMStream.open(
+            self.stream_url,
+            f"whisperkit:{self.model}",
         )
+        utterance_id: str | None = None
+
+        async def ignore_partial(
+            _utterance_id: str,
+            _hypothesis: EngineHypothesis,
+            _stable_text: str,
+        ) -> None:
+            return None
+
+        try:
+            utterance_id = await stream.start_utterance(
+                locale=locale,
+                prompt=prompt,
+                on_partial=ignore_partial,
+                started_at=0.0,
+            )
+            for offset in range(0, len(pcm), 32_000):
+                await stream.append(utterance_id, pcm[offset : offset + 32_000])
+            result = await stream.finalize(utterance_id, timeout=self.timeout)
+            result.asr_latency_ms = int((time.perf_counter() - started) * 1000)
+            return result
+        finally:
+            if utterance_id is not None:
+                await stream.discard(utterance_id)
+            await stream.close()
 
     def _request_finished(self, task: asyncio.Task) -> None:
         if task.cancelled():
@@ -1538,6 +1537,7 @@ class TranslationProviderSet:
         # older captions ahead of newer ones while allowing English and German
         # for that caption to decode concurrently on their dedicated slots.
         self._translation_batch_lock = asyncio.Lock()
+        self._libre_status_cache: tuple[float, bool] | None = None
         root = Path(__file__).resolve().parents[2]
         configured_acceptance_path = Path(
             os.getenv(
@@ -1602,6 +1602,32 @@ class TranslationProviderSet:
             "libretranslate": "LIBRETRANSLATE_URL is not configured",
             "smartcat": "Smartcat account, API key, and profile are not configured",
         }
+        available = dict(configured)
+        if configured["libretranslate"]:
+            cached = self._libre_status_cache
+            if cached is not None and time.monotonic() - cached[0] < 15:
+                available["libretranslate"] = cached[1]
+            else:
+                reachable = False
+                try:
+                    base_url = os.environ["LIBRETRANSLATE_URL"].strip().rstrip("/")
+                    async with httpx.AsyncClient(timeout=0.5) as client:
+                        response = await client.get(f"{base_url}/languages")
+                    languages = response.json() if response.status_code < 500 else []
+                    reachable = isinstance(languages, list) and any(
+                        isinstance(item, dict)
+                        and item.get("code") == "ar"
+                        and "en" in item.get("targets", [])
+                        for item in languages
+                    )
+                except Exception:
+                    reachable = False
+                self._libre_status_cache = (time.monotonic(), reachable)
+                available["libretranslate"] = reachable
+            if not available["libretranslate"]:
+                reasons["libretranslate"] = (
+                    "The configured LibreTranslate endpoint is not reachable"
+                )
         engines = {
             "local": {
                 **local,
@@ -1611,13 +1637,13 @@ class TranslationProviderSet:
                 else "Hy-MT2 is unavailable or its license has not been accepted",
             }
         }
-        for name, available in configured.items():
+        for name, is_configured in configured.items():
             engines[name] = {
-                "available": available,
-                "configured": available,
+                "available": available[name],
+                "configured": is_configured,
                 "provider": name,
                 "model": name,
-                "reason": None if available else reasons[name],
+                "reason": None if available[name] else reasons[name],
             }
         engines["auto"] = {
             "available": any(item["available"] for item in engines.values()),
@@ -3258,9 +3284,15 @@ class AdaptiveLocalSpeechSession:
     ) -> None:
         """Replace a decoder stream without dropping accepted capture audio."""
 
+        if self._stream_recovering:
+            # The replacement stream has itself failed to acknowledge replay.
+            # Escalate to LiveAudioStream so it can replace the entire client
+            # connection and then switch to WhisperKit if Nemotron stalls
+            # again. Returning silently here leaves the ingest worker blocked
+            # forever while its bounded queue eventually drops live audio.
+            raise RuntimeError("Replacement ASR stream did not resume")
         if (
-            self._stream_recovering
-            or self._pcm_stream is None
+            self._pcm_stream is None
             or self._stream_utterance_id is None
             or self.speech_started_at is None
         ):

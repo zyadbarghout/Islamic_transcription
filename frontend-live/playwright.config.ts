@@ -13,7 +13,7 @@ export default defineConfig({
   },
   webServer: {
     command:
-      "npm run build && env PYTHONPATH=../backend LIVE_DB_PATH=../data/playwright-live.sqlite VENUE_LAN_URL=http://127.0.0.1:8781 ../.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8781",
+      "npm run build && env PYTHONPATH=../backend LIVE_DB_PATH=../data/playwright-live.sqlite VENUE_LAN_URL=http://127.0.0.1:8781 DEEPL_API_KEY= ../.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8781",
     url: "http://127.0.0.1:8781/api/v2/health/live",
     timeout: 120_000,
     reuseExistingServer: false,

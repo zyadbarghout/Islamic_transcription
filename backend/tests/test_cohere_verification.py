@@ -20,6 +20,24 @@ class Model:
         return ["الجملة الأولى", "الجملة الثانية"], self.counts, 2
 
 
+class BatchCheckingModel(Model):
+    def _prepare_segments(self, audio):
+        assert isinstance(audio, list)
+        assert len(audio) == 1
+        assert audio[0].ndim == 1
+        return super()._prepare_segments(audio)
+
+
+def test_prepares_a_single_waveform_as_a_batch():
+    result = module.transcribe_with_evidence(
+        BatchCheckingModel([10, 10]),
+        [0] * 50,
+        language="ar",
+        sample_rate=1,
+    )
+    assert result["text"] == "الجملة الأولى الجملة الثانية"
+
+
 def test_one_truncated_window_is_detected_without_a_tokens_attribute():
     result = module.transcribe_with_evidence(Model([546, 12]), [0] * 50, language="ar", sample_rate=1)
     assert result["truncated"]

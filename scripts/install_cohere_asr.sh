@@ -6,29 +6,14 @@ SOURCE="$ROOT/models/mlx-audio"
 RUNTIME="$ROOT/models/cohere-asr-runtime"
 MODEL=${COHERE_ASR_MODEL:-CohereLabs/cohere-transcribe-arabic-07-2026}
 MLX_AUDIO_VERSION=${MLX_AUDIO_VERSION:-d28d68c6ac4e28f7d2d66007f640b06cf3fd8ceb}
-SAVED_HF_TOKEN_PATH=$(
-  uv run --project "$ROOT" python - <<'PY'
-from huggingface_hub.constants import HF_TOKEN_PATH
-
-print(HF_TOKEN_PATH)
-PY
-)
+SAVED_HF_TOKEN_PATH=${HF_TOKEN_PATH:-"${HF_HOME:-$HOME/.cache/huggingface}/token"}
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
   echo "Cohere Arabic MLX requires an Apple-silicon Mac." >&2
   exit 1
 fi
 
-if ! uv run --project "$ROOT" python - "$MODEL" <<'PY'
-import sys
-from huggingface_hub import hf_hub_download
-
-try:
-    hf_hub_download(sys.argv[1], "config.json")
-except Exception as exc:
-    print(f"Model access is not available: {type(exc).__name__}", file=sys.stderr)
-    raise SystemExit(1)
-PY
+if ! hf download "$MODEL" config.json --quiet >/dev/null
 then
   echo >&2
   echo "Accept Cohere's Hugging Face access form while signed into the" >&2
@@ -53,7 +38,9 @@ uv pip install --python "$RUNTIME/bin/python" \
   "uvicorn[standard]==0.34.2"
 
 export HF_TOKEN_PATH=${HF_TOKEN_PATH:-"$SAVED_HF_TOKEN_PATH"}
-export HF_HOME=${HF_HOME:-"$ROOT/models/huggingface"}
+# Keep Hugging Face's standard per-user cache so every branch reuses the same
+# multi-gigabyte model weights. A caller can still isolate the cache with
+# HF_HOME when that is explicitly required.
 # The model repository currently exposes one Xet pointer that older/newer
 # hf-xet combinations can misparse. Standard authenticated HTTP downloads are
 # slower but deterministic and resume from the same cache.

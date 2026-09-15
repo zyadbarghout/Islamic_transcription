@@ -763,6 +763,19 @@ def test_translation_engine_status_has_actionable_missing_key_reason(monkeypatch
     assert statuses["deepl"]["reason"] == "DEEPL_API_KEY is not configured"
 
 
+def test_libretranslate_status_rejects_an_unreachable_configured_endpoint(
+    monkeypatch,
+):
+    monkeypatch.setenv("LIBRETRANSLATE_URL", "http://127.0.0.1:9")
+    statuses = asyncio.run(TranslationProviderSet().engine_statuses())
+
+    assert statuses["libretranslate"]["configured"] is True
+    assert statuses["libretranslate"]["available"] is False
+    assert statuses["libretranslate"]["reason"] == (
+        "The configured LibreTranslate endpoint is not reachable"
+    )
+
+
 def test_speechmatics_live_adapter_erases_its_temporary_audio(tmp_path):
     paths = []
 
@@ -1271,6 +1284,55 @@ def test_whisperkit_client_never_submits_overlapping_sidecar_requests(
 
     asyncio.run(exercise())
     assert calls == [1, 2]
+
+
+def test_whisperkit_batch_recovery_uses_the_native_pcm_stream(monkeypatch):
+    client = LocalWhisperKitClient()
+
+    class FakeStream:
+        def __init__(self):
+            self.audio = []
+            self.discarded = []
+            self.closed = False
+
+        async def start_utterance(self, **options):
+            assert options["locale"] == "ar-SA"
+            assert options["prompt"] == "context"
+            return "utterance"
+
+        async def append(self, utterance_id, pcm):
+            assert utterance_id == "utterance"
+            self.audio.append(pcm)
+
+        async def finalize(self, utterance_id, *, timeout):
+            assert utterance_id == "utterance"
+            assert timeout == client.timeout
+            return EngineHypothesis(
+                text="الحمد لله",
+                final=True,
+                provider="whisperkit:test",
+            )
+
+        async def discard(self, utterance_id):
+            self.discarded.append(utterance_id)
+
+        async def close(self):
+            self.closed = True
+
+    stream = FakeStream()
+
+    async def open_stream(*_args, **_kwargs):
+        return stream
+
+    monkeypatch.setattr(WhisperKitPCMStream, "open", open_stream)
+    pcm = b"\0\0" * 20_000
+    result = asyncio.run(client._transcribe_once(pcm, "ar-SA", "context"))
+
+    assert result.text == "الحمد لله"
+    assert b"".join(stream.audio) == pcm
+    assert len(stream.audio) == 2
+    assert stream.discarded == ["utterance"]
+    assert stream.closed
 
 
 def test_whisperkit_no_speech_does_not_open_recovery_circuit(monkeypatch):
@@ -2015,6 +2077,8 @@ def test_stalled_stream_is_replaced_and_unprocessed_audio_is_replayed(tmp_path):
             if utterance_id == "stream-2"
         )
         assert len(replayed) >= int(1.12 * speech.bytes_per_second)
+        with pytest.raises(RuntimeError, match="did not resume"):
+            await speech._recover_stalled_stream()
         await speech.close()
 
     async def _append(items, item):
@@ -6777,6 +6841,32 @@ def test_edge_restart_reconciles_persisted_asr_degradations(
         "cohere_finalizer",
     ]
     assert recovered[-1].payload["remaining_reasons"] == []
+
+
+def test_edge_restart_does_not_warm_models_for_stale_preflight_rooms(
+    monkeypatch,
+):
+    stale = create_session(live_runtime.store, asr_engine="adaptive")
+    active = create_session(live_runtime.store, asr_engine="adaptive")
+    live_runtime.store.set_session_status(active.id, "live")
+    prepared = []
+
+    class ReadyClient:
+        async def status(self):
+            return {"available": True}
+
+    async def prepare(session):
+        prepared.append(session.id)
+
+    monkeypatch.setattr(live_runtime, "nemotron_asr", ReadyClient())
+    monkeypatch.setattr(live_runtime, "local_asr", ReadyClient())
+    monkeypatch.setattr(live_runtime, "cohere_asr", ReadyClient())
+    monkeypatch.setattr(live_runtime, "prepare_session", prepare)
+
+    asyncio.run(live_runtime.reconcile_pipeline_state())
+
+    assert stale.status == "preflight"
+    assert prepared == [active.id]
 
 
 def test_translation_language_can_be_cancelled_without_discarding_ready_language(
