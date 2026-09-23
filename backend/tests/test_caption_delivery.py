@@ -198,6 +198,31 @@ def test_checkpoint_final_retires_covered_partial_from_prior_manager(tmp_path):
     pipeline.clear_session_transient(session.id)
 
 
+def test_standby_partial_rebinds_cumulative_text_before_final(tmp_path):
+    from app.live_service import LivePipeline
+    store, session, broker, _ = setup_store(tmp_path, asr_engine="adaptive")
+    pipeline = LivePipeline(store, broker, None, None)
+    opening = "إن الحمد لله نحمده ونستعينه ونستغفره ونعوذ بالله من شرور أنفسنا"
+    pipeline._save_partial_draft_locked(session.id, EngineHypothesis(
+        text=opening, stable_text=opening, final=False, provider="nemotron",
+        utterance_id="primary", start_seconds=0, end_seconds=29,
+    ))
+    draft = pipeline._save_partial_draft_locked(session.id, EngineHypothesis(
+        text=opening, stable_text=opening, final=False, provider="nemotron",
+        utterance_id="standby", start_seconds=27, end_seconds=29.2,
+    ))
+    assert draft is not None
+    assert list(draft.active_utterances) == ["standby"]
+    assert pipeline._draft_display_text(draft) == opening
+    assert pipeline._active_utterance_ranges[session.id]["standby"][0] == 0
+    stale = pipeline._save_partial_draft_locked(session.id, EngineHypothesis(
+        text=opening, stable_text=opening, final=False, provider="nemotron",
+        utterance_id="primary", start_seconds=0, end_seconds=29.5,
+    ))
+    assert stale is not None and list(stale.active_utterances) == ["standby"]
+    pipeline.clear_session_transient(session.id)
+
+
 def test_rebase_keeps_only_unresolved_corrections():
     old = "قال أحمد إن الخبر صحيح اليوم"
     candidate = AsrCandidate(text="قال محمد إن الخبر سليم اليوم", provider="cohere", selected=False)

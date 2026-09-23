@@ -62,6 +62,7 @@ import type {
   LiveMode,
   LiveSegment,
   LiveSession,
+  MediaClockAnchor,
   MediaSourceInfo,
   Readiness,
   ReviewPolicy,
@@ -93,6 +94,15 @@ interface SetupState {
 }
 
 const modelDefaultsKey = "iltp:model-defaults:v1";
+const videoSourceKey = (sessionId: string) => `iltp:video-source:${sessionId}`;
+
+function rememberVideoSource(sessionId: string, source: MediaSourceInfo) {
+  try {
+    sessionStorage.setItem(videoSourceKey(sessionId), JSON.stringify(source));
+  } catch {
+    // Storage can be unavailable in a restricted browser; playback still works.
+  }
+}
 
 const baseSetup: SetupState = {
   title: "Friday Khutbah",
@@ -349,6 +359,7 @@ export function ModeratorApp() {
     inFlight: false,
     resume: false,
     resuming: false,
+    operatorPaused: false,
     attempts: 0,
     startedAt: 0,
     generation: 0,
@@ -498,6 +509,34 @@ export function ModeratorApp() {
         api<LiveSegment[]>(`/api/v2/sessions/${candidate.id}/segments`),
       ]);
       setSession(restored);
+      try {
+        const saved = sessionStorage.getItem(videoSourceKey(restored.id));
+        const anchors = await api<MediaClockAnchor[]>(
+          `/api/v2/sessions/${restored.id}/sync`,
+        ).catch(() => []);
+        const latestVideo = [...anchors].reverse().find(
+          (anchor) => anchor.kind === "video" && anchor.source_id.startsWith("video:"),
+        );
+        if (saved || latestVideo) {
+          const persisted = saved ? JSON.parse(saved) as MediaSourceInfo : null;
+          const sourceId = latestVideo?.source_id.slice("video:".length) ?? persisted?.id;
+          if (sourceId) {
+            setMediaSource(persisted ?? {
+              id: sourceId,
+              title: restored.title,
+              duration_seconds: null,
+              uploader: null,
+              webpage_url: "",
+              extractor: null,
+              content_url: `/api/v2/media-sources/${sourceId}/content`,
+            });
+            setMediaResumeAt(latestVideo?.media_seconds ?? 0);
+            setMediaPosition(latestVideo?.media_seconds ?? 0);
+          }
+        }
+      } catch {
+        // Session restoration still succeeds if video metadata is unavailable.
+      }
       setSessionModelsReady(false);
       setSegments(restoredSegments);
       setSourcePresentations(hydrateSourcePresentations(restoredSegments));
@@ -1105,10 +1144,14 @@ export function ModeratorApp() {
       });
       setSession(created);
       setMediaSource(resolvedMedia);
+      if (resolvedMedia) {
+        rememberVideoSource(created.id, resolvedMedia);
+      }
       setMediaFailed(false);
       videoRecovery.current.resume = false;
       videoRecovery.current.inFlight = false;
       videoRecovery.current.attempts = 0;
+      videoRecovery.current.operatorPaused = false;
       videoRecovery.current.generation += 1;
       setMediaResumeAt(0);
       setMediaPosition(0);
@@ -1137,8 +1180,9 @@ export function ModeratorApp() {
     shouldContinue?: () => boolean,
   ): Promise<boolean> {
     if (!session) return false;
+    videoRecovery.current.operatorPaused = false;
     setError("");
-    setBusy(true);
+    if (!shouldContinue) setBusy(true);
     try {
       const started = await api<LiveSession>(
         `/api/v2/sessions/${session.id}/start`,
@@ -1167,13 +1211,27 @@ export function ModeratorApp() {
             return false;
           }
           capture.current = videoCapture;
-          await player.play();
+          let playTimer = 0;
+          try {
+            await Promise.race([
+              player.play(),
+              new Promise<never>((_, reject) => {
+                playTimer = window.setTimeout(
+                  () => reject(new Error("Video playback did not start. Press Resume live to retry.")),
+                  12_000,
+                );
+              }),
+            ]);
+          } finally {
+            window.clearTimeout(playTimer);
+          }
           if (shouldContinue && !shouldContinue()) {
             await videoCapture.stop();
             if (capture.current === videoCapture) capture.current = null;
             return false;
           }
         } catch (caught) {
+          player.pause();
           await videoCapture?.stop();
           if (capture.current === videoCapture) capture.current = null;
           if (shouldContinue && !shouldContinue()) return false;
@@ -1219,7 +1277,7 @@ export function ModeratorApp() {
       }
       return false;
     } finally {
-      setBusy(false);
+      if (!shouldContinue) setBusy(false);
     }
   }
 
@@ -1228,11 +1286,14 @@ export function ModeratorApp() {
     setBusy(true);
     setError("");
     try {
+      const webpageUrl = mediaSource.webpage_url || setup.video_url.trim();
+      if (!webpageUrl) throw new Error("Paste the video URL to reload playback");
       const next = await api<MediaSourceInfo>("/api/v2/media-sources", {
-        method: "POST", body: JSON.stringify({ url: mediaSource.webpage_url }),
+        method: "POST", body: JSON.stringify({ url: webpageUrl }),
       });
       setMediaResumeAt(mediaPosition);
       setMediaSource(next);
+      if (session) rememberVideoSource(session.id, next);
       setMediaFailed(false);
       setMediaPlayerGeneration((current) => current + 1);
     } catch (caught) {
@@ -1243,7 +1304,8 @@ export function ModeratorApp() {
   }
 
   async function recoverVideoPlayback() {
-    if (!mediaSource || !session || !listening || videoRecovery.current.inFlight) return;
+    if (!mediaSource || !session || !listening || videoRecovery.current.inFlight
+        || videoRecovery.current.operatorPaused) return;
     const recovery = videoRecovery.current;
     if (recovery.attempts >= 3) {
       setListening(false);
@@ -1256,7 +1318,7 @@ export function ModeratorApp() {
     recovery.inFlight = true;
     recovery.resume = true;
     recovery.resuming = false;
-    recovery.startedAt = performance.now();
+    recovery.startedAt = 0;
     const generation = ++recovery.generation;
     const player = videoElement.current;
     const position = player?.currentTime ?? mediaPosition;
@@ -1264,31 +1326,34 @@ export function ModeratorApp() {
     try {
       await capture.current?.stop();
       if (generation !== recovery.generation) return;
+      recovery.startedAt = performance.now();
       capture.current = null;
       player?.pause();
-      let next: MediaSourceInfo | null = null;
-      for (let attempt = 0; attempt < 3 && recovery.resume; attempt += 1) {
-        try {
-          next = await api<MediaSourceInfo>("/api/v2/media-sources", {
+      // The proxy can refresh a signed stream behind the existing source ID.
+      // Remount that source first; extraction is needed only if it no longer
+      // loads. This keeps the common recovery under a browser load cycle.
+      let next = mediaSource;
+      if (recovery.attempts > 1) {
+        if (!mediaSource.webpage_url) {
+          recovery.attempts = 3;
+          throw new Error("Paste the video URL to reload playback");
+        }
+        next = await api<MediaSourceInfo>("/api/v2/media-sources", {
             method: "POST",
             body: JSON.stringify({ url: mediaSource.webpage_url }),
-          });
-          if (generation !== recovery.generation) return;
-          break;
-        } catch (caught) {
-          if (generation !== recovery.generation) return;
-          if (attempt === 2) throw caught;
-          await new Promise((resolve) => window.setTimeout(resolve, 1000 * (attempt + 1)));
-        }
+        });
       }
       if (generation !== recovery.generation) return;
-      if (!recovery.resume || !next) {
+      if (!recovery.resume) {
         recovery.inFlight = false;
         return;
       }
       setMediaResumeAt(position);
       setMediaPosition(position);
-      setMediaSource(next);
+      if (next.id !== mediaSource.id) {
+        setMediaSource(next);
+        rememberVideoSource(session.id, next);
+      }
       setMediaFailed(false);
       setMediaPlayerGeneration((current) => current + 1);
     } catch (caught) {
@@ -1296,6 +1361,10 @@ export function ModeratorApp() {
       recovery.inFlight = false;
       recovery.resume = false;
       recovery.resuming = false;
+      if (recovery.attempts < 3 && !recovery.operatorPaused) {
+        window.setTimeout(() => void recoverVideoPlayback(), 1000 * recovery.attempts);
+        return;
+      }
       setListening(false);
       setMediaFailed(true);
       setPipelineState("Video playback needs attention");
@@ -1310,10 +1379,13 @@ export function ModeratorApp() {
     const generation = recovery.generation;
     try {
       const resumed = await beginListening(false, player, () =>
-        recovery.resume && recovery.generation === generation,
+        recovery.resume && !recovery.operatorPaused && recovery.generation === generation,
       );
       if (generation !== recovery.generation) return;
-      if (!resumed) setListening(false);
+      if (!resumed) {
+        setListening(false);
+        setPipelineState("Video paused");
+      }
       else recovery.attempts = 0;
     } finally {
       if (generation === recovery.generation) {
@@ -1330,7 +1402,8 @@ export function ModeratorApp() {
       const player = videoElement.current;
       const recovery = videoRecovery.current;
       if (recovery.inFlight) {
-        if (performance.now() - recovery.startedAt > 60_000) {
+        if (recovery.startedAt > 0
+            && performance.now() - recovery.startedAt > (recovery.attempts === 1 ? 20_000 : 60_000)) {
           recovery.inFlight = false;
           recovery.resume = false;
           recovery.resuming = false;
@@ -1355,21 +1428,31 @@ export function ModeratorApp() {
   async function toggleListening() {
     if (!session) return;
     if (listening) {
+      videoRecovery.current.operatorPaused = true;
       videoRecovery.current.resume = false;
       videoRecovery.current.generation += 1;
       videoRecovery.current.inFlight = false;
       videoRecovery.current.resuming = false;
       const resumeAt = videoElement.current?.currentTime;
       videoElement.current?.pause();
-      await capture.current?.stop();
+      const stoppingCapture = capture.current;
       capture.current = null;
+      setListening(false);
+      setResolvingBoundary(false);
+      setPipelineState("Pausing");
+      setBusy(true);
+      try {
+        await stoppingCapture?.stop();
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : "Could not finish the audio tail");
+      } finally {
+        setBusy(false);
+      }
       if (typeof resumeAt === "number" && Number.isFinite(resumeAt)) {
         setMediaResumeAt(resumeAt);
         setMediaPosition(resumeAt);
         setMediaPlayerGeneration((current) => current + 1);
       }
-      setListening(false);
-      setResolvingBoundary(false);
       setPipelineState("Paused");
       return;
     }
@@ -1377,15 +1460,21 @@ export function ModeratorApp() {
   }
 
   async function handleVideoEnded() {
+    videoRecovery.current.operatorPaused = true;
     videoRecovery.current.resume = false;
     videoRecovery.current.generation += 1;
-    if (!listening || !capture.current) return;
+    if (!listening) return;
+    const endingCapture = capture.current;
+    capture.current = null;
+    setListening(false);
+    setResolvingBoundary(false);
+    if (!endingCapture) {
+      setPipelineState("Video finished");
+      return;
+    }
     setBusy(true);
     try {
-      await capture.current.stop();
-      capture.current = null;
-      setListening(false);
-      setResolvingBoundary(false);
+      await endingCapture.stop();
       setMediaResumeAt(0);
       setMediaPosition(0);
       setMediaPlayerGeneration((current) => current + 1);
@@ -1408,6 +1497,7 @@ export function ModeratorApp() {
     }
     setBusy(true);
     try {
+      videoRecovery.current.operatorPaused = true;
       videoRecovery.current.resume = false;
       videoRecovery.current.generation += 1;
       videoElement.current?.pause();
@@ -1661,7 +1751,7 @@ export function ModeratorApp() {
             className={`button button--live ${
               listening ? "is-live" : ""
             }`}
-            disabled={busy || (!listening && !sessionModelsReady)}
+            disabled={!listening && (busy || !sessionModelsReady)}
             onClick={toggleListening}
             type="button"
           >
@@ -2264,6 +2354,7 @@ export function ModeratorApp() {
                     }
                   }}
                   onSeeked={(event) => {
+                    if (event.currentTarget !== videoElement.current) return;
                     if (videoRecovery.current.inFlight) {
                       void resumeRecoveredVideo(event.currentTarget);
                     }
@@ -2271,7 +2362,9 @@ export function ModeratorApp() {
                   onTimeUpdate={(event) =>
                     setMediaPosition(event.currentTarget.currentTime)
                   }
-                  onError={() => {
+                  onError={(event) => {
+                    if (event.currentTarget !== videoElement.current) return;
+                    if (videoRecovery.current.operatorPaused) return;
                     if (videoRecovery.current.inFlight) {
                       videoRecovery.current.inFlight = false;
                       videoRecovery.current.resume = false;
@@ -2292,9 +2385,20 @@ export function ModeratorApp() {
                   src={mediaSource.content_url}
                 />
                 {mediaFailed && !listening && (
-                  <button type="button" disabled={busy} onClick={() => void reloadVideo()}>
-                    {t("Reload video")}
-                  </button>
+                  <div className="video-test-player__recovery">
+                    {!mediaSource.webpage_url && (
+                      <input
+                        aria-label={t("Video URL")}
+                        onChange={(event) => setSetup((current) => ({ ...current, video_url: event.target.value }))}
+                        placeholder={t("Paste video URL")}
+                        type="url"
+                        value={setup.video_url}
+                      />
+                    )}
+                    <button type="button" disabled={busy} onClick={() => void reloadVideo()}>
+                      {t("Reload video")}
+                    </button>
+                  </div>
                 )}
                 <div className="video-test-player__scrubber">
                   <input

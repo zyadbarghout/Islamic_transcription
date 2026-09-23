@@ -300,7 +300,12 @@ class MediaSourceRegistry:
             for name in ("range", "if-range", "if-none-match", "if-modified-since"):
                 if value := request.headers.get(name):
                     headers[name] = value
-            if request.method == "GET":
+            # Some signed YouTube endpoints reject HEAD even while byte-range
+            # GET works. Probe one byte and return its metadata as HEAD.
+            method = "GET" if request.method == "HEAD" else request.method
+            if request.method == "HEAD":
+                headers["range"] = "bytes=0-0"
+            elif request.method == "GET":
                 headers["range"] = _bounded_video_range(
                     request.headers.get("range"), source.total_bytes,
                 )
@@ -308,7 +313,7 @@ class MediaSourceRegistry:
             for _ in range(6):
                 await asyncio.to_thread(_validate_public_network_url, url)
                 upstream = await client.send(
-                    client.build_request(request.method, url, headers=headers),
+                    client.build_request(method, url, headers=headers),
                     stream=True,
                 )
                 if not upstream.is_redirect:
@@ -355,6 +360,18 @@ class MediaSourceRegistry:
             }
         }
         response_headers["Cache-Control"] = "no-store"
+        status_code = upstream.status_code
+        if request.method == "HEAD":
+            match = re.fullmatch(
+                r"bytes \d+-\d+/(\d+)",
+                upstream.headers.get("content-range", ""),
+            )
+            response_headers.pop("content-range", None)
+            if match:
+                response_headers["content-length"] = match[1]
+            else:
+                response_headers.pop("content-length", None)
+            status_code = 200
 
         async def body():
             try:
@@ -367,7 +384,7 @@ class MediaSourceRegistry:
 
         return StreamingResponse(
             body(),
-            status_code=upstream.status_code,
+            status_code=status_code,
             headers=response_headers,
             media_type=upstream.headers.get("content-type"),
         )

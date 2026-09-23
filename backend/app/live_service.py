@@ -1136,9 +1136,45 @@ class LivePipeline:
                 end_seconds=hypothesis.end_seconds,
             )
         previous_revision = current.active_revisions.get(utterance_id, -1)
-        stable = self._uncommitted_text(stable, current.committed_prefixes.get(utterance_id, ""))
+        committed_prefixes = dict(current.committed_prefixes)
+        stable = self._uncommitted_text(stable, committed_prefixes.get(utterance_id, ""))
         if hypothesis.stream_revision < previous_revision:
             return current
+        active = dict(current.active_utterances)
+        active_revisions = dict(current.active_revisions)
+        existing_range = self._active_utterance_ranges[session_id].get(utterance_id)
+        inherited_start = min(
+            hypothesis.start_seconds,
+            existing_range[0] if existing_range else hypothesis.start_seconds,
+        )
+        if utterance_id not in active:
+            new_words = normalize_arabic(stable).split()
+            if len(new_words) >= 8:
+                for old_id, old_text in list(active.items()):
+                    old_range = self._active_utterance_ranges[session_id].get(old_id)
+                    old_words = normalize_arabic(old_text).split()
+                    if (not old_range or len(old_words) < 8
+                            or committed_prefixes.get(old_id)
+                            or not old_range[0] - 0.2 <= hypothesis.start_seconds <= old_range[1] + 2.0):
+                        continue
+                    blocks = [block for block in SequenceMatcher(
+                        None, old_words, new_words, autojunk=False
+                    ).get_matching_blocks() if block.size]
+                    matched = sum(block.size for block in blocks)
+                    if (not blocks or blocks[0].a > 1 or blocks[0].b > 1
+                            or matched / min(len(old_words), len(new_words)) < 0.85):
+                        continue
+                    # The standby decoder replayed the previous manager's
+                    # cumulative hypothesis under a new ID. Rebind its one
+                    # visual owner now; waiting for the final causes a full
+                    # duplicate to flash in the live draft.
+                    if len(old_words) > len(normalize_arabic(stable).split()):
+                        stable = old_text
+                    inherited_start = min(inherited_start, old_range[0])
+                    active.pop(old_id, None)
+                    active_revisions.pop(old_id, None)
+                    self._active_utterance_ranges[session_id].pop(old_id, None)
+                    self._retired_utterances[session_id].add(old_id)
         previous = current.active_utterances.get(utterance_id, "")
         if previous and stable.startswith(previous):
             chosen = stable
@@ -1152,19 +1188,18 @@ class LivePipeline:
             )
         else:
             chosen = stable
-        active = dict(current.active_utterances)
         active[utterance_id] = chosen
-        active_revisions = dict(current.active_revisions)
         active_revisions[utterance_id] = hypothesis.stream_revision
         self._active_utterance_ranges[session_id][utterance_id] = (
-            hypothesis.start_seconds,
-            hypothesis.end_seconds,
+            inherited_start,
+            max(hypothesis.end_seconds, existing_range[1] if existing_range else 0),
         )
         tokens = self._stable_token_ledgers[session_id]
         updated = current.model_copy(
             update={
                 "active_utterances": active,
                 "active_revisions": active_revisions,
+                "committed_prefixes": committed_prefixes,
                 "stable_tokens": tokens,
                 "end_seconds": max(current.end_seconds, hypothesis.end_seconds),
             }

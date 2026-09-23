@@ -526,7 +526,34 @@ async function startNodeAudioCapture({
       });
     }
   };
-  await context.resume();
+  let resumeTimer = 0;
+  try {
+    await Promise.race([
+      context.resume(),
+      new Promise<never>((_, reject) => {
+        resumeTimer = window.setTimeout(
+          () => reject(new Error("Audio playback did not resume")),
+          8_000,
+        );
+      }),
+    ]);
+  } catch {
+    // Browsers may leave AudioContext.resume() pending until a new gesture.
+    // Release the lease instead of trapping the studio in a busy state.
+    stopped = true;
+    window.clearTimeout(reconnectTimer);
+    worklet.port.onmessage = null;
+    source.disconnect();
+    worklet.disconnect();
+    mute.disconnect();
+    cleanup();
+    if (socket.readyState === WebSocket.OPEN) socket.send("stop");
+    socket.close();
+    await context.close().catch(() => undefined);
+    throw new Error("Browser blocked automatic audio restart. Press Resume live to continue.");
+  } finally {
+    window.clearTimeout(resumeTimer);
+  }
 
   return {
     sessionSeconds: () => (sampleOrigin + capturedSamples) / 16000,

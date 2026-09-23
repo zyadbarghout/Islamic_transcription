@@ -170,3 +170,38 @@ def test_video_proxy_refreshes_expired_signed_stream(monkeypatch):
         assert len(extracts) == 1
         assert registry._sources[source_id].stream_url.endswith("/refreshed")
     asyncio.run(run())
+
+
+def test_video_head_uses_byte_probe_for_signed_streams(monkeypatch):
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    import httpx
+    from fastapi import Request
+    from app.media_sources import ResolvedMediaSource
+
+    async def run():
+        registry = MediaSourceRegistry()
+        source_id = uuid4()
+        registry._sources[source_id] = ResolvedMediaSource(
+            source_id, "Test", 10, None, "https://video.example/1", "test",
+            "https://media.example/video.mp4", {}, datetime.now(timezone.utc),
+        )
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ])
+        def respond(request):
+            assert request.method == "GET"
+            assert request.headers["range"] == "bytes=0-0"
+            return httpx.Response(206, headers={
+                "content-range": "bytes 0-0/1200", "content-type": "video/mp4",
+            }, stream=httpx.ByteStream(b"a"))
+        original = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
+        response = await registry.proxy(source_id, Request({
+            "type": "http", "method": "HEAD", "headers": [],
+        }))
+        assert response.status_code == 200
+        assert response.headers["content-length"] == "1200"
+        assert "content-range" not in response.headers
+        assert b"".join([chunk async for chunk in response.body_iterator]) == b""
+    asyncio.run(run())
