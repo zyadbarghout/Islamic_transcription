@@ -6,7 +6,7 @@ import re
 import shutil
 import socket
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from pathlib import Path
@@ -85,6 +85,7 @@ class ResolvedMediaSource:
     http_headers: dict[str, str]
     created_at: datetime
     total_bytes: int | None = None
+    refresh_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     def public(self) -> MediaSourceInfo:
         return MediaSourceInfo(
@@ -265,24 +266,44 @@ class MediaSourceRegistry:
         async with self._lock:
             self._sources.pop(source_id, None)
 
+    async def _refresh_stream(self, source: ResolvedMediaSource, stale_url: str) -> None:
+        # A source ID is stable for the player, while YouTube's signed stream
+        # URL is not. Share a single refresh across concurrent range requests.
+        async with source.refresh_lock:
+            if source.stream_url != stale_url:
+                return
+            await asyncio.to_thread(_validate_public_network_url, source.webpage_url)
+            info = await asyncio.wait_for(
+                asyncio.to_thread(self._extract_sync, source.webpage_url),
+                timeout=45,
+            )
+            stream_url, headers = self._stream_details(info)
+            await asyncio.to_thread(_validate_public_network_url, stream_url)
+            source.stream_url = stream_url
+            source.http_headers = headers
+            source.total_bytes = int(info["filesize"]) if info.get("filesize") else None
+            source.created_at = datetime.now(timezone.utc)
+
     async def proxy(self, source_id: UUID, request: Request) -> StreamingResponse:
         try:
             source = await self.source(source_id)
         except KeyError as exc:
             raise HTTPException(404, "Video source expired; load the URL again") from exc
 
-        headers = dict(source.http_headers)
-        for name in ("range", "if-range", "if-none-match", "if-modified-since"):
-            if value := request.headers.get(name):
-                headers[name] = value
-        if request.method == "GET":
-            headers["range"] = _bounded_video_range(request.headers.get("range"), source.total_bytes)
         # A dead upstream must not leave the player waiting forever. The read
         # guard is inactivity-based, not a limit on the video's duration.
         client = httpx.AsyncClient(
             follow_redirects=False, timeout=httpx.Timeout(30.0, connect=12.0),
         )
-        try:
+        async def open_stream() -> httpx.Response:
+            headers = dict(source.http_headers)
+            for name in ("range", "if-range", "if-none-match", "if-modified-since"):
+                if value := request.headers.get(name):
+                    headers[name] = value
+            if request.method == "GET":
+                headers["range"] = _bounded_video_range(
+                    request.headers.get("range"), source.total_bytes,
+                )
             url = source.stream_url
             for _ in range(6):
                 await asyncio.to_thread(_validate_public_network_url, url)
@@ -291,24 +312,34 @@ class MediaSourceRegistry:
                     stream=True,
                 )
                 if not upstream.is_redirect:
-                    break
+                    return upstream
                 location = upstream.headers.get("location")
                 await upstream.aclose()
                 if not location:
                     raise ValueError("Missing video redirect target")
                 url = str(upstream.url.join(location))
+            raise ValueError("Too many video redirects")
+
+        try:
+            stale_url = source.stream_url
+            try:
+                upstream = await open_stream()
+            except httpx.HTTPError:
+                await self._refresh_stream(source, stale_url)
+                upstream = await open_stream()
             else:
-                raise ValueError("Too many video redirects")
-        except Exception:
+                if upstream.status_code in {401, 403, 404, 410}:
+                    await upstream.aclose()
+                    await self._refresh_stream(source, stale_url)
+                    upstream = await open_stream()
+            if upstream.status_code >= 400:
+                await upstream.aclose()
+                raise HTTPException(502, "The remote video stream is unavailable")
+        except Exception as exc:
             await client.aclose()
-            raise HTTPException(502, "The remote video stream could not be opened")
-        if upstream.status_code >= 400:
-            await upstream.aclose()
-            await client.aclose()
-            raise HTTPException(
-                502,
-                "The remote video link expired; load the URL again",
-            )
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(502, "The remote video stream could not be opened") from exc
 
         response_headers = {
             name: value

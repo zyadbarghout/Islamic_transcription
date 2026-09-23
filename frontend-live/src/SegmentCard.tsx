@@ -2237,8 +2237,8 @@ export function SegmentCard({
                       <small className="translation-draft-label">
                         {t("Check this translation")}
                       </small>
-                    ) : output ? (
-                      <small role="status" title={t("Holding stops future updates; text already broadcast remains visible.")}>{t("On air")}{segment.bundle_status === "preparing" ? ` · ${t("Updating")}` : ""}</small>
+                    ) : output && segment.bundle_status === "preparing" ? (
+                      <small role="status">{t("Updating")}</small>
                     ) : text && segment.bundle_status === "preparing" ? (
                       <small role="status">{t("Updating")}</small>
                     ) : correctionToolsAvailable && !segment.published && text ? (

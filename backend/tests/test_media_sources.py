@@ -133,3 +133,40 @@ def test_video_proxy_preserves_range_and_rejects_private_redirect(monkeypatch):
         assert error.value.status_code == 502
         assert len(seen) == 2  # private redirect was never requested
     asyncio.run(run())
+
+
+def test_video_proxy_refreshes_expired_signed_stream(monkeypatch):
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    import httpx
+    from fastapi import Request
+    from app.media_sources import ResolvedMediaSource
+
+    async def run():
+        registry = MediaSourceRegistry()
+        source_id = uuid4()
+        registry._sources[source_id] = ResolvedMediaSource(
+            source_id, "Test", 10, None, "https://video.example/1", "test",
+            "https://media.example/expired", {}, datetime.now(timezone.utc),
+        )
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ])
+        extracts = []
+        def extract(_url):
+            extracts.append(1)
+            return {"url": "https://media.example/refreshed", "http_headers": {}}
+        monkeypatch.setattr(registry, "_extract_sync", extract)
+        def respond(request):
+            if "expired" in str(request.url):
+                return httpx.Response(403)
+            return httpx.Response(206, headers={"content-range": "bytes 0-2/12"}, stream=httpx.ByteStream(b"abc"))
+        original = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
+        request = Request({"type": "http", "method": "GET", "headers": [(b"range", b"bytes=0-2")]})
+        response = await registry.proxy(source_id, request)
+        assert response.status_code == 206
+        assert b"".join([chunk async for chunk in response.body_iterator]) == b"abc"
+        assert len(extracts) == 1
+        assert registry._sources[source_id].stream_url.endswith("/refreshed")
+    asyncio.run(run())

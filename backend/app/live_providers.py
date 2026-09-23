@@ -4271,6 +4271,26 @@ class AdaptiveLocalSpeechSession:
                         job.end,
                     )
                     delivered = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # One failed final must not terminate the ordered worker and
+                # strand every later accepted interval in its queue.
+                try:
+                    await self.callbacks.on_degraded(
+                        f"asr_final_worker:{type(exc).__name__}"
+                    )
+                    await self._emit_audio_gap(
+                        "asr_final_worker_failure",
+                        len(job.pcm),
+                        job.start,
+                        job.end,
+                    )
+                    delivered = True
+                except Exception:
+                    # Keep the capture ring unacknowledged for replay if even
+                    # the gap accounting callback is unavailable.
+                    pass
             finally:
                 self._final_queued_bytes = max(
                     0,
@@ -4287,7 +4307,10 @@ class AdaptiveLocalSpeechSession:
                         # safely age it out or replay it during recovery.
                         pass
                 if not self._final_queue.full():
-                    await self.callbacks.on_recovered("asr_final_queue")
+                    try:
+                        await self.callbacks.on_recovered("asr_final_queue")
+                    except Exception:
+                        pass
 
     async def _stop_final_worker(self) -> None:
         task = self._final_worker_task

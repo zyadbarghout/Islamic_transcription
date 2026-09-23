@@ -527,6 +527,11 @@ class LivePipeline:
             lambda: deque(maxlen=48)
         )
         self._stable_token_ledgers: dict[UUID, list[StableAsrToken]] = defaultdict(list)
+        # Checkpoint handoffs may assign the final a new utterance ID. Track
+        # each live partial's audio interval so that finalization can retire
+        # the older manager's hypothesis for the same accepted PCM.
+        self._active_utterance_ranges: dict[UUID, dict[str, tuple[float, float]]] = defaultdict(dict)
+        self._retired_utterances: dict[UUID, set[str]] = defaultdict(set)
         # A forced active-speech handoff can end with a decoder word-piece that
         # only the overlapping manager can complete. It remains transient and
         # may not authorize a semantic caption or appear as a clipped word.
@@ -973,7 +978,7 @@ class LivePipeline:
             text,
             confidence,
             deadline_seconds,
-            allow_internal_gap_recovery=False,
+            allow_internal_gap_recovery=allow_internal_gap_recovery,
             internal_gap_after_token=internal_gap_after_token,
         )
         with self._reference_cache_lock:
@@ -1117,6 +1122,8 @@ class LivePipeline:
             return self.store.live_draft(session_id)
         current = self.store.live_draft(session_id)
         utterance_id = hypothesis.utterance_id or "legacy-active"
+        if utterance_id in self._retired_utterances[session_id]:
+            return self.store.live_draft(session_id)
         if current is None:
             current = LiveDraft(
                 session_id=session_id,
@@ -1149,6 +1156,10 @@ class LivePipeline:
         active[utterance_id] = chosen
         active_revisions = dict(current.active_revisions)
         active_revisions[utterance_id] = hypothesis.stream_revision
+        self._active_utterance_ranges[session_id][utterance_id] = (
+            hypothesis.start_seconds,
+            hypothesis.end_seconds,
+        )
         tokens = self._stable_token_ledgers[session_id]
         updated = current.model_copy(
             update={
@@ -1202,9 +1213,37 @@ class LivePipeline:
             text = self._trim_timed_single_word_replay(projection, text, hypothesis)
         active = dict(current.active_utterances)
         active_revisions = dict(current.active_revisions)
-        if hypothesis.utterance_id:
-            active.pop(hypothesis.utterance_id, None)
-            active_revisions.pop(hypothesis.utterance_id, None)
+        retired = {hypothesis.utterance_id} if hypothesis.utterance_id else set()
+        final_tokens = normalize_arabic(text).split()
+        for active_id, active_text in active.items():
+            if active_id in retired or not active_text.strip():
+                continue
+            interval = self._active_utterance_ranges[session_id].get(active_id)
+            if interval is None or not (
+                hypothesis.start_seconds - 0.15 <= interval[0]
+                and interval[1] <= hypothesis.end_seconds + 0.15
+            ):
+                continue
+            live_tokens = normalize_arabic(active_text).split()
+            if not live_tokens or not final_tokens:
+                continue
+            blocks = [
+                block for block in SequenceMatcher(
+                    None, live_tokens, final_tokens, autojunk=False
+                ).get_matching_blocks() if block.size
+            ]
+            matched = sum(block.size for block in blocks)
+            # A covered interval alone is insufficient: the standby manager
+            # can already hold words just beyond the verification frontier.
+            if (matched / len(live_tokens) >= 0.80
+                    and max((block.a + block.size for block in blocks), default=0)
+                    >= len(live_tokens) - 1):
+                retired.add(active_id)
+        for active_id in retired:
+            active.pop(active_id, None)
+            active_revisions.pop(active_id, None)
+            self._active_utterance_ranges[session_id].pop(active_id, None)
+        self._retired_utterances[session_id].update(retired)
         candidates_by_provider = {
             candidate.provider: candidate for candidate in current.asr_candidates
         }
@@ -1275,7 +1314,7 @@ class LivePipeline:
                 "checkpoint_verifications": checkpoint_records,
                 "active_utterances": active,
                 "active_revisions": active_revisions,
-                "committed_prefixes": {key: value for key, value in current.committed_prefixes.items() if key != hypothesis.utterance_id},
+                "committed_prefixes": {key: value for key, value in current.committed_prefixes.items() if key not in retired},
                 "stable_tokens": self._stable_token_ledgers[session_id],
                 "asr_provider": (
                     current.asr_provider
@@ -1859,7 +1898,8 @@ class LivePipeline:
         active_revisions = dict(draft.active_revisions)
         committed_prefixes = dict(draft.committed_prefixes)
         if early:
-            remaining_to_claim = max(0, split_index - len(draft.finalized_text.split()))
+            finalized_words = draft.finalized_text.split()
+            remaining_to_claim = max(0, split_index - len(finalized_words))
             for utterance_id, live_text in active.items():
                 live_words = live_text.split()
                 claim = min(remaining_to_claim, len(live_words))
@@ -1869,9 +1909,12 @@ class LivePipeline:
                     )))
                     active[utterance_id] = " ".join(live_words[claim:])
                     remaining_to_claim -= claim
-            suffix = " ".join(draft.finalized_text.split()[split_index:])
+            # `suffix` above includes the active words. They must live in
+            # active_utterances only, otherwise the acoustic final appends
+            # them for a second time.
+            suffix = " ".join(finalized_words[min(split_index, len(finalized_words)):])
         remainder: LiveDraft | None = None
-        if suffix or active:
+        if suffix or any(active.values()) or committed_prefixes:
             remainder = draft.model_copy(
                 update={
                     "id": uuid4(),
@@ -2430,6 +2473,8 @@ class LivePipeline:
                         TimeoutError("Model work did not quiesce before session end"),
                     )
         self._stable_token_ledgers.pop(session_id, None)
+        self._active_utterance_ranges.pop(session_id, None)
+        self._retired_utterances.pop(session_id, None)
         self._pause_candidates.pop(session_id, None)
         self._semantic_best_token_boundary.pop(session_id, None)
         self._edge_tail_pending.discard(session_id)
@@ -3048,17 +3093,16 @@ class LivePipeline:
                                 # an explicitly dependent Arabic/Quran tail became a
                                 # complete thought. Keep it in the live unit so the
                                 # recovered ASR stream can append the missing words.
-                                self._semantic_wait_degraded.add(session_id)
-                                self.broker.publish(
-                                    session_id,
-                                    "pipeline.degraded",
-                                    {
-                                        "component": "semantic_assembly",
-                                        "reason": (
-                                            "incomplete_semantic_unit_waiting_for_continuation"
-                                        ),
-                                    },
-                                )
+                                if session_id not in self._semantic_wait_degraded:
+                                    self._semantic_wait_degraded.add(session_id)
+                                    self.broker.publish(
+                                        session_id,
+                                        "pipeline.degraded",
+                                        {
+                                            "component": "semantic_assembly",
+                                            "reason": "incomplete_semantic_unit_waiting_for_continuation",
+                                        },
+                                    )
                                 return
                             quran_split = self._split_completed_quran_suffix_locked(
                                 session_id,
@@ -4296,15 +4340,17 @@ class LivePipeline:
                     or decision.continuation_likely
                     or current.active_utterances
                 ):
-                    self._semantic_wait_degraded.add(session_id)
-                    self.broker.publish(
-                        session_id,
-                        "pipeline.degraded",
-                        {
-                            "component": "semantic_assembly",
-                            "reason": "incomplete_semantic_unit_waiting_for_continuation",
-                        },
-                    )
+                    if session_id not in self._semantic_wait_degraded:
+                        self._semantic_wait_degraded.add(session_id)
+                        self.broker.publish(
+                            session_id,
+                            "pipeline.degraded",
+                            {
+                                "component": "semantic_assembly",
+                                "reason": "incomplete_semantic_unit_waiting_for_continuation",
+                            },
+                        )
+                    rearm = False
                     return
                 completed: LiveSegment | None = None
                 async with self._semantic_locks[session_id]:
@@ -5003,11 +5049,13 @@ class LivePipeline:
         evidence, score both retained candidates again without decoding audio.
         """
 
-        cohere = next(
+        engine = self.store.session(segment.session_id).asr_engine
+        finalizer_name = "speechmatics" if engine == "speechmatics" else "cohere"
+        finalizer = next(
             (
                 candidate
                 for candidate in segment.asr_candidates
-                if "cohere" in candidate.provider.lower()
+                if finalizer_name in candidate.provider.lower()
             ),
             None,
         )
@@ -5015,11 +5063,11 @@ class LivePipeline:
             (
                 candidate
                 for candidate in segment.asr_candidates
-                if "cohere" not in candidate.provider.lower()
+                if "nemotron" in candidate.provider.lower()
             ),
             None,
         )
-        if cohere is None or nemo is None:
+        if finalizer is None or nemo is None:
             self._publish_verification(segment, similarity=None, changed=False)
             return segment, False
 
@@ -5060,9 +5108,9 @@ class LivePipeline:
             except Exception:
                 return 0.0
 
-        nemo_sacred_score, cohere_sacred_score = await asyncio.gather(
+        nemo_sacred_score, finalizer_sacred_score = await asyncio.gather(
             sacred_score(nemo),
-            sacred_score(cohere),
+            sacred_score(finalizer),
         )
         baseline = segment.model_copy(
             update={
@@ -5077,12 +5125,12 @@ class LivePipeline:
         )
         selection = self.asr_selector.choose_candidate(
             baseline,
-            cohere.text,
+            finalizer.text,
             risk_score=max(0.50, risk.risk_score),
             nemo_sacred_score=nemo_sacred_score,
-            cohere_sacred_score=cohere_sacred_score,
+            cohere_sacred_score=finalizer_sacred_score,
         )
-        chosen = cohere if selection.use_cohere else nemo
+        chosen = finalizer if selection.use_cohere else nemo
         changed = normalize_arabic(chosen.text) != selected_normalized
         disagreement = selection.hold
         current = self.store.segment(segment.id)
@@ -5148,7 +5196,7 @@ class LivePipeline:
                 if disagreement
                 else "replaced"
                 if selection.use_cohere
-                and normalize_arabic(cohere.text) != normalize_arabic(nemo.text)
+                and normalize_arabic(finalizer.text) != normalize_arabic(nemo.text)
                 else "confirmed"
             ),
             verification_provider=chosen.provider,
@@ -5161,8 +5209,8 @@ class LivePipeline:
                 "asr_nemotron_sacred_support_milli": round(
                     nemo_sacred_score * 1000
                 ),
-                "asr_cohere_sacred_support_milli": round(
-                    cohere_sacred_score * 1000
+                "asr_finalizer_sacred_support_milli": round(
+                    finalizer_sacred_score * 1000
                 ),
             },
         )
@@ -5408,8 +5456,11 @@ class LivePipeline:
         checkpoint_count = int(
             segment.stage_timings_ms.get("cohere_checkpoint_count", 0)
         )
+        engine = self.store.session(segment.session_id).asr_engine
         retrying_checkpoint = bool(
-            checkpoint_count and segment.verification_status == "timed_out"
+            engine == "adaptive"
+            and checkpoint_count
+            and segment.verification_status == "timed_out"
         )
         if retrying_checkpoint and retry_intervals:
             if audio is not None:
@@ -5967,12 +6018,20 @@ class LivePipeline:
             return
         if "moderator_editing" in current.review_reasons:
             return
-        self.outputs.offer(source, locale, text, status=status,
-                           translation_runs=self._translation_runs({locale: text}, source.references).get(locale))
-        # An initial decode can finish after Cohere. It may still be useful as
-        # an output snapshot, but cannot overwrite the newer source's editor.
+        # An early decode can finish after ASR/reference correction. It must
+        # not enter the audience queue under a superseded Arabic source.
         if source_key(current.arabic_text) != source_key(source.arabic_text):
             return
+        if current.source_status == "ready" and source.source_status != "ready":
+            return
+        if self._translation_fingerprint(
+            current.arabic_text, current.references, [locale]
+        ) != self._translation_fingerprint(
+            source.arabic_text, source.references, [locale]
+        ):
+            return
+        self.outputs.offer(source, locale, text, status=status,
+                           translation_runs=self._translation_runs({locale: text}, source.references).get(locale))
         updated = self.store.update_segment(
             current.id, expected_processing_generation=source.processing_generation,
             translations={**current.translations, locale: text},
@@ -9894,6 +9953,7 @@ class LiveRuntime:
     async def delete_ended_session(self, session_id: UUID) -> None:
         """Delete only after every runtime owner has released the session."""
 
+        await self._wait_for_audio_closes(session_id)
         async with self._audio_lock:
             session = self.store.session(session_id)
             if session.status != "ended":

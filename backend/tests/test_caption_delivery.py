@@ -144,6 +144,60 @@ def test_partial_prefix_commit_and_later_final_keep_ownership(tmp_path):
     pipeline.clear_session_transient(session.id)
 
 
+def test_complete_live_prefix_remains_owned_until_acoustic_final(tmp_path):
+    from app.live_service import LivePipeline
+    from app.semantic_boundaries import score_boundary
+    store, session, broker, _ = setup_store(tmp_path, asr_engine="whisperkit")
+    pipeline = LivePipeline(store, broker, None, None)
+    text = "إن الحمد لله نحمده ونستعينه ونستغفره"
+    store.save_live_draft(LiveDraft(
+        session_id=session.id, active_utterances={"live": text},
+        start_seconds=0, end_seconds=5,
+    ))
+    result = pipeline._commit_draft_locked(
+        session.id, split_index=len(text.split()), decision=score_boundary(text),
+    )
+    assert result is not None
+    _, remainder = result
+    assert remainder is not None
+    assert remainder.committed_prefixes["live"] == text
+    assert not pipeline._draft_display_text(remainder)
+    final = pipeline._save_final_draft_locked(
+        session.id,
+        EngineHypothesis(
+            text=text, final=True, provider="test", utterance_id="live",
+            start_seconds=0, end_seconds=5,
+        ),
+        text,
+    )
+    assert not pipeline._draft_display_text(final)
+    pipeline.clear_session_transient(session.id)
+
+
+def test_checkpoint_final_retires_covered_partial_from_prior_manager(tmp_path):
+    from app.live_service import LivePipeline
+    store, session, broker, _ = setup_store(tmp_path, asr_engine="adaptive")
+    pipeline = LivePipeline(store, broker, None, None)
+    opening = "إن الحمد لله نحمده ونستعينه ونستغفره ونعوذ بالله من شرور أنفسنا"
+    pipeline._save_partial_draft_locked(session.id, EngineHypothesis(
+        text=opening, stable_text=opening, final=False, provider="nemotron",
+        utterance_id="old-manager", start_seconds=0, end_seconds=20,
+    ))
+    pipeline._save_partial_draft_locked(session.id, EngineHypothesis(
+        text="أما بعد فاتقوا الله", stable_text="أما بعد فاتقوا الله", final=False,
+        provider="nemotron", utterance_id="standby", start_seconds=19.5,
+        end_seconds=22,
+    ))
+    final = pipeline._save_final_draft_locked(session.id, EngineHypothesis(
+        text=opening, final=True, provider="cohere", utterance_id="checkpoint",
+        start_seconds=0, end_seconds=20,
+    ), opening)
+    assert "old-manager" not in final.active_utterances
+    assert final.active_utterances["standby"] == "أما بعد فاتقوا الله"
+    assert pipeline._draft_display_text(final) == opening + " أما بعد فاتقوا الله"
+    pipeline.clear_session_transient(session.id)
+
+
 def test_rebase_keeps_only_unresolved_corrections():
     old = "قال أحمد إن الخبر صحيح اليوم"
     candidate = AsrCandidate(text="قال محمد إن الخبر سليم اليوم", provider="cohere", selected=False)
