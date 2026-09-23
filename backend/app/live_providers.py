@@ -80,6 +80,10 @@ class NoSpeechDetected(RuntimeError):
     """The ASR endpoint accepted audio but found no transcribable speech."""
 
 
+class WhisperKitLagging(RuntimeError):
+    """WhisperKit cannot keep up with real-time Cohere-assisted capture."""
+
+
 class ProtectedReferenceAltered(RuntimeError):
     """A translator changed or omitted a protected sacred-text marker."""
 
@@ -3416,6 +3420,14 @@ class AdaptiveLocalSpeechSession:
                     >= self.stream_stall_seconds
                 ):
                     await self._recover_stalled_stream()
+                elif (
+                    self.session.asr_engine == "cohere_arabic"
+                    and len(self.buffer) - self._stream_processed_bytes
+                    >= int(4.0 * self.bytes_per_second)
+                ):
+                    raise WhisperKitLagging(
+                        "WhisperKit is falling behind live audio; switching to Nemotron"
+                    )
                 return
             self._stream_progress_event.clear()
             try:

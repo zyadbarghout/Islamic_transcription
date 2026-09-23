@@ -9570,6 +9570,12 @@ class LiveAudioStream:
             or reason.startswith("speech_engine:")
         )
         if fatal_asr_failure:
+            if reason.startswith("local_asr_stream:WhisperKitLagging"):
+                # Cohere-assisted capture uses WhisperKit for its immediate
+                # view. If that decoder falls behind, restarting the same
+                # client only repeats the backlog. Select Nemotron on the
+                # very next recovery while keeping Cohere as finalizer.
+                self._recovery_attempts = max(3, self._recovery_attempts)
             self._recovery_requested = True
             self._wake_recovery_worker()
         if reason not in self._degraded_reasons:
