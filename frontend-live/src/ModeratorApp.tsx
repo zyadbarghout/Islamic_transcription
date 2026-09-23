@@ -826,6 +826,7 @@ export function ModeratorApp() {
     }
     if (event.type === "pipeline.degraded" || event.type === "audio.gap") {
       const reason = String(event.payload.reason ?? "audio gap");
+      const message = String(event.payload.message ?? reason);
       const component =
         event.type === "audio.gap"
           ? "audio_gap"
@@ -834,12 +835,12 @@ export function ModeratorApp() {
         ...current,
         [component]: {
           component,
-          message: reason,
+          message,
           occurredAt: event.occurred_at,
           persistent: event.type === "audio.gap",
         },
       }));
-      setPipelineState(`Degraded · ${reason}`);
+      setPipelineState(`Degraded · ${message}`);
     } else if (event.type === "pipeline.recovered") {
       const component = String(event.payload.component ?? "");
       const remainingReasons = Array.isArray(event.payload.remaining_reasons)

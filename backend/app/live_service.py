@@ -9578,14 +9578,24 @@ class LiveAudioStream:
                 self._recovery_attempts = max(3, self._recovery_attempts)
             self._recovery_requested = True
             self._wake_recovery_worker()
-        if reason not in self._degraded_reasons:
-            self._degraded_reasons.add(reason)
+        public_reason = (
+            "local_asr_stream:falling_behind"
+            if reason.startswith("local_asr_stream:WhisperKitLagging")
+            else reason
+        )
+        if public_reason not in self._degraded_reasons:
+            self._degraded_reasons.add(public_reason)
             event = self.broker.publish(
                 self.session.id,
                 "pipeline.degraded",
                 {
-                    "reason": reason,
-                    "component": reason.split(":", 1)[0],
+                    "reason": public_reason,
+                    "message": (
+                        "Fast local decoder is catching up; retained audio is being replayed"
+                        if public_reason == "local_asr_stream:falling_behind"
+                        else public_reason
+                    ),
+                    "component": public_reason.split(":", 1)[0],
                     "active_reasons": sorted(self._degraded_reasons),
                 },
                 audience_visible=True,
