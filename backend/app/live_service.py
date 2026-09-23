@@ -8629,6 +8629,7 @@ class LiveAudioStream:
         self._recovery_requested = False
         self._recovery_wakeup_pending = False
         self._recovery_attempts = 0
+        self._last_engine_restart_at = 0.0
         self._recovery_using_backup = False
         self._primary_probe_task: asyncio.Task | None = None
         self._primary_retry_after = 0.0
@@ -9104,8 +9105,19 @@ class LiveAudioStream:
                 if primary_retry
                 else self._recovery_using_backup or self._recovery_attempts >= 3
             )
-            recovery_session = self.session.model_copy(update={"asr_engine": "whisperkit"}) if use_backup else self.session
-            replacement = await self.factory.create(recovery_session, callbacks)
+            cohere_nemotron_backup = bool(
+                use_backup and self.session.asr_engine == "cohere_arabic"
+            )
+            recovery_session = (
+                self.session.model_copy(update={"asr_engine": "whisperkit"})
+                if use_backup and not cohere_nemotron_backup
+                else self.session
+            )
+            replacement = await self.factory.create(
+                recovery_session,
+                callbacks,
+                **({"prefer_nemotron": True} if cohere_nemotron_backup else {}),
+            )
             self.engine = replacement
             retained = [
                 (
@@ -9192,8 +9204,11 @@ class LiveAudioStream:
                         },
                         audience_visible=True,
                     )
-            if not self._recovery_requested:
-                self._recovery_attempts = 0
+            # Starting a replacement is not evidence that it can process
+            # speech. Keep the consecutive failure count until the decoder
+            # has made sustained progress, or the same broken primary loops
+            # forever without ever reaching its backup.
+            self._last_engine_restart_at = time.monotonic()
             return True
         except Exception as exc:
             self.engine = None
@@ -9205,6 +9220,7 @@ class LiveAudioStream:
 
         if (
             not self._recovery_using_backup
+            or self.session.asr_engine == "cohere_arabic"
             or self._retired
             or time.monotonic() < self._primary_retry_after
             or (
@@ -9438,6 +9454,13 @@ class LiveAudioStream:
         if now - self._last_capture_progress_at < 0.75:
             return
         self._last_capture_progress_at = now
+        if (
+            self._recovery_attempts
+            and self._last_engine_restart_at
+            and now - self._last_engine_restart_at >= 15.0
+            and audio_milliseconds >= 2_000
+        ):
+            self._recovery_attempts = 0
         self.broker.publish(
             self.session.id,
             "asr.progress",

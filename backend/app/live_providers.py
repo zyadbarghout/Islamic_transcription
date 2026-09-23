@@ -513,6 +513,16 @@ class WhisperKitPCMStream:
                             decode_ms,
                         )
                 elif message_type == "partial":
+                    if not self.require_start_ack and payload.get("decode_ms") is not None:
+                        # WhisperKit has no chunk.progress event. A completed
+                        # snapshot acknowledges PCM even when its text is
+                        # unchanged or acoustically silent.
+                        self._dispatch_progress(
+                            utterance,
+                            utterance_id,
+                            max(0, int(payload.get("audio_ms") or 0)),
+                            int(payload["decode_ms"]),
+                        )
                     revision = int(payload.get("revision") or 0)
                     text = sanitize_asr_transcript(str(payload.get("text") or ""))
                     if revision < utterance.last_revision or is_non_speech_transcript(
@@ -3037,7 +3047,7 @@ class AdaptiveLocalSpeechSession:
             float(os.getenv("VAD_HARD_BOUNDARY_SECONDS", "30")),
         )
         self.stream_stall_seconds = max(
-            1.5,
+            12.0 if isinstance(client, LocalWhisperKitClient) else 1.5,
             float(os.getenv("VAD_STREAM_STALL_SECONDS", "2.5")),
         )
         self.semantic_soft_tokens = max(
@@ -3157,6 +3167,12 @@ class AdaptiveLocalSpeechSession:
     ) -> None:
         if self._closed or utterance_id != self._stream_utterance_id:
             return
+        if hypothesis.provider.startswith("whisperkit-stream:"):
+            # WhisperKit emits token partials while a snapshot is decoding,
+            # but no chunk.progress heartbeat. Wake the bounded writer
+            # without claiming those samples as processed.
+            self._stream_progress_at = time.monotonic()
+            self._stream_progress_event.set()
         prefix = self._stream_recovery_prefixes.get(utterance_id, "")
         if prefix:
             hypothesis.text = self._join_recovered_text(prefix, hypothesis.text)
@@ -3389,6 +3405,18 @@ class AdaptiveLocalSpeechSession:
         maximum_unacknowledged = int(3 * 0.56 * self.bytes_per_second)
         unprocessed = max(0, self._stream_sent_bytes - self._stream_processed_bytes)
         if unprocessed >= maximum_unacknowledged:
+            if isinstance(self.client, LocalWhisperKitClient):
+                # WhisperKit can spend several seconds decoding one snapshot.
+                # Keep accepting PCM into the owned buffer rather than
+                # blocking the ingest worker for every 100 ms packet. Its
+                # completed partial frees this in-flight window later.
+                if (
+                    self._stream_progress_at > 0
+                    and time.monotonic() - self._stream_progress_at
+                    >= self.stream_stall_seconds
+                ):
+                    await self._recover_stalled_stream()
+                return
             self._stream_progress_event.clear()
             try:
                 await asyncio.wait_for(
@@ -5343,7 +5371,13 @@ class SpeechProviderFactory:
         self.semantic_completion_probe = semantic_completion_probe
         self.semantic_continuation_probe = semantic_continuation_probe
 
-    async def create(self, session: LiveSession, callbacks: SpeechSessionCallbacks):
+    async def create(
+        self,
+        session: LiveSession,
+        callbacks: SpeechSessionCallbacks,
+        *,
+        prefer_nemotron: bool = False,
+    ):
         nemotron_status, whisper_status, cohere_status, speechmatics_status = await asyncio.gather(
             self.nemotron_client.status(),
             self.whisper_client.status(),
@@ -5351,7 +5385,9 @@ class SpeechProviderFactory:
             self.speechmatics_client.status(),
         )
         client = self.whisper_client
-        if session.asr_engine in {"adaptive", "nemotron", "speechmatics"}:
+        if session.asr_engine in {"adaptive", "nemotron", "speechmatics"} or (
+            prefer_nemotron and session.asr_engine == "cohere_arabic"
+        ):
             if nemotron_status["available"]:
                 client = self.nemotron_client
             elif session.asr_engine == "adaptive":

@@ -1379,14 +1379,19 @@ def test_whisperkit_pcm_stream_delivers_stable_partial_and_reuses_final_audio():
         socket = FakeSocket()
         stream = WhisperKitPCMStream(socket, "whisperkit-stream:test")
         partials = []
+        progress = []
 
         async def partial(_utterance_id, item, stable):
             partials.append((item, stable))
+
+        async def decoded(_utterance_id, audio_ms, decode_ms):
+            progress.append((audio_ms, decode_ms))
 
         utterance_id = await stream.start_utterance(
             locale="ar-SA",
             prompt="القرآن",
             on_partial=partial,
+            on_progress=decoded,
             started_at=1.25,
         )
         await stream.append(utterance_id, b"\0\0\1\0")
@@ -1400,6 +1405,21 @@ def test_whisperkit_pcm_stream_delivers_stable_partial_and_reuses_final_audio():
                     "revision": 2,
                     "decode_ms": 210,
                     "audio_ms": 900,
+                }
+            )
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        await socket.incoming.put(
+            json.dumps(
+                {
+                    "type": "partial",
+                    "utterance_id": utterance_id,
+                    "text": "الحمد لله رب",
+                    "stable_text": "الحمد لله",
+                    "revision": 2,
+                    "decode_ms": 230,
+                    "audio_ms": 1300,
                 }
             )
         )
@@ -1430,6 +1450,7 @@ def test_whisperkit_pcm_stream_delivers_stable_partial_and_reuses_final_audio():
         assert partials[0][0].stable_text == "الحمد لله"
         assert partials[0][0].end_seconds == pytest.approx(2.15)
         assert partials[0][1] == "الحمد لله"
+        assert progress == [(900, 210), (1300, 230)]
         assert final.text == "الحمد لله رب العالمين"
         assert final.token_posterior_mean == pytest.approx(0.82)
         assert final.token_posterior_p20 == pytest.approx(0.61)
@@ -3197,9 +3218,10 @@ def test_speech_factory_keeps_whisper_streaming_when_cohere_is_selected(tmp_path
 
     whisper = ReadyClient()
     cohere = ReadyClient()
-    factory = SpeechProviderFactory(whisper, cohere)
+    nemotron = ReadyClient()
+    factory = SpeechProviderFactory(whisper, cohere, nemotron_client=nemotron)
 
-    async def create():
+    async def create(prefer_nemotron=False):
         return await factory.create(
             session,
             SpeechSessionCallbacks(
@@ -3207,6 +3229,7 @@ def test_speech_factory_keeps_whisper_streaming_when_cohere_is_selected(tmp_path
                 on_degraded=lambda _reason: _noop(),
                 on_recovered=lambda _component: _noop(),
             ),
+            prefer_nemotron=prefer_nemotron,
         )
 
     async def _noop():
@@ -3215,6 +3238,9 @@ def test_speech_factory_keeps_whisper_streaming_when_cohere_is_selected(tmp_path
     speech = asyncio.run(create())
     assert speech.client is whisper
     assert speech.final_client is cohere
+    backup = asyncio.run(create(prefer_nemotron=True))
+    assert backup.client is nemotron
+    assert backup.final_client is cohere
 
 
 def test_speech_factory_falls_back_when_cohere_is_not_ready(tmp_path):
