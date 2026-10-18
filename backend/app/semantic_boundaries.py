@@ -164,6 +164,13 @@ _RIGHT_CONTEXT_DEPENDENT_WORDS = {
     "ما",
     "من",
     "ولا",
+    # Prepositions carrying an attached pronoun refer back to the left side
+    # ("نقل | عنه ابن رجب"): never evidence that a new thought started.
+    *{
+        preposition + pronoun
+        for preposition in ("عن", "من", "ل", "ب", "في", "علي", "الي", "مع", "عند")
+        for pronoun in ("ه", "ها", "هم", "هما", "هن", "ك", "كم", "نا")
+    },
 }
 
 _INCOMPLETE_PATTERNS = (

@@ -108,13 +108,17 @@ async def gold_references(text: str) -> set[tuple[str, str]]:
 
 
 async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dict:
-    audio_path = DATA_ROOT / "audio" / f"{window['id']}.wav"
+    audio_path = Path(window["wav"]) if window.get("wav") else DATA_ROOT / "audio" / f"{window['id']}.wav"
     transcript_path = DATA_ROOT / "transcripts" / f"{window['id']}.txt"
-    if not audio_path.exists() or not transcript_path.exists():
+    if not audio_path.exists() or (not window.get("wav") and not transcript_path.exists()):
         raise RuntimeError(
             f"Missing {window['id']}; run scripts/fetch_sermon_evaluation.py first"
         )
-    reference_text = transcript_path.read_text(encoding="utf-8").strip()
+    # A --wav recording has no human transcript: WER is meaningless there, but
+    # latency, boundaries and stability are measured exactly the same way.
+    reference_text = (
+        transcript_path.read_text(encoding="utf-8").strip() if not window.get("wav") else ""
+    )
     pcm = read_wav(audio_path)
     if args.max_audio_seconds:
         pcm = pcm[: int(args.max_audio_seconds * 32_000)]
@@ -205,6 +209,35 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
                     (str(event.segment_id), event.type), event.occurred_at.timestamp()
                 )
 
+        if args.timeline:
+            # Raw event timeline for latency forensics: wall time of every
+            # event plus the wall time each 100 ms packet was fed in.
+            timeline = []
+            for event in events:
+                segment_payload = event.payload.get("segment") or {}
+                timeline.append({
+                    "type": event.type,
+                    "at": event.occurred_at.timestamp(),
+                    "segment_id": str(event.segment_id) if event.segment_id else None,
+                    "start_seconds": segment_payload.get("start_seconds"),
+                    "end_seconds": segment_payload.get("end_seconds"),
+                    "stage": segment_payload.get("stage"),
+                    "payload_keys": sorted(event.payload)[:12],
+                    "status": event.payload.get("status"),
+                    "reason": event.payload.get("reason"),
+                    # Decoder end of audio and newest *stable* word (asr.partial).
+                    "partial_end": event.payload.get("end_seconds") if event.type == "asr.partial" else None,
+                    "last_stable_end": max(
+                        (token.get("end_seconds") or 0 for token in event.payload.get("stable_tokens") or []),
+                        default=None,
+                    ) if event.type == "asr.partial" else None,
+                    "boundary": event.payload.get("boundary") if event.type == "semantic.unit_ready" else None,
+                })
+            Path(args.timeline).write_text(
+                json.dumps({"push_times": push_times, "events": timeline}),
+                encoding="utf-8",
+            )
+
         def latency(segment, event_type: str) -> float | None:
             at = first_event.get((str(segment.id), event_type))
             if at is None or not push_times:
@@ -215,7 +248,8 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
             await cohere.release_session(str(session.id))
 
     hypothesis_text = " ".join(segment.arabic_text for segment in segments)
-    score = score_transcript(reference_text, hypothesis_text)
+    # No human transcript for --wav runs: score against itself (WER 0, n/a).
+    score = score_transcript(reference_text or hypothesis_text or "-", hypothesis_text or "-")
     cumulative = 0
     predicted_boundaries = []
     for segment in segments[:-1]:
@@ -265,7 +299,7 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
         "split": window["split"],
         "audio_path": str(audio_path),
         "audio_seconds": audio_seconds,
-        "speech_seconds": window["duration_seconds"],
+        "speech_seconds": window.get("duration_seconds", audio_seconds),
         "wall_seconds": wall_seconds,
         "real_time_factor": wall_seconds / audio_seconds,
         "valid_run": valid_run,
@@ -383,12 +417,15 @@ async def main_async(args) -> int:
     if args.split in {"test", "all"} and not args.unlock_test:
         raise SystemExit("The held-out test split requires --unlock-test")
     requested_ids = set(args.ids or [])
-    windows = [
+    if args.wav:
+        windows = [{"id": Path(args.wav).stem, "split": "adhoc", "wav": args.wav}]
+    else:
+        windows = [
         row
         for row in manifest["windows"]
         if (args.split == "all" or row["split"] == args.split)
         and (not requested_ids or row["id"] in requested_ids)
-    ]
+        ]
     annotations = load_boundary_annotations(
         ROOT / "benchmarks" / "sermon-v1" / "boundaries.jsonl"
     )
@@ -446,6 +483,8 @@ def main() -> int:
         help="Audio speed-up in accelerated mode (default: 4x)",
     )
     parser.add_argument("--ids", nargs="*")
+    parser.add_argument("--timeline", help="Write the raw event timeline JSON here")
+    parser.add_argument("--wav", help="Evaluate any 16 kHz mono WAV (latency only, no WER)")
     parser.add_argument(
         "--translation",
         choices=("none", "local", "deepl"),

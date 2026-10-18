@@ -56,3 +56,24 @@ def test_echoed_prompt_headers_never_become_a_caption():
         "The best prayer is the night prayer."
     )
     assert clean("He said that 2 + 2 = 4.") == "He said that 2 + 2 = 4."
+
+
+def test_long_pause_commits_on_first_new_word_but_not_on_a_continuation():
+    from app.caption_boundaries import choose_caption_boundaries
+
+    left = "نقل عنه ابن رجب الحنبلي رحمه الله أن جماعة أحاديث الأخلاق تتفرع وترجع إلى أربعة أحاديث"
+    index = len(left.split())
+    one_new_word = choose_caption_boundaries(
+        f"{left} قال", {index: 1.4}, {index: 1.0}, typical_pause=0.6,
+    )
+    assert [c.split_index for c in one_new_word] == [index]
+    # A pronoun-carrying preposition continues the left phrase ("نقل | عنه").
+    continuation = choose_caption_boundaries(
+        f"{left} عنه", {index: 1.4}, {index: 1.0}, typical_pause=0.6,
+    )
+    assert index not in [c.split_index for c in continuation]
+    # An ordinary breath still needs several right-hand words.
+    short_pause = choose_caption_boundaries(
+        f"{left} قال", {index: 0.6}, {index: 1.0}, typical_pause=0.6,
+    )
+    assert index not in [c.split_index for c in short_pause]
