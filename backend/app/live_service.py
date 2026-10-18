@@ -532,6 +532,10 @@ class LivePipeline:
         # the older manager's hypothesis for the same accepted PCM.
         self._active_utterance_ranges: dict[UUID, dict[str, tuple[float, float]]] = defaultdict(dict)
         self._retired_utterances: dict[UUID, set[str]] = defaultdict(set)
+        # Retired utterance -> the standby utterance that inherited its live
+        # words. The retired manager's final still commits those words, so
+        # the successor must then own them as an already-committed prefix.
+        self._rebound_utterances: dict[UUID, dict[str, str]] = defaultdict(dict)
         # A forced active-speech handoff can end with a decoder word-piece that
         # only the overlapping manager can complete. It remains transient and
         # may not authorize a semantic caption or appear as a clipped word.
@@ -609,7 +613,7 @@ class LivePipeline:
         session = self.store.session(session_id)
         if session.asr_engine != "adaptive":
             return
-        maximum = int(self.semantic_audio_capacity_seconds * 16_000 * 2)
+        maximum = int(self.semantic_audio_capacity_seconds * 16_000) * 2
         # Prefer the continuous capture slice. The per-utterance PCM remains a
         # compatibility fallback for tests and non-v2 adapters. Because the
         # boundary timestamp is measured on the same 16 kHz session clock,
@@ -631,8 +635,8 @@ class LivePipeline:
             return
         elif len(retained) > maximum:
             excess = len(retained) - maximum
-            for index in range(excess):
-                retained[index] = 0
+            excess -= excess % 2
+            retained[:excess] = bytes(excess)
             del retained[:excess]
             retained_start += excess / 32_000
             self._sessions_with_audio_gap.add(session_id)
@@ -673,12 +677,11 @@ class LivePipeline:
         )
         self._continuous_audio_start_sample.setdefault(key, origin_sample)
         self._continuous_audio_consumed_samples.setdefault(key, origin_sample)
-        maximum = int(self.semantic_audio_capacity_seconds * 16_000 * 2)
+        maximum = int(self.semantic_audio_capacity_seconds * 16_000) * 2
         if len(audio) > maximum:
             excess = len(audio) - maximum
             excess -= excess % 2
-            for index in range(excess):
-                audio[index] = 0
+            audio[:excess] = bytes(excess)
             del audio[:excess]
             self._continuous_audio_start_sample[key] += excess // 2
             self._sessions_with_audio_gap.add(session_id)
@@ -709,8 +712,7 @@ class LivePipeline:
         keep_from_sample = max(start_sample, end_sample - int(0.75 * 16_000))
         trim_bytes = max(0, (keep_from_sample - start_sample) * 2)
         if trim_bytes:
-            for index in range(trim_bytes):
-                audio[index] = 0
+            audio[:trim_bytes] = bytes(trim_bytes)
             del audio[:trim_bytes]
             self._continuous_audio_start_sample[key] = keep_from_sample
         return retained
@@ -989,8 +991,7 @@ class LivePipeline:
 
     @staticmethod
     def _erase_audio(audio: bytearray) -> None:
-        for index in range(len(audio)):
-            audio[index] = 0
+        audio[:] = bytes(len(audio))
         audio.clear()
 
     def _attach_semantic_audio(
@@ -1038,11 +1039,13 @@ class LivePipeline:
             )
         target.extend(audio)
         self._erase_audio(audio)
-        maximum = int(self.semantic_audio_capacity_seconds * 16_000 * 2)
+        maximum = int(self.semantic_audio_capacity_seconds * 16_000) * 2
         if len(target) > maximum:
             excess = len(target) - maximum
-            for index in range(excess):
-                target[index] = 0
+            # Trim on a whole-sample boundary; an odd cut misaligns every
+            # later int16 sample sent to the verifier.
+            excess -= excess % 2
+            target[:excess] = bytes(excess)
             del target[:excess]
             self._semantic_audio_start_seconds[segment_id] = self._semantic_audio_start_seconds.get(segment_id, 0) + excess / 32_000
             self._sessions_with_audio_gap.add(session_id)
@@ -1175,6 +1178,7 @@ class LivePipeline:
                     active_revisions.pop(old_id, None)
                     self._active_utterance_ranges[session_id].pop(old_id, None)
                     self._retired_utterances[session_id].add(old_id)
+                    self._rebound_utterances[session_id][old_id] = utterance_id
         previous = current.active_utterances.get(utterance_id, "")
         if previous and stable.startswith(previous):
             chosen = stable
@@ -1279,6 +1283,25 @@ class LivePipeline:
             active_revisions.pop(active_id, None)
             self._active_utterance_ranges[session_id].pop(active_id, None)
         self._retired_utterances[session_id].update(retired)
+        committed_prefixes = {
+            key: value
+            for key, value in current.committed_prefixes.items()
+            if key not in retired
+        }
+        successor = (
+            self._rebound_utterances[session_id].pop(hypothesis.utterance_id, None)
+            if hypothesis.utterance_id
+            else None
+        )
+        if successor and successor in active and text.strip():
+            # The successor's live text started with the words this final has
+            # just committed. Strip them now and from its later cumulative
+            # partials, otherwise they appear twice in the live draft.
+            owned = " ".join(
+                part for part in (committed_prefixes.get(successor, ""), text) if part
+            )
+            committed_prefixes[successor] = owned
+            active[successor] = self._uncommitted_text(active[successor], text)
         candidates_by_provider = {
             candidate.provider: candidate for candidate in current.asr_candidates
         }
@@ -1349,7 +1372,7 @@ class LivePipeline:
                 "checkpoint_verifications": checkpoint_records,
                 "active_utterances": active,
                 "active_revisions": active_revisions,
-                "committed_prefixes": {key: value for key, value in current.committed_prefixes.items() if key not in retired},
+                "committed_prefixes": committed_prefixes,
                 "stable_tokens": self._stable_token_ledgers[session_id],
                 "asr_provider": (
                     current.asr_provider
@@ -2510,6 +2533,7 @@ class LivePipeline:
         self._stable_token_ledgers.pop(session_id, None)
         self._active_utterance_ranges.pop(session_id, None)
         self._retired_utterances.pop(session_id, None)
+        self._rebound_utterances.pop(session_id, None)
         self._pause_candidates.pop(session_id, None)
         self._semantic_best_token_boundary.pop(session_id, None)
         self._edge_tail_pending.discard(session_id)
@@ -8043,11 +8067,23 @@ class LivePipeline:
                 # Keep reviewed translations/provenance from the multilingual
                 # cluster record, but take Arabic correction boundaries from
                 # the exact numbered narration variant the speaker used.
+                # Open Hadith numbers are internal snapshot sequences: within
+                # the same collection the reviewed citation number wins.
+                keep_reviewed_number = bool(
+                    exact_evidence.source_name.startswith("Open Hadith Data ODbL")
+                    and not primary.source_name.startswith("Open Hadith Data ODbL")
+                    and exact_evidence.title.casefold().strip()
+                    == primary.title.casefold().strip()
+                )
                 primary = primary.model_copy(
                     update={
                         "status": "verified",
-                        "title": exact_evidence.title,
-                        "reference": exact_evidence.reference,
+                        "title": primary.title if keep_reviewed_number else exact_evidence.title,
+                        "reference": (
+                            primary.reference
+                            if keep_reviewed_number
+                            else exact_evidence.reference
+                        ),
                         "confidence": max(
                             primary.confidence,
                             exact_evidence.confidence,
@@ -9105,18 +9141,20 @@ class LiveAudioStream:
                 if primary_retry
                 else self._recovery_using_backup or self._recovery_attempts >= 3
             )
-            cohere_nemotron_backup = bool(
+            # A Cohere-assisted backup keeps its Cohere finalizer; only the
+            # live decoder moves from Nemotron to WhisperKit.
+            cohere_whisperkit_backup = bool(
                 use_backup and self.session.asr_engine == "cohere_arabic"
             )
             recovery_session = (
                 self.session.model_copy(update={"asr_engine": "whisperkit"})
-                if use_backup and not cohere_nemotron_backup
+                if use_backup and not cohere_whisperkit_backup
                 else self.session
             )
             replacement = await self.factory.create(
                 recovery_session,
                 callbacks,
-                **({"prefer_nemotron": True} if cohere_nemotron_backup else {}),
+                **({"prefer_whisperkit": True} if cohere_whisperkit_backup else {}),
             )
             self.engine = replacement
             retained = [
@@ -9220,7 +9258,6 @@ class LiveAudioStream:
 
         if (
             not self._recovery_using_backup
-            or self.session.asr_engine == "cohere_arabic"
             or self._retired
             or time.monotonic() < self._primary_retry_after
             or (
@@ -9285,8 +9322,7 @@ class LiveAudioStream:
 
     @staticmethod
     def _erase(value: bytearray) -> None:
-        for index in range(len(value)):
-            value[index] = 0
+        value[:] = bytes(len(value))
         value.clear()
 
     def _clear_ring(self, through_seq: int | None = None) -> None:
@@ -9571,11 +9607,11 @@ class LiveAudioStream:
         )
         if fatal_asr_failure:
             if reason.startswith("local_asr_stream:WhisperKitLagging"):
-                # Cohere-assisted capture uses WhisperKit for its immediate
-                # view. If that decoder falls behind, restarting the same
-                # client only repeats the backlog. Select Nemotron on the
-                # very next recovery while keeping Cohere as finalizer.
-                self._recovery_attempts = max(3, self._recovery_attempts)
+                # WhisperKit is only the Cohere-assisted backup decoder. If it
+                # falls behind, restarting it only repeats the backlog; go
+                # straight back to the primary (Nemotron when available)
+                # while Cohere remains the finalizer.
+                self._prefer_primary_once = True
             self._recovery_requested = True
             self._wake_recovery_worker()
         public_reason = (
@@ -9796,11 +9832,12 @@ class LiveRuntime:
                 remaining.append("cohere_finalizer:unavailable")
             primary_ready = (
                 nemotron_status["available"]
-                if session.asr_engine in {"adaptive", "nemotron"}
+                if session.asr_engine in {"adaptive", "nemotron", "cohere_arabic"}
                 else local_status["available"]
             )
             if primary_ready or (
-                session.asr_engine == "adaptive" and local_status["available"]
+                session.asr_engine in {"adaptive", "cohere_arabic"}
+                and local_status["available"]
             ):
                 self.broker.publish(
                     session.id,
@@ -9826,8 +9863,14 @@ class LiveRuntime:
         if session.asr_engine in {"adaptive", "whisperkit", "cohere_arabic"}:
             whisper_status = await self.local_asr.status()
             cohere_status = await self.cohere_asr.status()
+            # Cohere-assisted sessions decode live with Nemotron; WhisperKit is
+            # needed only when Nemotron is down.
+            cohere_needs_whisper = (
+                session.asr_engine == "cohere_arabic"
+                and not (await self.nemotron_asr.status()).get("available")
+            )
             if (
-                session.asr_engine in {"whisperkit", "cohere_arabic"}
+                (session.asr_engine == "whisperkit" or cohere_needs_whisper)
                 and not whisper_status.get("configured")
             ) or (
                 session.asr_engine in {"adaptive", "cohere_arabic"}
@@ -9850,7 +9893,10 @@ class LiveRuntime:
                         try:
                             whisper_ready = (
                                 await self.local_asr.ensure_recovery_running()
-                                if session.asr_engine in {"whisperkit", "cohere_arabic"}
+                                if session.asr_engine == "whisperkit" or (
+                                    session.asr_engine == "cohere_arabic"
+                                    and not (await self.nemotron_asr.status()).get("available")
+                                )
                                 else True
                             )
                             cohere_ready = (
@@ -9884,7 +9930,7 @@ class LiveRuntime:
         )
         primary_ready = (
             bool(nemotron.get("available") or whisperkit.get("available"))
-            if session.asr_engine == "adaptive"
+            if session.asr_engine in {"adaptive", "cohere_arabic"}
             else bool(nemotron.get("available"))
             if session.asr_engine in {"nemotron", "speechmatics"}
             else bool(whisperkit.get("available"))
@@ -10083,6 +10129,15 @@ class LiveRuntime:
             selected_asr = f"whisperkit:{self.local_asr.model}"
         elif (
             body.asr_engine == "cohere_arabic"
+            and nemotron_asr["available"]
+            and cohere_asr.get("configured")
+        ):
+            selected_asr = (
+                f"nemotron:{self.nemotron_asr.model}"
+                f" + cohere-final:{self.cohere_asr.model}"
+            )
+        elif (
+            body.asr_engine == "cohere_arabic"
             and (local_asr["available"] or local_asr.get("configured"))
             and cohere_asr.get("configured")
         ):
@@ -10127,7 +10182,10 @@ class LiveRuntime:
             nemotron.get("available") or whisperkit.get("configured")
         ):
             failures.append("Neither Nemotron nor WhisperKit ASR is configured")
-        if body.asr_engine in {"whisperkit", "cohere_arabic"} and not whisperkit.get("configured"):
+        if (
+            body.asr_engine == "whisperkit"
+            or (body.asr_engine == "cohere_arabic" and not nemotron.get("available"))
+        ) and not whisperkit.get("configured"):
             failures.append(
                 whisperkit.get("reason") or "WhisperKit ASR is not configured"
             )

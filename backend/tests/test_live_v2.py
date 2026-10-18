@@ -871,6 +871,77 @@ def test_quiet_microphone_energy_can_override_a_silero_false_negative(tmp_path):
     assert finals[0].text == "السلام عليكم"
 
 
+@pytest.mark.parametrize(
+    "failure", ["raises", "undelivered", "delivered_then_raises", "delivered_then_undelivered"]
+)
+def test_failed_final_job_preserves_live_text_instead_of_a_gap(tmp_path, failure):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store)
+    finals = []
+    gaps = []
+
+    class UnusedClient:
+        async def transcribe(self, _pcm, _locale, _prompt):
+            raise AssertionError("the worker must not decode in this test")
+
+    async def _append(items, item):
+        items.append(item)
+
+    async def _noop(*_args):
+        return None
+
+    async def run_worker():
+        speech = AdaptiveLocalSpeechSession(
+            session,
+            UnusedClient(),
+            SpeechSessionCallbacks(
+                on_hypothesis=lambda item: _append(finals, item),
+                on_degraded=_noop,
+                on_recovered=_noop,
+                on_audio_gap=lambda reason, _bytes: _append(gaps, reason),
+            ),
+        )
+
+        async def failing_transcribe(_pcm, **_kwargs):
+            if failure.startswith("delivered_then_"):
+                await speech.callbacks.on_hypothesis(
+                    EngineHypothesis(text="نص نهائي", final=True, provider="fake")
+                )
+                speech._final_deliveries += 1
+            if failure.endswith("undelivered"):
+                return False
+            raise RuntimeError("final adapter failed")
+
+        speech._transcribe = failing_transcribe
+        speech._ensure_final_worker()
+        await speech._final_queue.put(
+            AdaptiveLocalSpeechSession.FinalJob(
+                pcm=bytearray(array("h", [400] * 16_000).tobytes()),
+                start=2.0,
+                end=3.0,
+                deduplicate_overlap=False,
+                end_seq=9,
+                boundary_reason="silence",
+                utterance_id="utt-1",
+                fallback_text="  إنما الأعمال   بالنيات ",
+            )
+        )
+        await speech._final_queue.put(None)
+        await speech._final_worker_task
+
+    asyncio.run(run_worker())
+    assert gaps == []
+    assert len(finals) == 1
+    if failure.startswith("delivered_then_"):
+        assert finals[0].text == "نص نهائي"
+    else:
+        assert finals[0].text == "إنما الأعمال بالنيات"
+        assert finals[0].provider.endswith(":preserved-live")
+        assert finals[0].start_seconds == 2.0 and finals[0].end_seconds == 3.0
+        assert finals[0].utterance_id == "utt-1"
+        assert "asr_final_recovery_required" in finals[0].uncertainty_reasons
+
+
 def test_energy_bridge_cannot_turn_steady_room_noise_into_endless_speech(
     tmp_path,
 ):
@@ -3208,7 +3279,7 @@ def test_speechmatics_finalizer_gets_the_full_final_deadline(tmp_path):
     assert elapsed >= 0.03
 
 
-def test_speech_factory_keeps_whisper_streaming_when_cohere_is_selected(tmp_path):
+def test_speech_factory_streams_nemotron_when_cohere_is_selected(tmp_path):
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store, asr_engine="cohere_arabic")
 
@@ -3221,7 +3292,7 @@ def test_speech_factory_keeps_whisper_streaming_when_cohere_is_selected(tmp_path
     nemotron = ReadyClient()
     factory = SpeechProviderFactory(whisper, cohere, nemotron_client=nemotron)
 
-    async def create(prefer_nemotron=False):
+    async def create(prefer_whisperkit=False):
         return await factory.create(
             session,
             SpeechSessionCallbacks(
@@ -3229,17 +3300,17 @@ def test_speech_factory_keeps_whisper_streaming_when_cohere_is_selected(tmp_path
                 on_degraded=lambda _reason: _noop(),
                 on_recovered=lambda _component: _noop(),
             ),
-            prefer_nemotron=prefer_nemotron,
+            prefer_whisperkit=prefer_whisperkit,
         )
 
     async def _noop():
         return None
 
     speech = asyncio.run(create())
-    assert speech.client is whisper
+    assert speech.client is nemotron
     assert speech.final_client is cohere
-    backup = asyncio.run(create(prefer_nemotron=True))
-    assert backup.client is nemotron
+    backup = asyncio.run(create(prefer_whisperkit=True))
+    assert backup.client is whisper
     assert backup.final_client is cohere
 
 
@@ -3257,7 +3328,10 @@ def test_speech_factory_falls_back_when_cohere_is_not_ready(tmp_path):
             return {"available": False}
 
     whisper = ReadyWhisper()
-    factory = SpeechProviderFactory(whisper, UnavailableCohere())
+    nemotron = ReadyWhisper()
+    factory = SpeechProviderFactory(
+        whisper, UnavailableCohere(), nemotron_client=nemotron
+    )
 
     async def create():
         return await factory.create(
@@ -3276,7 +3350,7 @@ def test_speech_factory_falls_back_when_cohere_is_not_ready(tmp_path):
         return None
 
     speech = asyncio.run(create())
-    assert speech.client is whisper
+    assert speech.client is nemotron
     assert speech.final_client is None
     assert degraded == ["cohere_finalizer:unavailable"]
 
@@ -9225,3 +9299,34 @@ def test_event_pages_replay_through_watermark_without_assuming_contiguous_roles(
         cursor = page[-1].seq
 
     assert replayed == audience_sequences
+
+
+def test_handoff_seed_stays_on_pcm16_sample_boundaries(tmp_path):
+    store = LiveStore(tmp_path / "aligned-handoff.sqlite3")
+    session = create_session(store, asr_engine="nemotron")
+    speech = AdaptiveLocalSpeechSession(
+        session,
+        object(),
+        SpeechSessionCallbacks(
+            on_hypothesis=lambda _item: asyncio.sleep(0),
+            on_degraded=lambda _reason: asyncio.sleep(0),
+            on_recovered=lambda _component: asyncio.sleep(0),
+        ),
+    )
+    utterance = array("h", range(-16_000, 16_000)).tobytes()  # 2 s of distinct samples
+    # Decoder-derived voice timestamps are not packet aligned. A silence that
+    # maps to an odd byte count used to start the next stream mid-sample:
+    # every later int16 was byte-shifted noise and Nemotron emitted no words.
+    for silence in (0.2, 0.20004687, 0.5433, 0.77560031):
+        tail = speech._voiced_handoff_tail(utterance, silence)
+        assert len(tail) % 2 == 0, silence
+        assert (len(utterance) - len(tail)) % 2 == 0, silence
+        # The seed must decode to the original samples, not shifted bytes.
+        assert array("h", tail).tolist() == array("h", utterance[-len(tail):]).tolist()
+
+
+def test_pcm_byte_conversion_is_sample_aligned():
+    for seconds in (0.0, 0.00003125, 0.1, 0.5433, 1.2, 1.23456, 2.0000001, 77.56003124999997):
+        assert AdaptiveLocalSpeechSession._pcm_bytes(seconds) % 2 == 0
+    assert AdaptiveLocalSpeechSession._sample_floor(17_385) == 17_384
+    assert AdaptiveLocalSpeechSession._sample_floor(-3) == 0

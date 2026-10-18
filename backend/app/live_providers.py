@@ -24,6 +24,11 @@ from uuid import uuid4
 import httpx
 from websockets.asyncio.client import connect as websocket_connect
 
+try:  # Present with onnxruntime; RMS falls back to pure Python without it.
+    import numpy as _numpy
+except ImportError:  # pragma: no cover - optional acceleration
+    _numpy = None
+
 from .asr_selection import AsrSelectionPolicy
 from .live_models import (
     AsrCandidate,
@@ -2917,6 +2922,28 @@ class AdaptiveLocalSpeechSession:
 
     bytes_per_second = 16_000 * 2
 
+    @classmethod
+    def _pcm_bytes(cls, seconds: float) -> int:
+        """Convert seconds to a PCM16 byte count on a whole-sample boundary.
+
+        Every buffer slice must start and end between two int16 samples. An
+        odd offset shifts all later samples by one byte: the decoder then hears
+        loud noise for the rest of the stream and emits no words at all.
+        """
+        return max(0, int(seconds * cls.bytes_per_second)) & ~1
+
+    @staticmethod
+    def _sample_floor(byte_offset: int) -> int:
+        return max(0, byte_offset) & ~1
+
+    def _voiced_handoff_tail(self, utterance: bytes | bytearray, silence: float) -> bytes:
+        """Return the overlap before trailing silence that seeds the next stream."""
+
+        voice_overlap_bytes = self._pcm_bytes(self.boundary_overlap_seconds)
+        trailing_silence_bytes = min(len(utterance), self._pcm_bytes(silence))
+        voice_end = len(utterance) - trailing_silence_bytes
+        return bytes(utterance[self._sample_floor(voice_end - voice_overlap_bytes):])
+
     @dataclass
     class FinalJob:
         pcm: bytearray
@@ -2989,6 +3016,9 @@ class AdaptiveLocalSpeechSession:
         self._stream_recovery_prefixes: dict[str, str] = {}
         self._stream_recovering = False
         self._last_decoder_text_at = 0.0
+        # Counts finals handed to the pipeline so the ordered worker can tell
+        # whether a failed job already delivered text before it raised.
+        self._final_deliveries = 0
         # A completed acoustic stream hands its voiced tail directly to the
         # second resident manager. Waiting for VAD to reopen after the pause
         # can miss the continuation entirely when the first quiet word is a
@@ -3271,7 +3301,7 @@ class AdaptiveLocalSpeechSession:
         # extending the pause clock for a steady noise floor.
         if self.speech_started_at is not None and processed > previous_processed:
             through = min(len(self.buffer), processed)
-            frame_bytes = int(0.1 * self.bytes_per_second)
+            frame_bytes = self._pcm_bytes(0.1)
             signal_floor = max(55.0, self.noise_floor * 1.22)
             last_signal_end = 0
             for start in range(previous_processed, through, frame_bytes):
@@ -3331,12 +3361,12 @@ class AdaptiveLocalSpeechSession:
         previous_id = self._stream_utterance_id
         prefix = self._stream_stable_text
         processed = min(len(self.buffer), self._stream_processed_bytes)
-        replay_overlap = int(self.boundary_overlap_seconds * self.bytes_per_second)
+        replay_overlap = self._pcm_bytes(self.boundary_overlap_seconds)
         # A decoder that has emitted no text has not established ownership of
         # any linguistic content, even if it acknowledged every audio frame.
         # Replaying only from its processed offset silently discarded the
         # beginning of a textless handoff. Preserve the whole owned buffer.
-        replay_start = (
+        replay_start = self._sample_floor(
             max(0, min(processed, replay_start_bytes))
             if replay_start_bytes is not None
             else 0
@@ -3364,7 +3394,7 @@ class AdaptiveLocalSpeechSession:
             # WebSocket command overwhelms a replacement manager and prevents
             # it from producing text, which then starts an endless replacement
             # loop while the outer capture ring fills up.
-            maximum_unacknowledged = int(3 * 0.56 * self.bytes_per_second)
+            maximum_unacknowledged = self._pcm_bytes(3 * 0.56)
             replay_through = min(
                 len(self.buffer), replay_start + maximum_unacknowledged
             )
@@ -3406,7 +3436,7 @@ class AdaptiveLocalSpeechSession:
             self._stream_replay_start_bytes = 0
         if len(self.buffer) <= self._stream_sent_bytes:
             return
-        maximum_unacknowledged = int(3 * 0.56 * self.bytes_per_second)
+        maximum_unacknowledged = self._pcm_bytes(3 * 0.56)
         unprocessed = max(0, self._stream_sent_bytes - self._stream_processed_bytes)
         if unprocessed >= maximum_unacknowledged:
             if isinstance(self.client, LocalWhisperKitClient):
@@ -3423,7 +3453,7 @@ class AdaptiveLocalSpeechSession:
                 elif (
                     self.session.asr_engine == "cohere_arabic"
                     and len(self.buffer) - self._stream_processed_bytes
-                    >= int(4.0 * self.bytes_per_second)
+                    >= self._pcm_bytes(4.0)
                 ):
                     raise WhisperKitLagging(
                         "WhisperKit is falling behind live audio; switching to Nemotron"
@@ -3442,13 +3472,15 @@ class AdaptiveLocalSpeechSession:
         allowance = max(0, maximum_unacknowledged - unprocessed)
         if allowance <= 0:
             return
-        send_through = min(len(self.buffer), self._stream_sent_bytes + allowance)
+        send_through = self._sample_floor(
+            min(len(self.buffer), self._stream_sent_bytes + allowance)
+        )
         pending = bytes(self.buffer[self._stream_sent_bytes : send_through])
         self._stream_sent_bytes = send_through
         await self._pcm_stream.append(self._stream_utterance_id, pending)
         unprocessed = max(0, self._stream_sent_bytes - self._stream_processed_bytes)
         if (
-            unprocessed >= int(1.12 * self.bytes_per_second)
+            unprocessed >= self._pcm_bytes(1.12)
             and self._stream_progress_at > 0
             and time.monotonic() - self._stream_progress_at >= self.stream_stall_seconds
         ):
@@ -3579,9 +3611,9 @@ class AdaptiveLocalSpeechSession:
                 if self._pre_roll_overlap_bytes > 0
                 else 0.0
             )
-            max_pre_roll = int(max_pre_roll_seconds * self.bytes_per_second)
+            max_pre_roll = self._pcm_bytes(max_pre_roll_seconds)
             if len(self.pre_roll) > max_pre_roll:
-                removed = len(self.pre_roll) - max_pre_roll
+                removed = self._sample_floor(len(self.pre_roll) - max_pre_roll)
                 del self.pre_roll[:removed]
                 self._pre_roll_overlap_bytes = max(
                     0,
@@ -3609,12 +3641,11 @@ class AdaptiveLocalSpeechSession:
             and self._final_queue.empty()
         ):
             self.last_partial_at = now
-            partial_window_bytes = int(
+            partial_window_bytes = self._pcm_bytes(
                 max(
                     2.0,
                     float(os.getenv("ASR_PARTIAL_WINDOW_SECONDS", "8")),
                 )
-                * self.bytes_per_second
             )
             self._schedule_partial(
                 bytes(self.buffer[-partial_window_bytes:]),
@@ -3773,13 +3804,9 @@ class AdaptiveLocalSpeechSession:
             self._frontier_recovery_attempted = True
             replay_start_bytes = 0
             if stable_frontier > 0 and self.speech_started_at is not None:
-                replay_start_bytes = max(
-                    0,
-                    round(
-                        (stable_frontier - self.speech_started_at)
-                        * self.bytes_per_second
-                    )
-                    - int(self.boundary_overlap_seconds * self.bytes_per_second),
+                replay_start_bytes = self._sample_floor(
+                    self._pcm_bytes(stable_frontier - self.speech_started_at)
+                    - self._pcm_bytes(self.boundary_overlap_seconds)
                 )
             await self._recover_stalled_stream(
                 replay_from_start=not bool(stable_frontier),
@@ -3822,7 +3849,7 @@ class AdaptiveLocalSpeechSession:
                 >= self.stream_stall_seconds
             ) and bool(
                 self._stream_sent_bytes - self._stream_processed_bytes
-                >= int(1.12 * self.bytes_per_second)
+                >= self._pcm_bytes(1.12)
             )
             if progress_stalled and self._handoff_no_text_recoveries == 0:
                 self._handoff_no_text_recoveries = 1
@@ -3906,9 +3933,7 @@ class AdaptiveLocalSpeechSession:
             overlap = b""
             handoff_pre_roll = b""
             if (emergency_boundary or rolling_boundary or forced_boundary) and voiced:
-                overlap_bytes = int(
-                    self.boundary_overlap_seconds * self.bytes_per_second
-                )
+                overlap_bytes = self._pcm_bytes(self.boundary_overlap_seconds)
                 overlap = utterance[-overlap_bytes:]
             elif not emergency_boundary:
                 # Keep a short tail in the next stream's pre-roll. It covers
@@ -3917,21 +3942,11 @@ class AdaptiveLocalSpeechSession:
                 # transcript. Unlike an emergency overlap, this remains idle
                 # until new speech is actually detected and cannot create an
                 # empty duplicate utterance during silence.
-                voice_overlap_bytes = int(
-                    self.boundary_overlap_seconds * self.bytes_per_second
-                )
-                trailing_silence_bytes = min(
-                    len(utterance),
-                    max(0, int(silence * self.bytes_per_second)),
-                )
-                voice_end = len(utterance) - trailing_silence_bytes
-                handoff_start = max(0, voice_end - voice_overlap_bytes)
                 # VAD-negative audio can still contain quiet boundary words.
                 # Keep a contiguous tail so the next decoder hears those words
                 # and its timestamps remain aligned with the session clock.
-                handoff_pre_roll = bytes(utterance[handoff_start:])
-            for index in range(len(self.buffer)):
-                self.buffer[index] = 0
+                handoff_pre_roll = self._voiced_handoff_tail(utterance, silence)
+            self.buffer[:] = bytes(len(self.buffer))
             self.buffer.clear()
             self.speech_started_at = None
             self._last_voice_ended_at = self.last_voice_at
@@ -4119,8 +4134,7 @@ class AdaptiveLocalSpeechSession:
             utterance_id = stream_utterance_id or self._active_utterance_id
             self._stream_utterance_id = None
             self._active_utterance_id = None
-            for index in range(len(self.buffer)):
-                self.buffer[index] = 0
+            self.buffer[:] = bytes(len(self.buffer))
             self.buffer.clear()
             if self.callbacks.on_speech_ended is not None:
                 await self.callbacks.on_speech_ended(
@@ -4166,8 +4180,7 @@ class AdaptiveLocalSpeechSession:
             self._pcm_stream = None
             self._stream_utterance_id = None
         self.vad.reset()
-        for index in range(len(self.pre_roll)):
-            self.pre_roll[index] = 0
+        self.pre_roll[:] = bytes(len(self.pre_roll))
         self.pre_roll.clear()
         self._pre_roll_overlap_bytes = 0
         self._stream_recovery_prefixes.clear()
@@ -4217,7 +4230,7 @@ class AdaptiveLocalSpeechSession:
             return
         unprocessed = max(0, self._stream_sent_bytes - self._stream_processed_bytes)
         if (
-            unprocessed >= int(1.12 * self.bytes_per_second)
+            unprocessed >= self._pcm_bytes(1.12)
             and self._stream_progress_at > 0
             and time.monotonic() - self._stream_progress_at >= self.stream_stall_seconds
         ):
@@ -4281,6 +4294,7 @@ class AdaptiveLocalSpeechSession:
                 self._final_queue.task_done()
                 return
             delivered = False
+            deliveries_before = self._final_deliveries
             try:
                 delivered = await self._transcribe(
                     bytes(job.pcm),
@@ -4298,6 +4312,13 @@ class AdaptiveLocalSpeechSession:
                         if job.stream_sent_bytes is not None else b""
                     ),
                 )
+                if not delivered:
+                    # Text may already have reached the pipeline before a
+                    # follow-up callback failed; never deliver it twice.
+                    delivered = (
+                        self._final_deliveries != deliveries_before
+                        or await self._deliver_preserved_final(job)
+                    )
                 if not delivered:
                     # A final job is the last owner of this immutable buffer.
                     # If an unexpected adapter/callback failure prevented text
@@ -4320,13 +4341,20 @@ class AdaptiveLocalSpeechSession:
                     await self.callbacks.on_degraded(
                         f"asr_final_worker:{type(exc).__name__}"
                     )
-                    await self._emit_audio_gap(
-                        "asr_final_worker_failure",
-                        len(job.pcm),
-                        job.start,
-                        job.end,
-                    )
-                    delivered = True
+                    if self._final_deliveries != deliveries_before:
+                        # Text for this interval already reached the pipeline;
+                        # only a follow-up callback failed.
+                        delivered = True
+                    else:
+                        delivered = await self._deliver_preserved_final(job)
+                    if not delivered:
+                        await self._emit_audio_gap(
+                            "asr_final_worker_failure",
+                            len(job.pcm),
+                            job.start,
+                            job.end,
+                        )
+                        delivered = True
                 except Exception:
                     # Keep the capture ring unacknowledged for replay if even
                     # the gap accounting callback is unavailable.
@@ -4380,9 +4408,48 @@ class AdaptiveLocalSpeechSession:
 
     @staticmethod
     def _erase_audio(pcm: bytearray) -> None:
-        for index in range(len(pcm)):
-            pcm[index] = 0
+        pcm[:] = bytes(len(pcm))
         pcm.clear()
+
+    async def _deliver_preserved_final(self, job: "AdaptiveLocalSpeechSession.FinalJob") -> bool:
+        """Publish the live hypothesis when the final decode path failed.
+
+        The ordered live text is weaker than a final decode, but it is real
+        accepted speech. Holding it for review is better than turning a fully
+        transcribed interval into an audio gap.
+        """
+
+        preserved = " ".join(job.fallback_text.split()).strip()
+        if not preserved:
+            return False
+        if job.deduplicate_overlap and self._last_final_text:
+            preserved = self._trim_text_overlap(self._last_final_text, preserved)
+            if not preserved:
+                return False
+        hypothesis = EngineHypothesis(
+            text=preserved,
+            stable_text=preserved,
+            final=True,
+            provider=f"{getattr(self.client, 'model', 'local-asr')}:preserved-live",
+            checkpoint_verification="timed_out",
+            uncertainty_reasons=["asr_final_recovery_required"],
+            start_seconds=job.start,
+            end_seconds=job.end,
+            boundary_reason=job.boundary_reason,
+            boundary_pause_seconds=job.boundary_pause_seconds,
+            utterance_id=job.utterance_id or job.stream_utterance_id,
+        )
+        try:
+            if self.callbacks.on_final_audio is not None:
+                await self.callbacks.on_final_audio(hypothesis, bytes(job.pcm))
+            await self.callbacks.on_hypothesis(hypothesis)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        self._final_deliveries += 1
+        self._last_final_text = preserved
+        return True
 
     async def _emit_audio_gap(
         self,
@@ -4643,10 +4710,7 @@ class AdaptiveLocalSpeechSession:
                         and "asr_native_empty_final_recovered"
                         not in hypothesis.uncertainty_reasons
                         and len(pcm)
-                        > int(
-                            (self.boundary_overlap_seconds + 0.6)
-                            * self.bytes_per_second
-                        )
+                        > self._pcm_bytes((self.boundary_overlap_seconds + 0.6))
                     ):
                         # The native final decoded only the deliberately
                         # replayed prefix even though it owned additional PCM.
@@ -4668,10 +4732,7 @@ class AdaptiveLocalSpeechSession:
                                 hypothesis = recovered
                                 raw_text = recovered_raw
                 if not hypothesis.text.strip():
-                    overlap_only = deduplicate_overlap and len(pcm) <= int(
-                        (self.boundary_overlap_seconds + 0.6)
-                        * self.bytes_per_second
-                    )
+                    overlap_only = deduplicate_overlap and len(pcm) <= self._pcm_bytes((self.boundary_overlap_seconds + 0.6))
                     if overlap_only:
                         return True
                     if deduplicate_overlap:
@@ -4714,6 +4775,8 @@ class AdaptiveLocalSpeechSession:
                 if self.callbacks.on_final_audio is not None:
                     await self.callbacks.on_final_audio(hypothesis, pcm)
             await self.callbacks.on_hypothesis(hypothesis)
+            if hypothesis.final:
+                self._final_deliveries += 1
             if not any(failure.startswith("local_asr:") for failure in engine_failures):
                 await self.callbacks.on_recovered("local_asr")
             if final and self.final_client is not None:
@@ -4773,9 +4836,7 @@ class AdaptiveLocalSpeechSession:
                     hypothesis.text,
                 )
             if not hypothesis.text.strip():
-                if len(pcm) <= int(
-                    (self.boundary_overlap_seconds + 0.6) * self.bytes_per_second
-                ):
+                if len(pcm) <= self._pcm_bytes((self.boundary_overlap_seconds + 0.6)):
                     return True
                 await self.callbacks.on_degraded(
                     "local_asr_overlap_only_final:unresolved"
@@ -4797,6 +4858,8 @@ class AdaptiveLocalSpeechSession:
             if self.callbacks.on_final_audio is not None:
                 await self.callbacks.on_final_audio(hypothesis, pcm)
             await self.callbacks.on_hypothesis(hypothesis)
+            if hypothesis.final:
+                self._final_deliveries += 1
             if recovered:
                 await self.callbacks.on_recovered("local_asr")
             return True
@@ -5362,6 +5425,10 @@ class AdaptiveLocalSpeechSession:
     def _rms(pcm: bytes) -> float:
         if len(pcm) < 2:
             return 0.0
+        if _numpy is not None:
+            # Runs for every packet and replayed frame on the event loop.
+            samples = _numpy.frombuffer(pcm, dtype=_numpy.int16, count=len(pcm) // 2)
+            return float(_numpy.sqrt(_numpy.mean(samples.astype(_numpy.float64) ** 2)))
         view = memoryview(pcm).cast("h")
         return (sum(sample * sample for sample in view) / len(view)) ** 0.5
 
@@ -5388,7 +5455,7 @@ class SpeechProviderFactory:
         session: LiveSession,
         callbacks: SpeechSessionCallbacks,
         *,
-        prefer_nemotron: bool = False,
+        prefer_whisperkit: bool = False,
     ):
         nemotron_status, whisper_status, cohere_status, speechmatics_status = await asyncio.gather(
             self.nemotron_client.status(),
@@ -5397,12 +5464,18 @@ class SpeechProviderFactory:
             self.speechmatics_client.status(),
         )
         client = self.whisper_client
+        # Cohere-assisted sessions use Nemotron for the immediate live view.
+        # WhisperKit re-decodes the whole utterance on every snapshot and
+        # cannot keep up with continuous speech, so it is only the backup.
+        cohere_live_nemotron = (
+            session.asr_engine == "cohere_arabic" and not prefer_whisperkit
+        )
         if session.asr_engine in {"adaptive", "nemotron", "speechmatics"} or (
-            prefer_nemotron and session.asr_engine == "cohere_arabic"
+            cohere_live_nemotron
         ):
             if nemotron_status["available"]:
                 client = self.nemotron_client
-            elif session.asr_engine == "adaptive":
+            elif session.asr_engine in {"adaptive", "cohere_arabic"}:
                 if not whisper_status["available"]:
                     whisper_status[
                         "available"

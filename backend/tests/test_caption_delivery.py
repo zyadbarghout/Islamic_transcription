@@ -223,6 +223,37 @@ def test_standby_partial_rebinds_cumulative_text_before_final(tmp_path):
     pipeline.clear_session_transient(session.id)
 
 
+def test_rebound_standby_does_not_repeat_the_retired_managers_final(tmp_path):
+    from app.live_service import LivePipeline
+    store, session, broker, _ = setup_store(tmp_path, asr_engine="adaptive")
+    pipeline = LivePipeline(store, broker, None, None)
+    opening = "إن الحمد لله نحمده ونستعينه ونستغفره ونعوذ بالله من شرور أنفسنا"
+    continuation = "ومن سيئات أعمالنا"
+    pipeline._save_partial_draft_locked(session.id, EngineHypothesis(
+        text=opening, stable_text=opening, final=False, provider="nemotron",
+        utterance_id="primary", start_seconds=0, end_seconds=29,
+    ))
+    pipeline._save_partial_draft_locked(session.id, EngineHypothesis(
+        text=opening, stable_text=opening, final=False, provider="nemotron",
+        utterance_id="standby", start_seconds=27, end_seconds=31,
+    ))
+    # The retired primary still delivers its final for the same words, while
+    # the standby manager already holds speech beyond that final's end.
+    final = pipeline._save_final_draft_locked(session.id, EngineHypothesis(
+        text=opening, stable_text=opening, final=True, provider="nemotron",
+        utterance_id="primary", start_seconds=0, end_seconds=29,
+    ), opening)
+    assert pipeline._draft_display_text(final).split() == opening.split()
+    later = pipeline._save_partial_draft_locked(session.id, EngineHypothesis(
+        text=f"{opening} {continuation}", stable_text=f"{opening} {continuation}",
+        final=False, provider="nemotron", utterance_id="standby",
+        start_seconds=27, end_seconds=33, stream_revision=1,
+    ))
+    assert later is not None
+    assert pipeline._draft_display_text(later).split() == f"{opening} {continuation}".split()
+    pipeline.clear_session_transient(session.id)
+
+
 def test_rebase_keeps_only_unresolved_corrections():
     old = "قال أحمد إن الخبر صحيح اليوم"
     candidate = AsrCandidate(text="قال محمد إن الخبر سليم اليوم", provider="cohere", selected=False)
