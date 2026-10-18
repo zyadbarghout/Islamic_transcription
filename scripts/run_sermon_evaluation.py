@@ -133,10 +133,17 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
             semantic_completion_probe=references.has_complete_quran_ending,
             semantic_continuation_probe=references.has_likely_quran_continuation,
         )
+        if args.translation == "none":
+            translations = EvaluationTranslations()
+        else:
+            from app.live_providers import TranslationProviderSet
+
+            translations = TranslationProviderSet()
+        locales = ["en"] if args.translation == "none" else ["en", "de"]
         pipeline = LivePipeline(
             store,
             broker,
-            EvaluationTranslations(),
+            translations,
             TextRelay(),
             adaptive_finalizer=cohere,
         )
@@ -144,11 +151,12 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
             LiveSessionCreate(
                 title=f"Evaluation {window['id']}",
                 speaker="SAT benchmark",
-                mode="local_only",
+                mode="cloud_allowed" if args.translation == "deepl" else "local_only",
                 asr_engine=args.mode,
+                translation_engine="deepl" if args.translation == "deepl" else "local",
                 source_locale="ar-SA",
                 target_locale="en",
-                target_locales=["en"],
+                target_locales=locales,
                 input_profile="line",
                 # Same default as the studio, so the report shows how many
                 # captions would wait for a moderator at a real venue.
@@ -157,7 +165,9 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
                 phrase_hints=[],
             ),
             selected_asr=args.mode,
-            selected_translation="evaluation-disabled",
+            selected_translation=(
+                "evaluation-disabled" if args.translation == "none" else args.translation
+            ),
         )
         if args.mode == "adaptive":
             await cohere.warm_for_session(str(session.id))
@@ -166,9 +176,13 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
         await stream.start()
         engine_status = await nemotron.status()
         packet_size = 3_200
+        # Wall time each 100 ms packet entered the pipeline: the moment the
+        # audience would have heard it. Caption latency is measured from here.
+        push_times: list[float] = []
         for seq, offset in enumerate(range(0, len(pcm), packet_size)):
             while stream.buffered_seconds > 2.0:
                 await asyncio.sleep(0.01)
+            push_times.append(time.time())
             await stream.push(seq, pcm[offset : offset + packet_size])
             # The native streaming sidecar acknowledges transport before its
             # decoder has necessarily emitted callbacks. Preserve enough
@@ -184,6 +198,19 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
         wall_seconds = time.perf_counter() - started
         segments = store.segments(session.id)
         events = store.events_after(session.id, 0)
+        first_event: dict[tuple[str, str], float] = {}
+        for event in events:
+            if event.segment_id is not None:
+                first_event.setdefault(
+                    (str(event.segment_id), event.type), event.occurred_at.timestamp()
+                )
+
+        def latency(segment, event_type: str) -> float | None:
+            at = first_event.get((str(segment.id), event_type))
+            if at is None or not push_times:
+                return None
+            spoken = push_times[min(len(push_times) - 1, int(segment.end_seconds * 10))]
+            return round(at - spoken, 2)
         if args.mode == "adaptive":
             await cohere.release_session(str(session.id))
 
@@ -260,6 +287,12 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
                 "review_reasons": list(segment.review_reasons),
                 "start_seconds": segment.start_seconds,
                 "end_seconds": segment.end_seconds,
+                # Seconds from the caption's last spoken word to each stage.
+                "latency_s": {
+                    "committed": latency(segment, "semantic.unit_ready"),
+                    "translated": latency(segment, "segment.bundle_ready"),
+                    "published": latency(segment, "segment.published"),
+                },
                 "asr_provider": segment.asr_provider,
                 "asr_candidates": [
                     candidate.model_dump(mode="json")
@@ -413,6 +446,12 @@ def main() -> int:
         help="Audio speed-up in accelerated mode (default: 4x)",
     )
     parser.add_argument("--ids", nargs="*")
+    parser.add_argument(
+        "--translation",
+        choices=("none", "local", "deepl"),
+        default="none",
+        help="Translate captions for real (EN+DE) to measure end-to-end latency",
+    )
     parser.add_argument(
         "--review-policy",
         choices=("fast_safe_auto", "review_all"),

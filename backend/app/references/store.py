@@ -35,13 +35,34 @@ def best_window_similarity(query: str, candidate: str) -> tuple[float, float]:
     if len(search_tokens) <= len(target_tokens) + 2:
         ranked_windows.append((0.0, search_tokens))
     else:
+        # Same overlap as rebuilding set(window) per position, maintained with
+        # a sliding token count: this ran ~7k times per caption lookup.
         for size in range(max(2, len(target_tokens) - 1), len(target_tokens) + 2):
+            counts: dict[str, int] = {}
+            shared = 0
+            for token in search_tokens[:size]:
+                counts[token] = counts.get(token, 0) + 1
+                if counts[token] == 1 and token in target_set:
+                    shared += 1
             for start in range(len(search_tokens) - size + 1):
-                window = search_tokens[start:start + size]
-                overlap = len(target_set & set(window)) / max(1, min(len(target_set), len(set(window))))
-                ranked_windows.append((overlap, window))
+                if start:
+                    leaving = search_tokens[start - 1]
+                    counts[leaving] -= 1
+                    if counts[leaving] == 0:
+                        del counts[leaving]
+                        if leaving in target_set:
+                            shared -= 1
+                    entering = search_tokens[start + size - 1]
+                    counts[entering] = counts.get(entering, 0) + 1
+                    if counts[entering] == 1 and entering in target_set:
+                        shared += 1
+                overlap = shared / max(1, min(len(target_set), len(counts)))
+                ranked_windows.append((overlap, start, size))
         ranked_windows.sort(key=lambda item: item[0], reverse=True)
-        ranked_windows = ranked_windows[:6]
+        ranked_windows = [
+            (overlap, search_tokens[start:start + size])
+            for overlap, start, size in ranked_windows[:6]
+        ]
     for precomputed_overlap, window in ranked_windows:
         window_text = " ".join(window)
         target_text = " ".join(target_tokens)
@@ -739,9 +760,21 @@ class LocalReferenceStore:
                     f'"{token}"' for token in rare_tokens
                 )
             )
+            # Rank inside the FTS index first and join only the leading
+            # candidates. Joining every match (often tens of thousands of wide
+            # rows) before sorting cost up to seconds per caption. The source
+            # CASE only breaks exact bm25 ties, which the 4x margin preserves.
+            candidate_limit = max(80, limit * 12)
             rows.extend(
                 db.execute(
                     """
+                    WITH ranked AS (
+                        SELECT rowid, bm25(hadiths_fts) AS score
+                        FROM hadiths_fts
+                        WHERE hadiths_fts MATCH ?
+                        ORDER BY score
+                        LIMIT ?
+                    )
                     SELECT h.hadith_key, h.collection, h.hadith_number, h.arabic_text, h.normalized_text,
                            h.arabic_matn, h.normalized_matn,
                            h.english_text, h.grade, h.source_name, h.source_url,
@@ -751,10 +784,9 @@ class LocalReferenceStore:
                            h.bibliographic_references_json,
                            h.source_attribution,
                            h.clause_alignments_json
-                    FROM hadiths_fts
-                    JOIN hadiths AS h ON h.rowid = hadiths_fts.rowid
-                    WHERE hadiths_fts MATCH ?
-                    ORDER BY bm25(hadiths_fts),
+                    FROM ranked
+                    JOIN hadiths AS h ON h.rowid = ranked.rowid
+                    ORDER BY ranked.score,
                         CASE
                             WHEN h.source_name LIKE 'HadeethEnc reviewed%' THEN 0
                             WHEN h.source_name LIKE 'Reviewed corpus · %' THEN 0
@@ -765,7 +797,7 @@ class LocalReferenceStore:
                         END
                     LIMIT ?
                     """,
-                    (fts_query, max(80, limit * 12)),
+                    (fts_query, candidate_limit * 4, candidate_limit),
                 ).fetchall()
             )
             # The broad English corpus contains many duplicate narrations. A

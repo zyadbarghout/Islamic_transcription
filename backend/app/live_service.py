@@ -520,6 +520,8 @@ class LivePipeline:
         self._semantic_best_token_boundary: dict[UUID, TokenBoundaryReconciliation] = {}
         self._semantic_settle_tasks: dict[UUID, asyncio.Task] = {}
         self._semantic_hard_deadline_tasks: dict[UUID, asyncio.Task] = {}
+        # Sessions currently waiting for a sentence to continue. This is normal
+        # speech, reported as semantic.waiting, never as a degraded pipeline.
         self._semantic_wait_degraded: set[UUID] = set()
         self._pause_profiles: dict[UUID, deque[float]] = defaultdict(
             lambda: deque(maxlen=24)
@@ -3169,7 +3171,7 @@ class LivePipeline:
                                     self._semantic_wait_degraded.add(session_id)
                                     self.broker.publish(
                                         session_id,
-                                        "pipeline.degraded",
+                                        "semantic.waiting",
                                         {
                                             "component": "semantic_assembly",
                                             "reason": "incomplete_semantic_unit_waiting_for_continuation",
@@ -4473,7 +4475,7 @@ class LivePipeline:
                         self._semantic_wait_degraded.add(session_id)
                         self.broker.publish(
                             session_id,
-                            "pipeline.degraded",
+                            "semantic.waiting",
                             {
                                 "component": "semantic_assembly",
                                 "reason": "incomplete_semantic_unit_waiting_for_continuation",
@@ -4573,7 +4575,7 @@ class LivePipeline:
                 self._semantic_wait_degraded.discard(session_id)
                 self.broker.publish(
                     session_id,
-                    "pipeline.recovered",
+                    "semantic.resumed",
                     {"component": "semantic_assembly"},
                 )
             ranked, boundary_times = self._rank_draft_boundaries(
@@ -4862,7 +4864,7 @@ class LivePipeline:
                 self._semantic_wait_degraded.discard(session_id)
                 self.broker.publish(
                     session_id,
-                    "pipeline.recovered",
+                    "semantic.resumed",
                     {"component": "semantic_assembly"},
                 )
 
