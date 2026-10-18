@@ -9,8 +9,10 @@ check that can catch what you touched:
 | --- | ---: | :---: | --- |
 | `make test` | ~1 min | no | logic regressions in v2 (the disabled v1 lecture API is skipped; `make test-legacy` runs it) |
 | `make check` | ~3 min | no | the above + TypeScript + browser e2e of the studio |
-| `make eval-quick` | ~2 min | yes | one real 5-minute sermon at 4x through the production pipeline: lost or duplicated captions, stalls, WER |
-| `make eval` | ~17 min | yes | the full 60-minute development split with human transcripts |
+| `make eval-quick` | ~2 min | yes | one real 5-minute sermon at 3x through the production default (Verified): lost or duplicated captions, stalls, WER, holds |
+| `make eval` | ~20 min | yes | the full 60-minute development split with human transcripts, production default |
+| `make caption-report R=…` | seconds | no | for any report: WER, caption length, and how wrong held vs published captions are |
+| `make eval-fast` | ~17 min | yes | the same split in Fast mode (Nemotron only) |
 | `make eval-translation` | ~10 min | yes + DeepL | whether caption errors come from ASR or from translation |
 | `make eval-translators` | ~10 min | yes + DeepL | blind side-by-side of translators on 30 real captions |
 
@@ -27,6 +29,48 @@ reference Arabic and once from the ASR Arabic — and scores both against a
 DeepL translation of the reference. `mt_only` measures the translator,
 `asr_loss` measures what ASR errors cost the audience. It writes the worst
 captions to a Markdown file for a human to read.
+
+### The default, and why
+
+There is one default, set in code (`backend/app/live_models.py`) and mirrored
+by the studio. Every other choice lives under Advanced and is per session.
+
+| Setting | Default | Evidence |
+| --- | --- | --- |
+| Transcription | Verified: Nemotron live words, each caption checked by Cohere | dev split 7.5% WER vs 14.3% Fast; held-out 5.4% |
+| Caption delivery | derived: Verified waits for its check, Fast shows at once | whole-sentence captions, no live preview |
+| Translation | Automatic: DeepL with previous-caption context when `DEEPL_API_KEY` is set, otherwise local Hy-MT; falls back to Hy-MT for 60 s if DeepL fails | blind review: 3/30 major errors vs 6/30 (Hy-MT 7B) and 18/30 (1.8B) |
+| Caption length | ~7 s target; a complete clause followed by a real breath may close from 6 words | median 12.0 s -> 9.9 s on the held-out split |
+
+The checkpoint-verification mode (`COHERE_CHECKPOINT_VERIFICATION`) and
+the delivery/engine environment overrides were removed: they were worse on
+every measured axis or let `.env` silently disagree with the studio.
+
+### Verified-mode accuracy, 2026-10-18
+
+Production default, accelerated pace (which overloads Cohere a little, so a
+few more captions time out than at real time):
+
+| Change (cumulative) | dev WER | held-out WER | captions held |
+| --- | ---: | ---: | ---: |
+| Per-caption Cohere check (start of day) | 9.8% | 6.9% | 19% (dev) / 18% (held-out) |
+| + re-attach detached و/ف prefixes from Cohere | 9.3% | | 28%* |
+| + drop Cohere words outside the caption's own edges, reject Latin-script output, shorter captions | 7.6% | | 23% |
+| + Arabic punctuation no longer counts as a different word | 7.5% | 5.4% | 21% (dev) / 4% (held-out) |
+
+\* run-to-run noise in the hold count at accelerated pace is large.
+
+The biggest single gain came from edge trimming. Cohere hears a little audio
+overlap on each side of a caption and often returned the neighbouring
+caption's first or last words, so those words were shown twice (insertions
+fell from 217 to 110 on the dev split). Held captions are genuinely worse:
+held for engine disagreement 25% WER vs 4.7% for published captions
+(`make caption-report`), so holding them remains the safe choice.
+
+Speed: DeepL no longer shares the single local GPU lease with Cohere (Cohere
+queue wait fell from ~0.4 s, worst 3.7 s, to 0), and with DeepL each caption
+is translated while Cohere is still checking it. The result is reused when
+Cohere confirms the words (about half of captions).
 
 ### Translator comparison, 2026-10-18
 

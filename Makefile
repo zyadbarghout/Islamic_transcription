@@ -1,4 +1,4 @@
-.PHONY: install build-ui dev dev-ui test test-legacy typecheck check eval-quick eval eval-translation eval-translators up down
+.PHONY: install build-ui dev dev-ui test test-legacy typecheck check eval-quick eval eval-fast caption-report eval-translation eval-translators up down
 
 PY = PYTHONPATH=backend uv run
 # Real-audio evaluations use the running local sidecars (Nemotron, Hy-MT,
@@ -34,14 +34,28 @@ check: test typecheck
 	npm run test:unit --prefix frontend-live
 	npm run test:e2e --prefix frontend-live
 
-# ~2 min: one real 5-minute sermon through the production pipeline at 4x.
-# Catches lost/duplicated captions and stalls that unit tests cannot.
+# Both run the production default: Nemotron live + Cohere check per caption
+# (Verified mode). Accelerated pace overloads Cohere a little, so a few more
+# captions time out than at real time.
+# ~2 min: one real 5-minute sermon. Catches lost/duplicated captions and
+# stalls that unit tests cannot.
 eval-quick:
-	$(EVAL) --split dev --mode nemotron --ids sat_sermon_1_dev --output $(RESULTS)/quick.json
+	$(EVAL) --split dev --mode adaptive --caption-delivery verified --ids sat_sermon_1_dev --output $(RESULTS)/quick.json
+	$(PY) python scripts/caption_report.py $(RESULTS)/quick.json
 
-# ~17 min: the full 60-minute development split with human transcripts.
+# ~20 min: the full 60-minute development split with human transcripts.
 eval:
-	$(EVAL) --split dev --mode nemotron --output $(RESULTS)/dev-latest.json
+	$(EVAL) --split dev --mode adaptive --caption-delivery verified --output $(RESULTS)/dev-latest.json
+	$(PY) python scripts/caption_report.py $(RESULTS)/dev-latest.json
+
+# ~17 min: Fast mode (Nemotron only, no Cohere check).
+eval-fast:
+	$(EVAL) --split dev --mode nemotron --output $(RESULTS)/dev-fast.json
+
+# WER, caption length and how wrong held vs published captions are, for any
+# report: make caption-report R=benchmarks/results/sermon-v1/dev-latest.json
+caption-report:
+	$(PY) python scripts/caption_report.py $(R)
 
 # ~10 min after `make eval`: is a bad caption caused by ASR or by translation?
 eval-translation:

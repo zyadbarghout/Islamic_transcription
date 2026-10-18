@@ -245,6 +245,7 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
                 return None
             spoken = push_times[min(len(push_times) - 1, int(segment.end_seconds * 10))]
             return round(at - spoken, 2)
+        speculative_translations = dict(pipeline._speculative_translation_stats)
         if args.mode == "adaptive":
             await cohere.release_session(str(session.id))
 
@@ -298,6 +299,7 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
     return {
         "id": window["id"],
         "split": window["split"],
+        "speculative_translations": speculative_translations,
         "audio_path": str(audio_path),
         "audio_seconds": audio_seconds,
         "speech_seconds": window.get("duration_seconds", audio_seconds),
@@ -441,10 +443,12 @@ async def main_async(args) -> int:
         print(f"[{index}/{len(windows)}] Evaluating {window['id']}...", flush=True)
         results.append(await evaluate_window(window, args, annotations))
         validity = "valid" if results[-1]["valid_run"] else "INVALID"
-        print(f"  WER {results[-1]['score']['wer']:.1%}, RTF {results[-1]['real_time_factor']:.2f}, {validity}", flush=True)
+        wer = f"WER {results[-1]['score']['wer']:.1%}" if results[-1]["reference_text"] else "no transcript"
+        print(f"  {wer}, RTF {results[-1]['real_time_factor']:.2f}, {validity}", flush=True)
     output = Path(args.output) if args.output else DEFAULT_RESULTS / f"{args.split}-{args.mode}-{args.pace}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
-    valid_results = [row for row in results if row["valid_run"]]
+    # --wav recordings have no human transcript and cannot be scored.
+    valid_results = [row for row in results if row["valid_run"] and row["reference_text"]]
     total_reference = " ".join(row["reference_text"] for row in valid_results)
     total_hypothesis = " ".join(row["hypothesis_text"] for row in valid_results)
     report = {
@@ -473,7 +477,7 @@ async def main_async(args) -> int:
     if report["aggregate_score"] is not None:
         print(f"Aggregate WER: {report['aggregate_score']['wer']:.1%}")
     else:
-        print("Aggregate WER: unavailable (all runs invalid)")
+        print("Aggregate WER: unavailable (no valid run with a human transcript)")
     print(f"Report: {output}")
     return 0
 
