@@ -2922,6 +2922,11 @@ class AdaptiveLocalSpeechSession:
 
     bytes_per_second = 16_000 * 2
 
+    def _logical_id(self, utterance_id: str | None) -> str | None:
+        if utterance_id is None:
+            return None
+        return self._logical_utterances.get(utterance_id, utterance_id)
+
     @classmethod
     def _pcm_bytes(cls, seconds: float) -> int:
         """Convert seconds to a PCM16 byte count on a whole-sample boundary.
@@ -3014,6 +3019,14 @@ class AdaptiveLocalSpeechSession:
         self._stream_replay_start_bytes = 0
         self._stream_progress_event = asyncio.Event()
         self._stream_recovery_prefixes: dict[str, str] = {}
+        # An internal stream replacement continues the same spoken utterance.
+        # The pipeline tracks committed (already captioned) words per
+        # utterance id, so every replacement reports its predecessor's logical
+        # id with monotonically continued revisions. A fresh id made the
+        # pipeline caption the recovered prefix a second time.
+        self._logical_utterances: dict[str, str] = {}
+        self._revision_bases: dict[str, int] = {}
+        self._logical_revisions: dict[str, int] = {}
         self._stream_recovering = False
         self._last_decoder_text_at = 0.0
         # Counts finals handed to the pipeline so the ordered worker can tell
@@ -3242,7 +3255,12 @@ class AdaptiveLocalSpeechSession:
                 if self.callbacks.on_handoff_state is not None:
                     await self.callbacks.on_handoff_state(False)
         hypothesis.stable_text = stable_text
-        hypothesis.utterance_id = utterance_id
+        logical_id = self._logical_id(utterance_id)
+        hypothesis.utterance_id = logical_id
+        hypothesis.stream_revision += self._revision_bases.get(utterance_id, 0)
+        self._logical_revisions[logical_id] = max(
+            self._logical_revisions.get(logical_id, 0), hypothesis.stream_revision
+        )
         if hypothesis.text != self._stream_partial_text or stable_text != self._stream_stable_text:
             self._last_decoder_text_at = self._elapsed_seconds
         self._stream_partial_text = hypothesis.text
@@ -3341,8 +3359,14 @@ class AdaptiveLocalSpeechSession:
         *,
         replay_from_start: bool = False,
         replay_start_bytes: int | None = None,
+        report_degraded: bool = True,
     ) -> None:
-        """Replace a decoder stream without dropping accepted capture audio."""
+        """Replace a decoder stream without dropping accepted capture audio.
+
+        ``report_degraded=False`` is for planned, lossless re-seeding (the
+        30-second frontier rotation). It is routine during long continuous
+        speech and must not surface as a degraded pipeline to the moderator.
+        """
 
         if self._stream_recovering:
             # The replacement stream has itself failed to acknowledge replay.
@@ -3374,7 +3398,8 @@ class AdaptiveLocalSpeechSession:
             else max(0, processed - replay_overlap)
         )
         try:
-            await self.callbacks.on_degraded("local_asr_stream:stalled_recovering")
+            if report_degraded:
+                await self.callbacks.on_degraded("local_asr_stream:stalled_recovering")
             await self._pcm_stream.discard(previous_id)
             self._stream_recovery_prefixes.pop(previous_id, None)
             replacement_id = await self._pcm_stream.start_utterance(
@@ -3388,6 +3413,9 @@ class AdaptiveLocalSpeechSession:
             )
             self._stream_utterance_id = replacement_id
             self._active_utterance_id = replacement_id
+            logical_id = self._logical_id(previous_id)
+            self._logical_utterances[replacement_id] = logical_id
+            self._revision_bases[replacement_id] = self._logical_revisions.get(logical_id, 0)
             self._stream_recovery_prefixes[replacement_id] = prefix
             # Replay through the same bounded in-flight window as ordinary
             # capture. Sending an entire 20-90 second retained buffer in one
@@ -3811,6 +3839,7 @@ class AdaptiveLocalSpeechSession:
             await self._recover_stalled_stream(
                 replay_from_start=not bool(stable_frontier),
                 replay_start_bytes=replay_start_bytes,
+                report_degraded=False,
             )
             return
         emergency_boundary = self.buffered_seconds >= self.emergency_buffer_seconds
@@ -4437,7 +4466,7 @@ class AdaptiveLocalSpeechSession:
             end_seconds=job.end,
             boundary_reason=job.boundary_reason,
             boundary_pause_seconds=job.boundary_pause_seconds,
-            utterance_id=job.utterance_id or job.stream_utterance_id,
+            utterance_id=self._logical_id(job.utterance_id or job.stream_utterance_id),
         )
         try:
             if self.callbacks.on_final_audio is not None:
@@ -4752,7 +4781,7 @@ class AdaptiveLocalSpeechSession:
             hypothesis.end_seconds = end
             hypothesis.boundary_reason = boundary_reason
             hypothesis.boundary_pause_seconds = boundary_pause_seconds
-            hypothesis.utterance_id = (
+            hypothesis.utterance_id = self._logical_id(
                 utterance_id or stream_utterance_id or hypothesis.utterance_id
             )
             if final:
@@ -4854,7 +4883,7 @@ class AdaptiveLocalSpeechSession:
             hypothesis.end_seconds = end
             hypothesis.boundary_reason = boundary_reason
             hypothesis.boundary_pause_seconds = boundary_pause_seconds
-            hypothesis.utterance_id = utterance_id
+            hypothesis.utterance_id = self._logical_id(utterance_id)
             if self.callbacks.on_final_audio is not None:
                 await self.callbacks.on_final_audio(hypothesis, pcm)
             await self.callbacks.on_hypothesis(hypothesis)
