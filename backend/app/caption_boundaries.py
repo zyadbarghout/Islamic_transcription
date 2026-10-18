@@ -6,8 +6,8 @@ import os
 import time
 
 from .semantic_boundaries import (
-    TokenBoundaryReconciliation, rank_token_boundary_candidates, right_context_continues,
-    score_boundary, starts_new_discourse,
+    TokenBoundaryReconciliation, boundary_tokens, rank_token_boundary_candidates,
+    right_context_continues, score_boundary, starts_new_discourse,
 )
 
 
@@ -17,6 +17,19 @@ TARGET_CAPTION_SECONDS = 7.0
 TARGET_CAPTION_WORDS = 10
 SHORT_CAPTION_MIN_WORDS = 6
 SHORT_CAPTION_MIN_SECONDS = 3.5
+# Flowing speech often has no measurable pause between clauses, so a caption
+# kept growing to 20-30 s. Once a draft is this long, a complete left clause
+# followed by one of these clause openers may close it without a pause.
+LONG_CAPTION_SECONDS = 10.0
+LONG_CAPTION_WORDS = 18
+# Deliberately excluded: الا/إلا ("لا إله | إلا الله" would show "there is no
+# god" alone), ولا/فلا, كما, وهو/وهي and bare اذا, which usually continue the
+# sentence.
+CLAUSE_OPENERS = frozenset({
+    "فان", "وان", "لكن", "ولكن", "بل", "اما", "واما", "وقد", "فقد", "لقد",
+    "فكم", "وكم", "فهما", "فهو", "فهي", "فهم", "قال", "وقال", "فقال",
+    "فيا", "ويا", "ومما", "فاذا", "واذا", "وانما", "انما", "فاتقوا", "واعلموا", "فاعلموا",
+})
 
 
 def choose_caption_boundaries(
@@ -59,7 +72,17 @@ def choose_caption_boundaries(
         if decision.incomplete or decision.continuation_likely:
             reject(left, "left_incomplete")
             continue
-        meaningful = explicit or left in pauses or starts_new_discourse(candidate.right_text)
+        left_seconds = times[left] - start_seconds if start_seconds is not None else None
+        long_draft = left >= LONG_CAPTION_WORDS or (
+            left_seconds is not None and left_seconds >= LONG_CAPTION_SECONDS
+        )
+        right_tokens = boundary_tokens(candidate.right_text)
+        clause_opener = bool(
+            long_draft and left >= 10 and right_tokens and right_tokens[0] in CLAUSE_OPENERS
+            and len(right_tokens) >= 2
+        )
+        meaningful = (explicit or left in pauses or starts_new_discourse(candidate.right_text)
+                      or clause_opener)
         if not meaningful:
             reject(left, "not_meaningful")
             continue
@@ -69,7 +92,6 @@ def choose_caption_boundaries(
         # caption from six words on; without such a pause the 12-word floor
         # still keeps fragments off screen.
         pause = pauses.get(left, 0.0)
-        left_seconds = times[left] - start_seconds if start_seconds is not None else None
         clause_with_breath = (
             left >= SHORT_CAPTION_MIN_WORDS
             and (left_seconds is None or left_seconds >= SHORT_CAPTION_MIN_SECONDS)
@@ -105,6 +127,10 @@ def choose_caption_boundaries(
             required_right = 3 if candidate.margin >= 0.12 else 4
         threshold = 0.68 if total > 36 else 0.78
         score = 0.99 if ayah else candidate.score
+        if clause_opener and not ayah:
+            # The opener list is an explicit judgement that a new clause
+            # starts here; it outweighs the generic "attaches left" penalty.
+            score = max(score, 0.80)
         if right < required_right or score < threshold:
             reject(left, f"need_right:{right}/{required_right}" if right < required_right else f"score:{score:.2f}<{threshold}")
             continue

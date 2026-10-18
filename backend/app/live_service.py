@@ -458,6 +458,13 @@ class TextRelay:
         return
 
 
+REVIEW_HOLD_MAX_SECONDS = 5.0
+# A 30-minute khutbah in English and German uses roughly 50,000 DeepL
+# characters including speculative translations that Cohere then changes.
+DEEPL_CHARACTERS_PER_SERMON = 50_000
+DEEPL_LOW_QUOTA_CHARACTERS = 2 * DEEPL_CHARACTERS_PER_SERMON
+
+
 class LivePipeline:
     def __init__(
         self,
@@ -477,6 +484,8 @@ class LivePipeline:
         self._reference_cache_lock = RLock()
         self._pending_final_audio_start: dict[tuple[UUID, str], float] = {}
         self._early_translation_tasks: dict[tuple[UUID, int], asyncio.Task] = {}
+        self._verification_offline_sessions: set[UUID] = set()
+        self._verification_warm_attempted_at: dict[UUID, float] = {}
         self._speculative_translation_stats: dict[str, int] = {"reused": 0, "discarded": 0}
         self.asr_selector = AsrSelectionPolicy()
         self._pending_final_audio: dict[tuple[UUID, str], bytearray] = {}
@@ -558,10 +567,10 @@ class LivePipeline:
         self._auto_publish_tasks: dict[UUID, asyncio.Task] = {}
         # Publication is chronological, but a caption waiting for a human may
         # hold the audience feed only this long. It is then skipped on air and
-        # stays reviewable; nothing unverified is published. 0 = never skip.
-        self.review_hold_max_seconds = max(
-            0.0, float(os.getenv("REVIEW_HOLD_MAX_SECONDS", "15"))
-        )
+        # stays reviewable; nothing unverified is published. At 15 s, captions
+        # behind a hold reached the audience at 9.3 s median instead of 4.8 s
+        # (real-time dev run); 5 s still allows a one-key approval.
+        self.review_hold_max_seconds = REVIEW_HOLD_MAX_SECONDS
         self._review_hold_wakeups: dict[UUID, asyncio.Task] = {}
         self._review_hold_skipped: dict[UUID, set[UUID]] = defaultdict(set)
         self._latest_speech_started: dict[UUID, float] = {}
@@ -2570,6 +2579,8 @@ class LivePipeline:
         if hold_wakeup is not None:
             hold_wakeup.cancel()
         self._review_hold_skipped.pop(session_id, None)
+        self._verification_offline_sessions.discard(session_id)
+        self._verification_warm_attempted_at.pop(session_id, None)
 
         self.outputs.close_session(session_id)
         for task_map in (
@@ -5717,6 +5728,28 @@ class LivePipeline:
                 except Exception:
                     pass
                 status = await self.adaptive_finalizer.status()
+            if not status.get("available") and not retrying_checkpoint:
+                # The verifier is down (crashed, circuit open, restarting).
+                # Holding every caption would leave the audience with nothing,
+                # so show Fast-quality text, tell the moderator once, and try
+                # to bring Cohere back. Safety checks on the text itself
+                # (negations, sacred text, translation) still apply.
+                await self._verification_offline(
+                    segment.session_id,
+                    status.get("last_error") or ("circuit open" if status.get("circuit_open") else "not reachable"),
+                )
+                current = self.store.update_segment(
+                    segment.id,
+                    expected_processing_generation=processing_generation,
+                    verification_status="timed_out",
+                    verification_provider=segment.asr_provider,
+                    stage_timings_ms={
+                        **segment.stage_timings_ms,
+                        "asr_verification_offline": 1,
+                    },
+                )
+                self._publish_verification(current, similarity=None, changed=False)
+                return current, False
             if not status.get("available"):
                 current = self.store.update_segment(
                     segment.id,
@@ -5770,6 +5803,7 @@ class LivePipeline:
                     session.source_locale,
                     segment.arabic_text,
                 )
+                self._verification_online(segment.session_id)
             except Exception:
                 # An optional refinement miss is telemetry, not a pipeline
                 # incident and must never replace a healthy Nemotron result.
@@ -6230,6 +6264,37 @@ class LivePipeline:
             options["source_resolver"] = resolve_source
         result = await self.translations.translate_many(source.arabic_text, session, previous, {}, **options)
         return replace(result, source_fingerprint=self._translation_fingerprint(snapshot.arabic_text, snapshot.references, session.target_locales))
+
+    async def _verification_offline(self, session_id: UUID, cause: str = "") -> None:
+        if session_id not in self._verification_offline_sessions:
+            self._verification_offline_sessions.add(session_id)
+            self.broker.publish(session_id, "pipeline.degraded", {
+                "reason": "asr_verification:offline",
+                "component": "asr_verification",
+                "message": "Cohere check is offline: showing Fast captions until it is back",
+                "cause": cause,
+            })
+        now = time.monotonic()
+        if now - self._verification_warm_attempted_at.get(session_id, 0.0) < 30:
+            return
+        self._verification_warm_attempted_at[session_id] = now
+
+        async def warm() -> None:
+            try:
+                await self.adaptive_finalizer.warm_for_session(str(session_id))
+            except Exception:
+                return  # The next caption checks status again.
+
+        task = asyncio.create_task(warm())
+        self._background_reference_tasks.add(task)
+        task.add_done_callback(self._background_reference_tasks.discard)
+
+    def _verification_online(self, session_id: UUID) -> None:
+        if session_id in self._verification_offline_sessions:
+            self._verification_offline_sessions.discard(session_id)
+            self.broker.publish(session_id, "pipeline.recovered", {
+                "component": "asr_verification",
+            })
 
     def _cloud_translation(self, session: LiveSession) -> bool:
         resolve = getattr(self.translations, "_resolved_engine", None)
@@ -10454,6 +10519,17 @@ class LiveRuntime:
             local_translation["available"] and local_translation["license_accepted"]
         ):
             warnings.append("No translation engine is available")
+        usage_method = getattr(self.translations, "deepl_usage", None)
+        deepl_usage = await usage_method() if usage_method is not None else None
+        if deepl_usage and deepl_usage["character_limit"]:
+            remaining = deepl_usage["character_limit"] - deepl_usage["character_count"]
+            translation_engines.setdefault("deepl", {})["usage"] = deepl_usage
+            if remaining < DEEPL_LOW_QUOTA_CHARACTERS:
+                sermons = max(0, remaining // DEEPL_CHARACTERS_PER_SERMON)
+                warnings.append(
+                    f"DeepL has {remaining:,} characters left this month (about {sermons} "
+                    "sermons); the local translator takes over when it runs out"
+                )
         relay_status = await self.relay.status()
         if not relay_status["configured"] and not relay_status["lan_url"]:
             warnings.append(

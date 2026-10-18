@@ -12,6 +12,7 @@ from .services import normalize_arabic
 
 
 _ARABIC_OR_SPACE = re.compile(r"[^\u0621-\u063A\u0641-\u064A\s]")
+_VOCATIVE = re.compile(r"(?<!\S)يا (?=\S)")
 
 
 def normalize_evaluation_text(text: str) -> str:
@@ -20,7 +21,11 @@ def normalize_evaluation_text(text: str) -> str:
     # of ك). NFKC converts those glyph code points to ordinary Arabic letters;
     # without it, a correct transcript is incorrectly counted as a deletion.
     normalized = normalize_arabic(unicodedata.normalize("NFKC", text))
-    return " ".join(_ARABIC_OR_SPACE.sub(" ", normalized).split())
+    normalized = " ".join(_ARABIC_OR_SPACE.sub(" ", normalized).split())
+    # SAT transcripts glue the vocative particle to its noun ("ياذا",
+    # "ياقيوم"); standard spelling, and both ASR engines, keep "يا" separate.
+    # Join it on both sides so spelling convention is not scored as an error.
+    return _VOCATIVE.sub("يا", normalized)
 
 
 @dataclass(frozen=True)

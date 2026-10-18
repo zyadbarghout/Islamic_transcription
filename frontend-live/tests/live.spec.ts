@@ -674,7 +674,10 @@ test("moderator exception workflow publishes to a mobile audience", async ({
   await expect(page.getByRole("heading", { name: "Prepare the live room" })).toBeVisible();
   await page.getByLabel("Session title").fill("Venue rehearsal");
   await page.getByLabel("Speaker").fill("Imam Test");
+  // Publication policy is an Advanced choice; the default is automatic.
+  await page.getByRole("button", { name: "Advanced" }).click();
   await page.getByLabel("Publication policy").selectOption("review_all");
+  await page.getByRole("button", { name: "Advanced" }).click();
   await page.getByLabel("German").uncheck();
   await page.getByRole("button", { name: "Prepare session" }).click();
 

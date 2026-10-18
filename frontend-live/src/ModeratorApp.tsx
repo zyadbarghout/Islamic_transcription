@@ -2104,49 +2104,6 @@ export function ModeratorApp() {
                     </small>
                   </label>
                 )}
-                <label
-                  className={`publication-policy-field ${
-                    setup.review_policy === "review_all" ? "span-full" : ""
-                  }`}
-                >
-                  {t("Publication policy")}
-                  <select
-                    value={setup.review_policy}
-                    onChange={(event) =>
-                      setSetup({ ...setup, review_policy: event.target.value as ReviewPolicy })
-                    }
-                  >
-                    <option value="fast_safe_auto">{t("Auto ordinary speech")}</option>
-                    <option value="review_all">{t("Review every caption")}</option>
-                  </select>
-                </label>
-                {setup.review_policy === "fast_safe_auto" && (
-                  <label className="review-window-field">
-                    {t("Review window")}
-                    <span className="number-with-unit">
-                      <input
-                        max={60}
-                        min={0}
-                        type="number"
-                        value={setup.auto_publish_delay_seconds}
-                        onChange={(event) =>
-                          setSetup({
-                            ...setup,
-                            auto_publish_delay_seconds: Math.max(
-                              0,
-                              Math.min(60, event.currentTarget.valueAsNumber || 0),
-                            ),
-                          })
-                        }
-                      />
-                      <small>
-                        {setup.auto_publish_delay_seconds === 0
-                          ? t("Immediate publication")
-                          : t("seconds")}
-                      </small>
-                    </span>
-                  </label>
-                )}
                 <fieldset className="target-language-field span-full">
                   <legend>{t("Audience languages")}</legend>
                   <div>
@@ -2317,6 +2274,49 @@ export function ModeratorApp() {
                       </select>
                       <small>{t("Cloud providers receive the audio or text needed for their task.")}</small>
                     </label>
+                    <label
+                      className={`publication-policy-field ${
+                        setup.review_policy === "review_all" ? "span-full" : ""
+                      }`}
+                    >
+                      {t("Publication policy")}
+                      <select
+                        value={setup.review_policy}
+                        onChange={(event) =>
+                          setSetup({ ...setup, review_policy: event.target.value as ReviewPolicy })
+                        }
+                      >
+                        <option value="fast_safe_auto">{t("Auto ordinary speech")}</option>
+                        <option value="review_all">{t("Review every caption")}</option>
+                      </select>
+                    </label>
+                    {setup.review_policy === "fast_safe_auto" && (
+                      <label className="review-window-field">
+                        {t("Review window")}
+                        <span className="number-with-unit">
+                          <input
+                            max={60}
+                            min={0}
+                            type="number"
+                            value={setup.auto_publish_delay_seconds}
+                            onChange={(event) =>
+                              setSetup({
+                                ...setup,
+                                auto_publish_delay_seconds: Math.max(
+                                  0,
+                                  Math.min(60, event.currentTarget.valueAsNumber || 0),
+                                ),
+                              })
+                            }
+                          />
+                          <small>
+                            {setup.auto_publish_delay_seconds === 0
+                              ? t("Immediate publication")
+                              : t("seconds")}
+                          </small>
+                        </span>
+                      </label>
+                    )}
                     <label>
                       {t("Names and terms")}
                       <input

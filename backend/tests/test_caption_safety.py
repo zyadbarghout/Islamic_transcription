@@ -156,3 +156,22 @@ def test_automatic_translation_falls_back_to_local_when_deepl_fails(monkeypatch)
     # The cloud is skipped for a while instead of failing every caption.
     asyncio.run(provider.translate_many("إن الصبر نور", session))
     assert len(deepl_calls) == 2
+
+
+def test_long_flowing_speech_breaks_at_a_clause_opener_but_never_inside_the_shahada():
+    from app.caption_boundaries import choose_caption_boundaries
+
+    left = ("أليدرك أبويه على قيد الحياة لينهل من معين برهما ويرتوي من كيزان حنانهما "
+            "ويستظل بفيء رضاهما")
+    text = f"{left} فهما جناحاه في جو الدنيا الفانية"
+    index = len(left.split())
+    times = {i: i * 0.7 for i in range(1, len(text.split()))}  # no pauses at all
+    ranked = choose_caption_boundaries(text, {}, times, typical_pause=0.6, start_seconds=0.0)
+    assert index in [c.split_index for c in ranked]
+    # The same rule must not cut "there is no god | except Allah".
+    shahada = ("ونشهد بأن محمدا رسول الله ونبيه الكريم أرسله بالهدى ودين الحق "
+               "وأشهد أن لا إله إلا الله وحده لا شريك له في ملكه")
+    words = shahada.split()
+    times = {i: i * 0.7 for i in range(1, len(words))}
+    ranked = choose_caption_boundaries(shahada, {}, times, typical_pause=0.6, start_seconds=0.0)
+    assert words.index("إلا") not in [c.split_index for c in ranked]

@@ -92,6 +92,24 @@ class DeepLTranslatorProvider(TranslationProvider):
                 )
             return self._cached_client
 
+    def usage(self) -> dict:
+        """Characters used and allowed in the current billing period."""
+
+        api_key = os.getenv("DEEPL_API_KEY")
+        if not api_key:
+            raise RuntimeError("DEEPL_API_KEY is not configured")
+        endpoint = os.getenv("DEEPL_API_URL", "https://api-free.deepl.com").rstrip("/")
+        response = self._client().get(
+            f"{endpoint}/v2/usage",
+            headers={"Authorization": f"DeepL-Auth-Key {api_key}"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        return {
+            "character_count": int(payload.get("character_count", 0)),
+            "character_limit": int(payload.get("character_limit", 0)),
+        }
+
     def translate(self, request: TranslationRequest) -> str:
         api_key = os.getenv("DEEPL_API_KEY")
         if not api_key:

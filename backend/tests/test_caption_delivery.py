@@ -459,3 +459,36 @@ def test_manual_publication_releases_an_identical_held_locale(tmp_path):
     assert outputs.published(session.id) == []
     outputs.offer(item, "en", "Reviewed text", status="verified", manual=True)
     assert [output.text for output in outputs.published(session.id)] == ["Reviewed text"]
+
+
+def test_verified_mode_shows_fast_captions_while_cohere_is_offline(tmp_path, monkeypatch):
+    from app.live_service import LivePipeline
+    from app.live_providers import TranslationBatchResult
+    async def run():
+        store, session, broker, outputs = setup_store(tmp_path, caption_delivery="verified")
+        item = caption(store, session)
+        class Translator:
+            async def translate_many(self, text, session, *args, **kwargs):
+                return TranslationBatchResult({"en": "A clear example", "de": "Ein klares Beispiel"}, {"en": "fake", "de": "fake"}, {"en": 1, "de": 1}, {})
+        warmed = []
+        class OfflineFinalizer:
+            async def status(self): return {"available": False}
+            async def warm_for_session(self, session_id): warmed.append(session_id)
+            async def transcribe(self, *args): raise AssertionError("offline verifier must not be called")
+        class Relay:
+            async def publish(self, event): pass
+        pipeline = LivePipeline(store, broker, Translator(), Relay(), OfflineFinalizer())
+        monkeypatch.setattr(pipeline, "_detect_references_bounded", lambda *args: [])
+        pipeline._semantic_audio[item.id] = bytearray(32000)
+        result = await asyncio.wait_for(pipeline.enrich(item.id), 3)
+        second = caption(store, session, text="ثم قال النبي صلى الله عليه وسلم لأصحابه")
+        pipeline._semantic_audio[second.id] = bytearray(32000)
+        await asyncio.wait_for(pipeline.enrich(second.id), 3)
+        await asyncio.sleep(0)
+        assert result.published and not result.review_reasons
+        assert store.segment(second.id).published
+        degraded = [e for e in store.events_after(session.id, 0) if e.type == "pipeline.degraded"]
+        assert [e.payload["component"] for e in degraded] == ["asr_verification"]  # once
+        assert warmed == [str(session.id)]
+        pipeline.clear_session_transient(session.id)
+    asyncio.run(run())

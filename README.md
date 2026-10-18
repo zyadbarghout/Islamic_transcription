@@ -11,11 +11,13 @@ streaming, and non-blocking event delivery.
 
 ## Realtime delivery and review
 
-New sessions default to **Early, with verified correction** and a zero-second
-publication delay. Stable semantic prefixes can commit before an acoustic
-manager finishes; only the uncommitted suffix remains in Live. The existing
-verified-delivery policy is available under Advanced → Caption delivery for
-new sessions. Existing sessions keep their previous policy.
+New sessions use one tested default (see `docs/evaluation.md`, "The default,
+and why"): **Verified** transcription, where Nemotron hears the words live and
+Cohere checks each complete caption before it is translated and shown, plus
+**Automatic** translation (DeepL with the previous caption as context when
+`DEEPL_API_KEY` is set, otherwise local Hy-MT2). Captions are whole sentences of
+about 7-10 s and reach the audience about 5 s after their last word. Other
+engines are available per session under Advanced.
 
 English and German publish independently in chronological order. Cohere checks
 each complete unit in Verified transcription mode while initial translations
@@ -247,8 +249,37 @@ selected for cloud transcription; DeepL, Microsoft Translator, Google
 Translate, LibreTranslate, and Smartcat can be selected for cloud translation.
 Cloud choices stay disabled until their documented environment variables are
 configured and the session explicitly allows cloud APIs. Automatic translation
-prefers Hy-MT2 when it is available. The selected choices can be saved as this
-browser's defaults.
+uses DeepL when configured and falls back to Hy-MT2 for a minute whenever DeepL
+fails, so a quota or network problem never leaves a caption untranslated.
+Transcription always stays local unless Speechmatics is chosen. Choices can be
+saved as this browser's defaults; **Use recommended defaults** restores the
+tested combination.
+
+## Running a Friday khutbah
+
+Before the khutbah (5 minutes):
+
+1. Open the studio and check the readiness list: Nemotron, Cohere Arabic and a
+   translator must be ready. A DeepL quota warning appears when fewer than two
+   sermons' worth of characters remain this month.
+2. Start a session with the defaults and speak or play 20 seconds of Arabic.
+   A caption should appear on an audience phone about 5 s after you stop.
+
+During the khutbah, the moderator only needs the review queue:
+
+- A caption is **held** when the two speech engines disagree badly, the check
+  could not confirm the words, a quoted verse or hadith differs from the source
+  (for example a flipped negation), or a translation failed its checks. Held
+  captions measured 4-5x more wrong than published ones. Approve or fix with
+  the keyboard (`Alt+Enter` publishes), or ignore: after 5 s the audience feed
+  moves on and the caption stays in the queue to publish late or discard.
+- **"Cohere check is offline: showing Fast captions"** means the verifier
+  stopped; captions keep flowing at Fast-mode accuracy while it restarts, and
+  the warning clears by itself.
+- **Pause output** stops all audience updates; text already shown stays
+  visible.
+
+
 
 Local engines bind only to loopback and audience delivery goes through the
 venue-LAN proxy. A local-only session makes no cloud inference request. Model

@@ -1178,6 +1178,7 @@ class CohereArabicClient:
         self._inflight: asyncio.Task[EngineHypothesis] | None = None
         self._realtime_factors: deque[float] = deque(maxlen=32)
         self._circuit_open_until = 0.0
+        self.last_error: str | None = None
         self.circuit_cooldown_seconds = max(
             5.0,
             float(os.getenv("COHERE_ASR_CIRCUIT_SECONDS", "30")),
@@ -1230,6 +1231,13 @@ class CohereArabicClient:
                 async with httpx.AsyncClient(timeout=0.5) as client:
                     response = await client.get(f"{self.base_url}/v1/models")
                 available = response.status_code < 500
+            except httpx.TimeoutException:
+                # The sidecar decodes on its event loop, so it cannot answer a
+                # health probe while busy with another request. A slow answer
+                # means busy, not down; a refused connection means down.
+                # Treating busy as down sent healthy captions to the fallback
+                # 1-3 times per sermon.
+                available = True
             except Exception:
                 available = False
         device_check = self._device_check()
@@ -1246,6 +1254,7 @@ class CohereArabicClient:
             "url": self.base_url,
             "circuit_open": circuit_open,
             "request_busy": request_busy,
+            "last_error": self.last_error if circuit_open else None,
             "adaptive_sessions": len(self._adaptive_sessions),
         }
 
@@ -1498,6 +1507,7 @@ class CohereArabicClient:
         elif isinstance(error, (NoSpeechDetected, IncompleteVerification)):
             self._circuit_open_until = 0.0
         else:
+            self.last_error = f"{type(error).__name__}: {' '.join(str(error).split())[:120]}"
             self._open_circuit()
             self._schedule_recovery()
 
@@ -1612,6 +1622,7 @@ class TranslationProviderSet:
         # "auto" falls back to local Hy-MT when the cloud translator fails
         # (quota, outage) and skips the cloud until this monotonic time.
         self._cloud_retry_at = 0.0
+        self._deepl_usage_cache: tuple[float, dict | None] | None = None
         root = Path(__file__).resolve().parents[2]
         configured_acceptance_path = Path(
             os.getenv(
@@ -1727,6 +1738,22 @@ class TranslationProviderSet:
             "reason": None,
         }
         return engines
+
+    async def deepl_usage(self) -> dict | None:
+        """DeepL quota, cached for 10 minutes; None when unknown."""
+
+        if not os.getenv("DEEPL_API_KEY"):
+            return None
+        cached = self._deepl_usage_cache
+        if cached is not None and time.monotonic() - cached[0] < 600:
+            return cached[1]
+        provider = self.cloud_router.providers.get("deepl")
+        try:
+            usage = await asyncio.wait_for(asyncio.to_thread(provider.usage), timeout=3)
+        except Exception:
+            usage = None
+        self._deepl_usage_cache = (time.monotonic(), usage)
+        return usage
 
     async def engine_ready(self, engine: str, mode: str) -> bool:
         statuses = await self.engine_statuses()
