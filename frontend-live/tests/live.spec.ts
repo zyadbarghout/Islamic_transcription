@@ -2486,7 +2486,7 @@ test("advanced model choices expose provider reasons and persist defaults", asyn
 
   const transcription = page.getByLabel("Transcription mode");
   const translation = page.getByLabel("Translation model");
-  await expect(transcription).toHaveValue("nemotron");
+  await expect(transcription).toHaveValue("adaptive");
   await expect(translation).toHaveValue("local");
   await expect(
     translation.locator('option[value="deepl"]'),
@@ -2501,7 +2501,7 @@ test("advanced model choices expose provider reasons and persist defaults", asyn
 
   await page.reload();
   await page.getByRole("button", { name: "Advanced" }).click();
-  await expect(transcription).toHaveValue("nemotron");
+  await expect(transcription).toHaveValue("adaptive");
   await expect(translation).toHaveValue("auto");
   await expect(page.getByLabel("Processing location")).toHaveValue("local_only");
 });

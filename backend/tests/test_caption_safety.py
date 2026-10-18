@@ -77,3 +77,18 @@ def test_long_pause_commits_on_first_new_word_but_not_on_a_continuation():
         f"{left} قال", {index: 0.6}, {index: 1.0}, typical_pause=0.6,
     )
     assert index not in [c.split_index for c in short_pause]
+
+
+def test_translation_validator_accepts_real_negations_and_still_catches_omissions():
+    check = TranslationProviderSet._validate_critical_anchors
+    codes = lambda source, text, locale: {w.code for w in check(source, text, locale)}
+    hadith = "لا يؤمن أحدكم حتى يحب لأخيه ما يحب لنفسه"
+    assert "missing_negation" not in codes(hadith, "“None of you truly believes until he loves for his brother what he loves for himself.”", "en")
+    assert "missing_negation" not in codes(hadith, "„Keiner von euch glaubt wirklich, bis er für seinen Bruder das liebt, was er für sich selbst liebt.“", "de")
+    assert "missing_negation" not in codes("من حسن إسلام المرء تركه ما لا يعنيه", "Zu einem guten Islam gehört, dass man unterlässt, was einen nichts angeht.", "de")
+    assert "missing_negation" not in codes(hadith, "You don't truly believe until you love for your brother what you love for yourself.", "en")
+    # A translation that drops the negation is still flagged.
+    assert "missing_negation" in codes(hadith, "One of you believes until he loves for his brother what he loves for himself.", "en")
+    imam = "وهو إمام من أئمة المسلمين"
+    assert "missing_role" not in codes(imam, "He was one of the leading scholars of Islam.", "en")
+    assert "missing_role" in codes(imam, "He was one of the scholars of Islam.", "en")

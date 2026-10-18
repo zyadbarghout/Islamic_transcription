@@ -283,6 +283,8 @@ def test_checkpoint_verification_precedes_commit_and_is_not_repeated(tmp_path):
                 return EngineHypothesis(text="الحمد لله رب العالمين والصلاة والسلام على رسول الله", final=True, provider="cohere:test")
         finalizer = Finalizer()
         pipeline = LivePipeline(store, broker, None, None, finalizer)
+        # Per-checkpoint verification is opt-in (COHERE_CHECKPOINT_VERIFICATION).
+        pipeline.checkpoint_verification_enabled = True
         hypothesis = EngineHypothesis(text="الحمد لله رب العالمين والصلاة على رسول الله", final=True,
             provider="nemotron:test", start_seconds=0, end_seconds=4, utterance_id="part-1")
         pipeline._pending_final_audio[(session.id, "part-1")] = bytearray(4 * 32000)

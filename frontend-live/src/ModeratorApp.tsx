@@ -122,7 +122,9 @@ const baseSetup: SetupState = {
   title: "Friday Khutbah",
   speaker: "Imam",
   mode: "local_only",
-  asr_engine: "nemotron",
+  // Verified: Nemotron live words, each caption checked by Cohere before it is
+  // translated and published (dev WER 9.8% vs 14.3% for Fast).
+  asr_engine: "adaptive",
   translation_engine: "local",
   input_profile: "line",
   review_policy: "fast_safe_auto",

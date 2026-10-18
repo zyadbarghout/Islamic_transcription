@@ -165,6 +165,7 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
                 # Same default as the studio, so the report shows how many
                 # captions would wait for a moderator at a real venue.
                 review_policy=args.review_policy,
+                **({"caption_delivery": args.caption_delivery} if args.caption_delivery else {}),
                 auto_publish_delay_seconds=0,
                 phrase_hints=[],
             ),
@@ -319,6 +320,12 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
                 "stage": segment.stage,
                 "published": segment.published,
                 "review_reasons": list(segment.review_reasons),
+                "translation_errors": dict(segment.translation_errors),
+                "translation_warnings": {
+                    locale: [warning.model_dump(mode="json") for warning in warnings]
+                    for locale, warnings in (getattr(segment, "translation_warnings", None) or {}).items()
+                },
+                "translation_drafts": dict(getattr(segment, "translation_drafts", {}) or {}),
                 "start_seconds": segment.start_seconds,
                 "end_seconds": segment.end_seconds,
                 # Seconds from the caption's last spoken word to each stage.
@@ -484,6 +491,7 @@ def main() -> int:
     )
     parser.add_argument("--ids", nargs="*")
     parser.add_argument("--timeline", help="Write the raw event timeline JSON here")
+    parser.add_argument("--caption-delivery", choices=("early", "verified"))
     parser.add_argument("--wav", help="Evaluate any 16 kHz mono WAV (latency only, no WER)")
     parser.add_argument(
         "--translation",

@@ -2397,7 +2397,8 @@ class TranslationProviderSet:
             "اخ": {"en": ("brother",), "de": ("bruder",)},
             "اخت": {"en": ("sister",), "de": ("schwester",)},
             "اب": {"en": ("father",), "de": ("vater",)},
-            "امام": {"en": ("imam",), "de": ("imam",)},
+            # "إمام من أئمة المسلمين" is "a leading figure", not only "an imam".
+            "امام": {"en": ("imam", "leader", "leading"), "de": ("imam", "anführer", "führend")},
             "نبي": {"en": ("prophet",), "de": ("prophet",)},
             "رسول": {"en": ("messenger", "apostle"), "de": ("gesandt", "bote")},
             "ملائكه": {"en": ("angel",), "de": ("engel",)},
@@ -2463,14 +2464,25 @@ class TranslationProviderSet:
             "دون",
             "غير",
         }
-        negation_markers = {
-            "en": (" not ", " no ", " never ", " without ", " except ", " other "),
-            "de": (" nicht ", " kein", " nie ", " ohne ", " außer ", " ander"),
+        # Whole words, so punctuation ("„Keiner") and inflection ("nichts")
+        # count. The substring check flagged "None of you truly believes" and
+        # "Keiner von euch" as a missing negation and held correct captions.
+        negation_words = {
+            "en": {"not", "no", "never", "without", "except", "other", "none", "nobody",
+                   "nothing", "neither", "nor", "nowhere", "cannot", "unless", "lest"},
+            "de": {"nicht", "nichts", "nie", "niemals", "niemand", "nirgends", "weder",
+                   "ohne", "außer", "ausser"},
         }
-        padded = f" {lowered} "
-        if unambiguous_negations and not any(
-            marker in padded for marker in negation_markers[locale]
-        ):
+        negation_prefixes = {"en": (), "de": ("kein", "ander")}
+        translated_words = re.findall(r"[^\W\d_]+(?:['’]t)?", lowered)
+        has_negation = any(
+            word in negation_words[locale]
+            or word.startswith(negation_prefixes[locale])
+            or word.endswith(("n't", "n’t"))
+            or word.startswith("other")
+            for word in translated_words
+        )
+        if unambiguous_negations and not has_negation:
             first = next(
                 index
                 for index, token in enumerate(source_tokens)

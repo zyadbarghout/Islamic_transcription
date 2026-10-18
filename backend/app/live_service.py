@@ -483,7 +483,11 @@ class LivePipeline:
         self._semantic_audio_start_seconds: dict[UUID, float] = {}
         self._semantic_retry_audio: dict[UUID, list[_RetryAudioInterval]] = {}
         self._checkpoint_tails: dict[tuple[UUID, int], tuple[float, bytearray, str]] = {}
-        self.checkpoint_verification_enabled = os.getenv("COHERE_CHECKPOINT_VERIFICATION", "true").lower() == "true"
+        # Verified mode checks each committed caption with Cohere by default.
+        # Per-checkpoint verification (true) made captions ~22-27 s long and
+        # put them on screen ~11 s after their last word; per caption keeps
+        # Fast-mode boundaries: dev WER 14.3% -> 9.8% for about +1.2 s.
+        self.checkpoint_verification_enabled = os.getenv("COHERE_CHECKPOINT_VERIFICATION", "false").lower() == "true"
         # Adaptive verification consumes a continuous copy of accepted PCM.
         # It is deliberately independent of VAD so quiet speech that the live
         # endpoint detector missed is still available to the specialist.
@@ -1448,9 +1452,7 @@ class LivePipeline:
         """Return only current, semantically meaningful commit candidates."""
 
         combined_text = self._draft_display_text(draft)
-        if self.store.session(session_id).caption_delivery == "early" and not (
-            self.checkpoint_verification_enabled and self.store.session(session_id).asr_engine == "adaptive"
-        ):
+        if self._token_boundaries_enabled(self.store.session(session_id)):
             projection = self._draft_projection(draft).model_copy(update={"arabic_text": combined_text})
             pauses, times = self._token_pause_indices(session_id, projection, hypothesis, len(draft.finalized_text.split()))
             quran = references.completed_quran_prefix_split(combined_text)
@@ -1767,7 +1769,7 @@ class LivePipeline:
         if draft is None:
             return None
         session = self.store.session(session_id)
-        early = session.caption_delivery == "early" and not (self.checkpoint_verification_enabled and session.asr_engine == "adaptive")
+        early = self._token_boundaries_enabled(session)
         draft_text = (
             self._draft_display_text(draft)
             if early or not draft.finalized_text
@@ -2557,6 +2559,11 @@ class LivePipeline:
 
     def clear_session_transient(self, session_id: UUID) -> None:
         """Erase all RAM-only audio and completed per-session coordination state."""
+
+        hold_wakeup = self._review_hold_wakeups.pop(session_id, None)
+        if hold_wakeup is not None:
+            hold_wakeup.cancel()
+        self._review_hold_skipped.pop(session_id, None)
 
         self.outputs.close_session(session_id)
         for task_map in (
@@ -3730,6 +3737,20 @@ class LivePipeline:
                 await self._flush_publication_queue_locked(updated.session_id)
             return self.store.segment(updated.id)
 
+    def _token_boundaries_enabled(self, session: LiveSession) -> bool:
+        """Whether captions commit at sentence boundaries in the live token stream.
+
+        Early delivery always does. Verified (Cohere) delivery does too unless
+        each acoustic checkpoint is verified instead: then captions follow
+        checkpoints, which on real sermons made them ~22 s long and put them on
+        screen ~11 s after their last word. With token boundaries every short
+        caption is verified as a whole before it is translated and published.
+        """
+
+        if self.checkpoint_verification_enabled and session.asr_engine == "adaptive":
+            return False
+        return session.caption_delivery == "early" or session.asr_engine == "adaptive"
+
     def _review_hold_remaining(self, segment: LiveSegment) -> float | None:
         """Seconds a held caption may still block later ones; None = it blocks.
 
@@ -3757,7 +3778,11 @@ class LivePipeline:
             await asyncio.sleep(delay + 0.05)
             try:
                 await self._flush_publication_queue(session_id)
-            except (KeyError, RuntimeError):
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Best-effort nudge: the session may have ended or been
+                # deleted meanwhile, and any later caption event flushes too.
                 return
 
         self._review_hold_wakeups[session_id] = asyncio.create_task(wake())
@@ -4072,7 +4097,7 @@ class LivePipeline:
                     candidate = ranked[0]
                     # Verification owns the same absolute PCM interval even
                     # when a stable prefix commits before its acoustic final.
-                    if self.store.session(session_id).caption_delivery == "early":
+                    if self._token_boundaries_enabled(self.store.session(session_id)):
                         capture_key = (session_id, hypothesis.capture_generation)
                         start_sample = max(self._continuous_audio_start_sample.get(capture_key, 0), self._continuous_audio_consumed_samples.get(capture_key, 0))
                         captured = self._consume_continuous_audio(session_id, hypothesis.capture_generation, through_sample=round(hypothesis.end_seconds * 16_000))
