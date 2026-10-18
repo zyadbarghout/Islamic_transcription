@@ -63,10 +63,34 @@ def decode_pcm_wav(payload: bytes) -> tuple[np.ndarray, int]:
     return samples, sample_rate
 
 
+def warm_up(loaded: Any) -> None:
+    """Compile the MLX graphs once before the server accepts requests.
+
+    The first real decode after a load took ~6 s (RTF 0.46) instead of ~0.5 s.
+    In a live session that cold decode missed the comparison window and could
+    exceed the hard watchdog, which exits the process and leaves verification
+    unavailable while launchd reloads the model.
+    """
+
+    rng = np.random.default_rng(0)
+    audio = (rng.standard_normal(3 * 16_000) * 0.003).astype(np.float32)
+    started = time.perf_counter()
+    try:
+        transcribe_with_evidence(loaded, audio, language="ar", sample_rate=16_000)
+    except Exception as exc:  # warm-up must never prevent the service starting
+        print(f"Cohere warm-up decode failed: {exc!r}", flush=True)
+        return
+    finally:
+        audio.fill(0)
+    print(f"Cohere warm-up decode took {time.perf_counter() - started:.2f}s", flush=True)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global model
-    model = load(MODEL_ID)
+    loaded = load(MODEL_ID)
+    warm_up(loaded)
+    model = loaded
     yield
     model = None
 

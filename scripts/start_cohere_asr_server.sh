@@ -11,6 +11,16 @@ if [ ! -x "$PYTHON" ]; then
   exit 1
 fi
 
+# Exactly one supervisor may own this sidecar. If another copy already serves
+# the port (an API-managed session copy or a stale launch agent), exit before
+# loading any model: a duplicate otherwise reloads the weights, fails to bind
+# and, under launchd KeepAlive, repeats that every few seconds mid-session.
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "Port $PORT is already served; not starting a duplicate sidecar." >&2
+  sleep 30
+  exit 0
+fi
+
 SAVED_HF_TOKEN_PATH=$(
   "$PYTHON" - <<'PY'
 from huggingface_hub.constants import HF_TOKEN_PATH

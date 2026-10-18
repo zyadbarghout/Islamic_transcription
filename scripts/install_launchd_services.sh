@@ -10,8 +10,12 @@ mkdir -p "$TARGET" "$ROOT/data/logs"
 
 # Cohere is session-scoped now. Remove an older always-on agent so it cannot
 # keep several gigabytes resident while no adaptive session is active.
-launchctl bootout "gui/$USER_ID/com.iltp.cohere-asr" >/dev/null 2>&1 || true
-launchctl bootout "gui/$USER_ID/com.iltp.whisperkit" >/dev/null 2>&1 || true
+# Delete the plists too: a booted-out agent with RunAtLoad/KeepAlive is
+# loaded again at the next login and then fights the API for the port.
+for stale in com.iltp.cohere-asr com.iltp.whisperkit; do
+  launchctl bootout "gui/$USER_ID/$stale" >/dev/null 2>&1 || true
+  rm -f "$TARGET/$stale.plist"
+done
 
 SERVICES="com.iltp.nemotron com.iltp.edge-api com.iltp.lan-proxy"
 if [ -s "$ROOT/data/licenses/hy-mt2.accepted.json" ] || [ -s "$ROOT/data/licenses/hy-mt1.5.accepted.json" ]; then
