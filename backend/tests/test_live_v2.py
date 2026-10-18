@@ -138,7 +138,11 @@ def isolated_api_runtime(tmp_path, monkeypatch):
 
 
 def session_body(**changes):
+    # Most tests here exercise the Fast local path; production defaults are
+    # checked separately in test_new_sessions_use_the_one_tested_default.
     changes.setdefault("auto_publish_delay_seconds", 0)
+    changes.setdefault("asr_engine", "nemotron")
+    changes.setdefault("translation_engine", "local")
     mode = changes.pop("mode", "local_only")
     return LiveSessionCreate(
         title="Friday Khutbah",
@@ -156,8 +160,13 @@ def create_session(store: LiveStore, **changes):
     )
 
 
-def test_new_sessions_default_to_fast_local_asr():
-    assert session_body().asr_engine == "nemotron"
+def test_new_sessions_use_the_one_tested_default():
+    body = LiveSessionCreate(title="Friday Khutbah", speaker="Imam")
+    assert (body.asr_engine, body.caption_delivery) == ("adaptive", "verified")
+    # DeepL when configured, otherwise local Hy-MT; cloud only for translation.
+    assert (body.translation_engine, body.mode) == ("auto", "cloud_allowed")
+    fast = LiveSessionCreate(title="Friday Khutbah", speaker="Imam", asr_engine="nemotron")
+    assert fast.caption_delivery == "early"
 
 
 def test_sqlite_restart_replays_text_and_enforces_revisions(tmp_path):

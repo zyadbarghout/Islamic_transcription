@@ -23,7 +23,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from fastapi.concurrency import run_in_threadpool
 
 from .audio_coverage import AudioCoverageLedger
-from .asr_selection import AsrSelectionPolicy, trim_previous_verification_overlap
+from .asr_selection import AsrSelectionPolicy, trim_previous_verification_overlap, trim_unowned_edges
 from .caption_outputs import CaptionOutputs, source_key
 from .caption_boundaries import choose_caption_boundaries
 from .review_corrections import rebase_candidates
@@ -477,6 +477,7 @@ class LivePipeline:
         self._reference_cache_lock = RLock()
         self._pending_final_audio_start: dict[tuple[UUID, str], float] = {}
         self._early_translation_tasks: dict[tuple[UUID, int], asyncio.Task] = {}
+        self._speculative_translation_stats: dict[str, int] = {"reused": 0, "discarded": 0}
         self.asr_selector = AsrSelectionPolicy()
         self._pending_final_audio: dict[tuple[UUID, str], bytearray] = {}
         self._semantic_audio: dict[UUID, bytearray] = {}
@@ -487,7 +488,10 @@ class LivePipeline:
         # Per-checkpoint verification (true) made captions ~22-27 s long and
         # put them on screen ~11 s after their last word; per caption keeps
         # Fast-mode boundaries: dev WER 14.3% -> 9.8% for about +1.2 s.
-        self.checkpoint_verification_enabled = os.getenv("COHERE_CHECKPOINT_VERIFICATION", "false").lower() == "true"
+        # Verified mode checks each committed caption. Checking acoustic
+        # checkpoints instead measured worse on every axis (dev split: 8.7% WER
+        # with ~27 s captions vs 7.5% with ~9 s); kept only for tests.
+        self.checkpoint_verification_enabled = False
         # Adaptive verification consumes a continuous copy of accepted PCM.
         # It is deliberately independent of VAD so quiet speech that the live
         # endpoint detector missed is still available to the specialist.
@@ -858,6 +862,7 @@ class LivePipeline:
             text = sanitize_asr_transcript(cohere.text)
             if previous_text:
                 text = trim_previous_verification_overlap(previous_text, text, hypothesis.text, max_tokens=3)
+            text = trim_unowned_edges(hypothesis.text, text)
             if not text or is_non_speech_transcript(text) or verifier_repetition_hallucination(text):
                 return result
             baseline = LiveSegment(session_id=session_id, arabic_text=hypothesis.text,
@@ -1461,6 +1466,7 @@ class LivePipeline:
                 typical_pause=typical_pause_seconds(self._pause_profiles[session_id]),
                 quran_prefix_count=len(quran[0].split()) if quran else None,
                 acoustic_seam=acoustic_seam if acoustic_checkpoint else None,
+                start_seconds=projection.start_seconds,
             )
             if ranked:
                 # Only actual indexed quotation spans protect a boundary. A
@@ -5833,6 +5839,7 @@ class LivePipeline:
                     expected_reference = segment.boundary_reason.partition(":")[2]
                     if cohere_reference == expected_reference:
                         cohere_text = cohere_prefix
+            cohere_text = trim_unowned_edges(segment.arabic_text, cohere_text)
             cohere_tokens = normalize_arabic(cohere_text).split()
             if (
                 verifier_repetition_hallucination(cohere_text)
@@ -6199,7 +6206,8 @@ class LivePipeline:
         }, segment_id=source.id, revision=updated.revision)
 
     async def _translate_early_snapshot(self, source: LiveSegment, session: LiveSession,
-                                        candidates: list[LiveReference], previous: dict) -> TranslationBatchResult:
+                                        candidates: list[LiveReference], previous: dict,
+                                        publish: bool = True) -> TranslationBatchResult:
         snapshot = source.model_copy(update={"references": candidates, "text_runs": self._text_runs(source.arabic_text, candidates)})
         def resolve_source():
             nonlocal snapshot
@@ -6216,12 +6224,19 @@ class LivePipeline:
         options = {"usage_text": source.arabic_text}
         if "locale_sources" in parameters:
             options["locale_sources"] = self._reference_translation_sources(source.arabic_text, candidates, session.target_locales)
-        if "on_locale_ready" in parameters:
+        if "on_locale_ready" in parameters and publish:
             options["on_locale_ready"] = ready
         if "source_resolver" in parameters:
             options["source_resolver"] = resolve_source
         result = await self.translations.translate_many(source.arabic_text, session, previous, {}, **options)
         return replace(result, source_fingerprint=self._translation_fingerprint(snapshot.arabic_text, snapshot.references, session.target_locales))
+
+    def _cloud_translation(self, session: LiveSession) -> bool:
+        resolve = getattr(self.translations, "_resolved_engine", None)
+        try:
+            return resolve is not None and resolve(session) != "local"
+        except Exception:
+            return False
 
     def _translation_fingerprint(self, text, candidates, locales):
         values = self._reference_translation_sources(text, candidates, locales)
@@ -6260,15 +6275,21 @@ class LivePipeline:
             current = self.store.segment(segment_id)
             if current.processing_generation != scheduled_generation:
                 return current
-            return await self._enrich_bundle(
-                segment_id,
-                moderator_translations=moderator_translations,
-                requested_locales=requested_locales,
-                announce_start=announce_start,
-                approved_reference=approved_reference,
-                preserve_publication=preserve_publication,
-                expected_generation=scheduled_generation,
-            )
+            try:
+                return await self._enrich_bundle(
+                    segment_id,
+                    moderator_translations=moderator_translations,
+                    requested_locales=requested_locales,
+                    announce_start=announce_start,
+                    approved_reference=approved_reference,
+                    preserve_publication=preserve_publication,
+                    expected_generation=scheduled_generation,
+                )
+            finally:
+                task = self._early_translation_tasks.pop((segment_id, scheduled_generation), None)
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
 
     async def _enrich_bundle(
         self,
@@ -6401,10 +6422,23 @@ class LivePipeline:
                 for item in live_references
             )
             early_translation_task = None
-            if (session.caption_delivery == "early" and segment.source_status == "provisional"
+            early_snapshot_text, early_snapshot_references = segment.arabic_text, live_references
+            # Verified sessions translate the live text speculatively while
+            # Cohere checks it, without showing anything. When Cohere confirms
+            # the words the translation is reused (fingerprint match) and the
+            # caption skips a full MT round trip; otherwise it is discarded.
+            speculative = (
+                session.caption_delivery != "early" and session.asr_engine == "adaptive"
+                # Cloud MT only: a local Hy-MT speculation would hold the GPU
+                # lease the Cohere check needs.
+                and self._cloud_translation(session)
+            )
+            if ((session.caption_delivery == "early" or speculative) and segment.source_status == "provisional"
                     and not moderator_translations and requested_locales is None):
                 early_translation_task = asyncio.create_task(
-                    self._translate_early_snapshot(segment, session, live_references, previous)
+                    self._translate_early_snapshot(
+                        segment, session, live_references, previous, publish=not speculative,
+                    )
                 )
                 self._early_translation_tasks[(segment.id, processing_generation)] = early_translation_task
             segment, refined = await self._maybe_adaptive_refine(
@@ -6619,7 +6653,7 @@ class LivePipeline:
                 if "locale_sources" in parameters:
                     translation_kwargs["locale_sources"] = locale_sources
                 if "priority" in parameters:
-                    translation_kwargs["priority"] = 1 if early_translation_task is not None else 0
+                    translation_kwargs["priority"] = 1 if early_translation_task is not None and session.caption_delivery == "early" else 0
                 snapshot = segment.model_copy(update={"references": live_references, "text_runs": self._text_runs(segment.arabic_text, live_references)})
                 async def locale_ready(locale, text, provider, elapsed):
                     if session.caption_delivery == "early":
@@ -6649,8 +6683,17 @@ class LivePipeline:
                         for locale in requested_for_engine
                         if segment.translation_warnings.get(locale)
                     }
+                final_fingerprint = self._translation_fingerprint(segment.arabic_text, live_references, requested_for_engine)
+                if (early_translation_task is not None and session.caption_delivery != "early"
+                        and early_translation_task.done() is False
+                        and self._translation_fingerprint(early_snapshot_text, early_snapshot_references, requested_for_engine) != final_fingerprint):
+                    # Cohere changed the words: the speculative translation is
+                    # stale, so free the MT slot instead of waiting for it.
+                    early_translation_task.cancel()
                 early_result = (await asyncio.gather(early_translation_task, return_exceptions=True))[0] if early_translation_task is not None else None
-                reusable = isinstance(early_result, TranslationBatchResult) and early_result.source_fingerprint == self._translation_fingerprint(segment.arabic_text, live_references, requested_for_engine)
+                reusable = isinstance(early_result, TranslationBatchResult) and early_result.source_fingerprint == final_fingerprint
+                if early_translation_task is not None and session.caption_delivery != "early":
+                    self._speculative_translation_stats["reused" if reusable else "discarded"] += 1
                 if reusable:
                     translation_result = early_result
                     if isinstance(translation_result, TranslationBatchResult):

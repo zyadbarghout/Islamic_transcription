@@ -11,10 +11,18 @@ from .semantic_boundaries import (
 )
 
 
+# Readable subtitle length. Khutbah speech runs ~1.4 words/s, so 7 s is ~10
+# words; the old 20-word preference produced 12 s paragraphs.
+TARGET_CAPTION_SECONDS = 7.0
+TARGET_CAPTION_WORDS = 10
+SHORT_CAPTION_MIN_WORDS = 6
+SHORT_CAPTION_MIN_SECONDS = 3.5
+
+
 def choose_caption_boundaries(
     text: str, pauses: dict[int, float], times: dict[int, float], *,
     typical_pause: float, quran_prefix_count: int | None = None,
-    acoustic_seam: int | None = None,
+    acoustic_seam: int | None = None, start_seconds: float | None = None,
 ) -> list[TokenBoundaryReconciliation]:
     words = text.split()
     total = len(words)
@@ -56,7 +64,20 @@ def choose_caption_boundaries(
             reject(left, "not_meaningful")
             continue
         short_complete = explicit or (left >= 5 and decision.score >= 0.90 and starts_new_discourse(candidate.right_text))
-        if left < 12 and not short_complete:
+        # Captions should read like subtitles (about 5-8 s of speech), not
+        # paragraphs. A complete clause followed by a real breath may close a
+        # caption from six words on; without such a pause the 12-word floor
+        # still keeps fragments off screen.
+        pause = pauses.get(left, 0.0)
+        left_seconds = times[left] - start_seconds if start_seconds is not None else None
+        clause_with_breath = (
+            left >= SHORT_CAPTION_MIN_WORDS
+            and (left_seconds is None or left_seconds >= SHORT_CAPTION_MIN_SECONDS)
+            and pause >= max(0.35, typical_pause)
+            and candidate.score >= 0.85
+            and not right_context_continues(candidate.right_text)
+        )
+        if left < 12 and not short_complete and not clause_with_breath:
             reject(left, "left_short")
             continue
         # A longer draft must retain a useful body, not rediscover an old tiny
@@ -71,7 +92,6 @@ def choose_caption_boundaries(
         # complete clause is itself that evidence, so it needs only the first
         # stable word; ordinary breaths keep the stricter 3-4 word check.
         # (On a real sermon a 1.8 s pause still waited for 4 right words.)
-        pause = pauses.get(left, 0.0)
         long_pause = pause >= max(0.9, typical_pause * 1.6)
         if explicit:
             required_right = 1 if long_pause else 2
@@ -100,7 +120,12 @@ def choose_caption_boundaries(
                 "times": sorted(times), "candidates": sorted(candidates), "rejected": rejected,
                 "eligible": [c.split_index for c in eligible],
             }) + "\n")
+    def closeness(c: TokenBoundaryReconciliation) -> float:
+        if start_seconds is not None and c.split_index in times:
+            return -abs(times[c.split_index] - start_seconds - TARGET_CAPTION_SECONDS)
+        return -abs(c.split_index - TARGET_CAPTION_WORDS)
+
     eligible.sort(key=lambda c: (
-        round(c.score / 0.06), c.split_index if total > 28 else -abs(c.split_index - 20)
+        round(c.score / 0.06), c.split_index if total > 28 else closeness(c)
     ), reverse=True)
     return eligible

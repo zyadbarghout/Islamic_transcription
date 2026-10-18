@@ -2486,13 +2486,15 @@ test("advanced model choices expose provider reasons and persist defaults", asyn
 
   const transcription = page.getByLabel("Transcription mode");
   const translation = page.getByLabel("Translation model");
+  // The one tested default: Verified + automatic translation.
   await expect(transcription).toHaveValue("adaptive");
-  await expect(translation).toHaveValue("local");
+  await expect(translation).toHaveValue("auto");
+  await expect(page.getByLabel("Processing location")).toHaveValue("cloud_allowed");
   await expect(
     translation.locator('option[value="deepl"]'),
   ).toHaveAttribute("disabled", "");
 
-  await translation.selectOption("auto");
+  await translation.selectOption("local");
   await page.getByLabel("Processing location").selectOption("local_only");
   await page.getByRole("button", { name: "Set selected models as default" }).click();
   await expect(
@@ -2502,6 +2504,13 @@ test("advanced model choices expose provider reasons and persist defaults", asyn
   await page.reload();
   await page.getByRole("button", { name: "Advanced" }).click();
   await expect(transcription).toHaveValue("adaptive");
-  await expect(translation).toHaveValue("auto");
+  await expect(translation).toHaveValue("local");
   await expect(page.getByLabel("Processing location")).toHaveValue("local_only");
+
+  await page.getByRole("button", { name: "Use recommended defaults" }).click();
+  await expect(translation).toHaveValue("auto");
+  await expect(page.getByLabel("Processing location")).toHaveValue("cloud_allowed");
+  await page.reload();
+  await page.getByRole("button", { name: "Advanced" }).click();
+  await expect(translation).toHaveValue("auto");
 });

@@ -92,3 +92,67 @@ def test_translation_validator_accepts_real_negations_and_still_catches_omission
     imam = "وهو إمام من أئمة المسلمين"
     assert "missing_role" not in codes(imam, "He was one of the leading scholars of Islam.", "en")
     assert "missing_role" in codes(imam, "He was one of the scholars of Islam.", "en")
+
+
+def test_verifier_overlap_words_from_neighbouring_captions_are_dropped():
+    from app.asr_selection import trim_unowned_edges
+
+    live = "إنهما في الحقيقة كتلكم الشمعة التي تحترق حتى تذوب"
+    assert trim_unowned_edges(live, "فقالوا " + live) == live
+    live = "وكان من أغنى الناس وإن لم يكن له"
+    assert trim_unowned_edges(live, live + " حظ كبير") == live
+    # Corrections inside the caption stay, including at its first word.
+    assert trim_unowned_edges("ليستضي الأولاد باحتراقها", "ليستضيء الأولاد باحتراقها") == "ليستضيء الأولاد باحتراقها"
+    assert trim_unowned_edges("كتلكم الشمعة التي تحترق", "كتلك الشمعة التي تحترق") == "كتلك الشمعة التي تحترق"
+    # Known trade-off: a word Nemotron truly missed at the edge is dropped as
+    # well; the neighbouring caption usually owns it, and net it is -95 errors.
+    assert trim_unowned_edges("أن تشغلوا بالدنيا عنها", "قبل أن تشغلوا بالدنيا عنها") == "أن تشغلوا بالدنيا عنها"
+    # Never trims a caption down to a fragment.
+    assert trim_unowned_edges("الله أكبر", "فقالوا الله أكبر") == "فقالوا الله أكبر"
+
+
+def test_transliterated_verifier_output_never_replaces_arabic():
+    from app.asr_selection import AsrSelectionPolicy
+    from app.live_models import LiveSegment
+    from uuid import uuid4
+
+    segment = LiveSegment(
+        session_id=uuid4(), arabic_text="محمد بن عبد الله القرشي الهاشمي فاللهم صل وسلم وبارك عليه",
+        asr_provider="nemotron", start_seconds=0, end_seconds=6,
+    )
+    decision = AsrSelectionPolicy().choose_candidate(
+        segment, "Muhammad ibn Abdillah Al Qurashi il Hashimi Allahumma Sully Wasalim", risk_score=0.5,
+    )
+    assert not decision.use_cohere
+    assert "cohere_wrong_script" in decision.reason
+
+
+def test_automatic_translation_falls_back_to_local_when_deepl_fails(monkeypatch):
+    import asyncio
+    from app.live_models import LiveSession
+
+    monkeypatch.setenv("DEEPL_API_KEY", "test-key")
+    monkeypatch.setenv("HY_MT_LICENSE_ACCEPTED", "true")
+    provider = TranslationProviderSet()
+    deepl_calls = []
+
+    def quota_exceeded(request):
+        deepl_calls.append(request.target_lang)
+        raise RuntimeError("DeepL quota exceeded")
+
+    async def local(text, locale, previous_context, timeout_seconds=None, **_):
+        return f"{locale}: local"
+
+    monkeypatch.setattr(provider.cloud_router.providers["deepl"], "translate", quota_exceeded)
+    monkeypatch.setattr(provider, "_local_translate", local)
+    session = LiveSession(
+        title="Khutbah", speaker="Imam", mode="cloud_allowed", translation_engine="auto",
+        source_locale="ar-SA", target_locales=["en", "de"], input_profile="line",
+        review_policy="fast_safe_auto",
+    )
+    result = asyncio.run(provider.translate_many("إن الصبر نور", session))
+    assert result.translations == {"en": "en: local", "de": "de: local"}
+    assert not result.errors
+    # The cloud is skipped for a while instead of failing every caption.
+    asyncio.run(provider.translate_many("إن الصبر نور", session))
+    assert len(deepl_calls) == 2

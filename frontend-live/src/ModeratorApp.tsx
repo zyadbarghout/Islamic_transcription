@@ -89,14 +89,15 @@ interface SetupState {
   input_profile: InputProfile;
   review_policy: ReviewPolicy;
   auto_publish_delay_seconds: number;
-  caption_delivery: "early" | "verified";
   target_locales: TargetLocale[];
   phrase_hints: string;
   capture_source: CaptureSource;
   video_url: string;
 }
 
-const modelDefaultsKey = "iltp:model-defaults:v1";
+// v2: device defaults saved before the single tested default existed (often
+// "Hy-MT2 local" / "Local only") must not keep silently overriding it.
+const modelDefaultsKey = "iltp:model-defaults:v2";
 const noOutputs: CaptionOutput[] = [];
 
 function bufferedEndAt(player: HTMLMediaElement): number {
@@ -121,15 +122,16 @@ function rememberVideoSource(sessionId: string, source: MediaSourceInfo) {
 const baseSetup: SetupState = {
   title: "Friday Khutbah",
   speaker: "Imam",
-  mode: "local_only",
-  // Verified: Nemotron live words, each caption checked by Cohere before it is
-  // translated and published (dev WER 9.8% vs 14.3% for Fast).
+  // The one tested default (docs/evaluation.md). Verified: Nemotron live
+  // words, each caption checked by Cohere before it is translated and
+  // published (dev WER 7.5% vs 14.3% for Fast). Automatic translation uses
+  // DeepL with context when configured, otherwise the local Hy-MT model.
+  mode: "cloud_allowed",
   asr_engine: "adaptive",
-  translation_engine: "local",
+  translation_engine: "auto",
   input_profile: "line",
   review_policy: "fast_safe_auto",
   auto_publish_delay_seconds: 0,
-  caption_delivery: "early",
   target_locales: ["en", "de"],
   phrase_hints: "",
   capture_source: "device",
@@ -1233,7 +1235,6 @@ export function ModeratorApp() {
           input_profile: setup.input_profile,
           review_policy: setup.review_policy,
           auto_publish_delay_seconds: setup.auto_publish_delay_seconds,
-          caption_delivery: setup.asr_engine === "adaptive" ? "verified" : setup.caption_delivery,
           phrase_hints: setup.phrase_hints
             .split(/[،,]/)
             .map((phrase) => phrase.trim())
@@ -2219,12 +2220,6 @@ export function ModeratorApp() {
                     </div>
                   </header>
                   <div className="production-form-grid">
-                    <label>{t("Caption delivery")}
-                      <select value={setup.asr_engine === "adaptive" ? "verified" : setup.caption_delivery} disabled={setup.asr_engine === "adaptive"} onChange={(event) => setSetup({ ...setup, caption_delivery: event.target.value as "early" | "verified" })}>
-                        {setup.asr_engine !== "adaptive" && <option value="early">{t("Early, with verified correction")}</option>}
-                        <option value="verified">{t("Wait for verification")}</option>
-                      </select>
-                    </label>
                     <label>
                       {t("Transcription mode")}
                       <select
@@ -2235,7 +2230,6 @@ export function ModeratorApp() {
                           setSetup({
                             ...setup,
                             asr_engine,
-                            caption_delivery: asr_engine === "adaptive" ? "verified" : setup.caption_delivery,
                             mode: asr_engine === "speechmatics" ? "cloud_allowed" : setup.mode,
                           });
                         }}
@@ -2247,32 +2241,13 @@ export function ModeratorApp() {
                             !(readiness?.cohere_asr.available || readiness?.cohere_asr.configured)
                           }
                         >
-                          {t("Verified")}
+                          {t("Verified (recommended)")}
                         </option>
                         <option
                           value="nemotron"
                           disabled={!readiness?.nemotron_asr?.available}
                         >
                           {t("Fast local")}
-                        </option>
-                        <option
-                          value="whisperkit"
-                          disabled={
-                            !readiness?.local_asr.available &&
-                            !readiness?.local_asr.configured
-                          }
-                        >
-                          {t("WhisperKit recovery")}
-                        </option>
-                        <option
-                          value="cohere_arabic"
-                          disabled={
-                            (!readiness?.local_asr.available &&
-                              !readiness?.local_asr.configured) ||
-                            !(readiness?.cohere_asr.available || readiness?.cohere_asr.configured)
-                          }
-                        >
-                          {t("Cohere-assisted")}
                         </option>
                         <option
                           value="speechmatics"
@@ -2305,9 +2280,9 @@ export function ModeratorApp() {
                         }}
                       >
                         {([
-                          ["local", "Hy-MT2 local"],
-                          ["auto", "Automatic"],
+                          ["auto", "Automatic (recommended)"],
                           ["deepl", "DeepL API"],
+                          ["local", "Hy-MT2 local"],
                           ["microsoft", "Microsoft Translator API"],
                           ["google", "Google Translate API"],
                           ["libretranslate", "LibreTranslate API"],
@@ -2368,6 +2343,26 @@ export function ModeratorApp() {
                       }}
                     >
                       {t("Set selected models as default")}
+                    </button>
+                    <button
+                      className="button button--quiet"
+                      type="button"
+                      onClick={() => {
+                        try {
+                          localStorage.removeItem(modelDefaultsKey);
+                        } catch {
+                          // Storage may be unavailable; the reset still applies now.
+                        }
+                        setSetup({
+                          ...setup,
+                          asr_engine: baseSetup.asr_engine,
+                          translation_engine: baseSetup.translation_engine,
+                          mode: baseSetup.mode,
+                        });
+                        setDefaultsSaved(false);
+                      }}
+                    >
+                      {t("Use recommended defaults")}
                     </button>
                     {defaultsSaved && <small role="status">{t("Default models saved on this device")}</small>}
                   </div>
@@ -2796,7 +2791,7 @@ export function ModeratorApp() {
                     <strong>{t("System details")}</strong>
                     <div className="engine-grid">
                       <span>{t("Transcription")}<b>{selectedAsrLabel}</b></span>
-                      <span>{t("Translation")}<b>{readiness?.local_translation.model ?? "HY-MT 1.5"}</b></span>
+                      <span>{t("Translation")}<b>{readiness?.local_translation.model ?? "Hy-MT2"}</b></span>
                       <span>{t("Quran")}<b>{(readiness?.references.local_database?.quran_ayahs ?? 0).toLocaleString(uiLanguage)}</b></span>
                       <span>{t("Hadith")}<b>{(readiness?.references.local_database?.hadiths ?? 0).toLocaleString(uiLanguage)}</b></span>
                     </div>

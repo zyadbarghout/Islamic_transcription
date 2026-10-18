@@ -87,6 +87,10 @@ class InferenceScheduler:
         self.heavy = InferenceGate(capacity=16, max_high_priority_streak=2)
         self.translation = self.heavy
         self.verification = self.heavy
+        # DeepL and other cloud engines run on someone else's hardware. They
+        # keep their own source-ordered lane so a remote round trip never
+        # holds the Metal lease that the Cohere verifier is waiting for.
+        self.cloud_translation = InferenceGate(capacity=16, max_high_priority_streak=2)
 
 
 inference_scheduler = InferenceScheduler()

@@ -16,6 +16,49 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_POLICY_PATH = ROOT / "datasets" / "terminology" / "asr-selector-v1.json"
 _NEGATIONS = {"لا", "ليس", "لن", "لم", "ما", "غير", "دون"}
 _DIGITS = re.compile(r"[0-9٠-٩]+")
+_LATIN = re.compile(r"[A-Za-z]")
+MAX_UNOWNED_EDGE_WORDS = 3
+
+
+def trim_unowned_edges(
+    live_text: str,
+    verifier_text: str,
+    *,
+    max_run: int = MAX_UNOWNED_EDGE_WORDS,
+) -> str:
+    """Drop verifier words that lie outside the live caption's own edges.
+
+    Cohere hears the caption's audio plus a little overlap on both sides, so
+    it often returns the neighbouring caption's last or first words too
+    ("فقالوا ..." / "... حظ كبير"). Those words are then shown twice. The
+    streaming timeline decides which caption owns a word: when the live text
+    starts (or ends) exactly on a word the verifier also has, up to
+    ``max_run`` verifier-only words beyond that anchor are overlap. On the SAT
+    dev split this removed ~45% of insertions (WER 8.9% -> 7.4%).
+    """
+
+    live_tokens = normalize_arabic(live_text).split()
+    words = verifier_text.split()
+    tokens = [normalize_arabic(word) for word in words]
+    if not live_tokens or len(tokens) != len(words):
+        return verifier_text.strip()
+    blocks = [
+        block
+        for block in SequenceMatcher(None, tokens, live_tokens, autojunk=False).get_matching_blocks()
+        if block.size
+    ]
+    if not blocks:
+        return verifier_text.strip()
+    first, last = blocks[0], blocks[-1]
+    start, end = 0, len(words)
+    if first.b == 0 and 0 < first.a <= max_run:
+        start = first.a
+    trailing = len(tokens) - (last.a + last.size)
+    if last.b + last.size == len(live_tokens) and 0 < trailing <= max_run:
+        end = last.a + last.size
+    if end - start < 3:
+        return verifier_text.strip()
+    return " ".join(words[start:end])
 
 
 def trim_previous_verification_overlap(
@@ -297,6 +340,13 @@ class AsrSelectionPolicy:
         if sacred_regression:
             reasons.append("cohere_weakens_verified_sacred_text")
 
+        # Cohere occasionally answers in Latin transliteration ("Al Marfori
+        # Dikruhu ...") for a whole caption. That is never a usable Arabic
+        # final, however similar it sounds; keep the live text.
+        wrong_script = bool(_LATIN.search(cohere_text) and not _LATIN.search(segment.arabic_text))
+        if wrong_script:
+            reasons.append("cohere_wrong_script")
+
         nemo_negations, nemo_digits = self._critical_tokens(segment.arabic_text)
         cohere_negations, cohere_digits = self._critical_tokens(cohere_text)
         critical_loss = False
@@ -341,7 +391,8 @@ class AsrSelectionPolicy:
         )
         threshold = float(self.payload.get("cohere_advantage_threshold", 0.0))
         use_cohere = (
-            not critical_loss
+            not wrong_script
+            and not critical_loss
             and not sacred_regression
             and not excessive_expansion
             and not opening_anchor_conflict

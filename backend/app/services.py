@@ -29,7 +29,10 @@ load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 os.environ.setdefault("ARGOS_CHUNK_TYPE", "MINISBD")
 
 ARABIC_MARKS = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]")
-NON_WORD = re.compile(r"[^\w\s\u0600-\u06ff]")
+# The Arabic block also holds punctuation (، ؛ ؟ ٪ ٫ ٬ ۔). Cohere punctuates,
+# Nemotron does not, so keeping those made identical captions compare as
+# different words ("شاكرين،" vs "شاكرين") and held them for review.
+NON_WORD = re.compile(r"[^\w\s\u0600-\u06ff]|[\u060c\u061b\u061f\u066a-\u066d\u06d4]")
 REFERENCE_TOKEN = re.compile(r"[\w\u0600-\u06ff]+")
 TRANSLATION_TOKEN = re.compile(r"[^\W_]+(?:[’'\-][^\W_]+)*", re.UNICODE)
 REFERENCE_FOOTNOTE = re.compile(r"\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]")

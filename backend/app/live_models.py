@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import os
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -27,32 +26,21 @@ TranslationEngine = Literal[
 ]
 
 
+# The one tested default (docs/evaluation.md). Anything else is chosen per
+# session under Advanced in the studio.
+DEFAULT_ASR_ENGINE: "AsrEngine" = "adaptive"
+# DeepL (with previous-caption context) when a key is configured, otherwise the
+# local Hy-MT model. "auto" only reaches the cloud when the mode allows it.
+DEFAULT_TRANSLATION_ENGINE: "TranslationEngine" = "auto"
+DEFAULT_MODE: "LiveMode" = "cloud_allowed"
+
+
 def default_asr_engine() -> AsrEngine:
-    configured = os.getenv("ASR_ENGINE_DEFAULT", "nemotron")
-    if configured in {
-        "adaptive",
-        "nemotron",
-        "whisperkit",
-        "cohere_arabic",
-        "speechmatics",
-    }:
-        return configured  # type: ignore[return-value]
-    return "nemotron"
+    return DEFAULT_ASR_ENGINE
 
 
 def default_translation_engine() -> TranslationEngine:
-    configured = os.getenv("TRANSLATION_ENGINE_DEFAULT", "local")
-    if configured in {
-        "local",
-        "auto",
-        "deepl",
-        "microsoft",
-        "google",
-        "libretranslate",
-        "smartcat",
-    }:
-        return configured  # type: ignore[return-value]
-    return "local"
+    return DEFAULT_TRANSLATION_ENGINE
 InputProfile = Literal["line", "microphone"]
 ReviewPolicy = Literal["fast_safe_auto", "review_all"]
 TargetLocale = Literal["en", "de"]
@@ -100,7 +88,7 @@ def utc_now() -> datetime:
 class LiveSessionCreate(BaseModel):
     title: str = Field(min_length=2, max_length=160)
     speaker: str = Field(min_length=2, max_length=120)
-    mode: LiveMode = "local_only"
+    mode: LiveMode = DEFAULT_MODE
     asr_engine: AsrEngine = Field(default_factory=default_asr_engine)
     translation_engine: TranslationEngine = Field(default_factory=default_translation_engine)
     source_locale: str = Field(default="ar-SA", min_length=2, max_length=16)
@@ -110,13 +98,15 @@ class LiveSessionCreate(BaseModel):
     input_profile: InputProfile = "line"
     review_policy: ReviewPolicy = "fast_safe_auto"
     auto_publish_delay_seconds: float = Field(default=0, ge=0, le=60)
-    caption_delivery: CaptionDelivery = Field(
-        default_factory=lambda: os.getenv("CAPTION_DELIVERY_DEFAULT", "early")
-    )
+    # Derived from the engine unless set explicitly: Verified transcription
+    # waits for its check; engines without a check show captions at once.
+    caption_delivery: CaptionDelivery | None = None
     phrase_hints: list[str] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode="after")
     def normalize_target_locales(self):
+        if self.caption_delivery is None:
+            self.caption_delivery = "verified" if self.asr_engine == "adaptive" else "early"
         targets = self.target_locales or [self.target_locale]
         self.target_locales = list(dict.fromkeys(targets))
         self.target_locale = self.target_locales[0]

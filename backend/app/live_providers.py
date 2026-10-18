@@ -15,7 +15,7 @@ import tempfile
 import unicodedata
 import wave
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
@@ -56,6 +56,9 @@ TranslationReadyCallback = Callable[
     [TargetLocale, str, str, int],
     Awaitable[None],
 ]
+
+
+CLOUD_TRANSLATION_RETRY_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -141,11 +144,25 @@ def _collapse_decoder_stutters(words: list[str]) -> list[str]:
     return kept
 
 
+_DETACHED_CONJUNCTION = re.compile(r"(?<!\S)([وف])\s+(?=[\u0621-\u064A])")
+
+
+def reattach_conjunctions(text: str) -> str:
+    """Join a standalone و/ف to the next word ("و هو" -> "وهو").
+
+    Cohere often detaches these clitics; Arabic never writes them alone, so
+    the detached form both reads badly and counts as a wrong word.
+    """
+
+    return _DETACHED_CONJUNCTION.sub(r"\1", text)
+
+
 def sanitize_asr_transcript(text: str) -> str:
     """Remove generated formatting that cannot have come from live audio."""
 
     cleaned = _ASR_GENERATED_CITATION.sub(" ", text)
     cleaned = cleaned.replace("﴿", " ").replace("﴾", " ")
+    cleaned = reattach_conjunctions(cleaned)
     return " ".join(_collapse_decoder_stutters(cleaned.split()))
 
 
@@ -1417,7 +1434,7 @@ class CohereArabicClient:
                 "Verification did not cover the complete audio interval; live wording is retained",
                 evidence,
             )
-        text = str(payload.get("text") or "").strip()
+        text = reattach_conjunctions(str(payload.get("text") or "").strip())
         if is_non_speech_transcript(text):
             raise NoSpeechDetected("Cohere Arabic returned no speech")
         realtime_factor = float(payload.get("realtime_factor", 0) or 0)
@@ -1565,11 +1582,9 @@ class TranslationProviderSet:
             name="HY_MT_URL",
         )
         self.local_model = os.getenv("HY_MT_MODEL", "tencent/Hy-MT2-1.8B-GGUF")
-        self.provider_name = (
-            "hy-mt2-1.8b-q4"
-            if "mt2" in self.local_model.casefold()
-            else "hy-mt1.5-1.8b-q4"
-        )
+        model = self.local_model.casefold()
+        size = "7b" if "7b" in model else "1.8b"
+        self.provider_name = f"hy-mt2-{size}-q4" if "mt2" in model else f"hy-mt1.5-{size}-q4"
         self.local_total_timeout_seconds = max(
             3.0,
             float(os.getenv("HY_MT_TOTAL_TIMEOUT_SECONDS", "12")),
@@ -1594,6 +1609,9 @@ class TranslationProviderSet:
         # for that caption to decode concurrently on their dedicated slots.
         self._translation_batch_lock = asyncio.Lock()
         self._libre_status_cache: tuple[float, bool] | None = None
+        # "auto" falls back to local Hy-MT when the cloud translator fails
+        # (quota, outage) and skips the cloud until this monotonic time.
+        self._cloud_retry_at = 0.0
         root = Path(__file__).resolve().parents[2]
         configured_acceptance_path = Path(
             os.getenv(
@@ -1786,6 +1804,61 @@ class TranslationProviderSet:
         locale_sources: dict[TargetLocale, tuple[str, dict[str, dict[str, str]]]] | None = None,
         source_resolver: Callable | None = None,
     ) -> TranslationBatchResult:
+        options = dict(
+            previous_context=previous_context, sacred_replacements=sacred_replacements,
+            usage_text=usage_text, on_locale_ready=on_locale_ready,
+            fallback_translations=fallback_translations, recovery_drafts=recovery_drafts,
+            recovery_warnings=recovery_warnings, priority=priority,
+            locale_sources=locale_sources, source_resolver=source_resolver,
+        )
+        automatic = session.translation_engine == "auto"
+        if automatic and time.monotonic() < self._cloud_retry_at:
+            session = session.model_copy(update={"translation_engine": "local"})
+        result = await self._translate_many_once(text, session, **options)
+        if not automatic or session.translation_engine == "local":
+            return result
+        try:
+            if self._resolved_engine(session) == "local":
+                return result
+        except Exception:
+            return result
+        # Validation warnings are a translation-quality judgement, not an
+        # outage; only locales that failed outright move to the local model.
+        failed = [locale for locale in result.errors if locale not in result.warnings]
+        if not failed or not self._license_accepted():
+            return result
+        self._cloud_retry_at = time.monotonic() + CLOUD_TRANSLATION_RETRY_SECONDS
+        local_session = session.model_copy(update={
+            "translation_engine": "local", "target_locales": failed, "target_locale": failed[0],
+        })
+        local = await self._translate_many_once(text, local_session, **options)
+        errors = {locale: error for locale, error in result.errors.items() if locale not in failed}
+        errors.update(local.errors)
+        return replace(
+            result,
+            translations={**result.translations, **local.translations},
+            providers={**result.providers, **local.providers},
+            latencies_ms={**result.latencies_ms, **local.latencies_ms},
+            errors=errors,
+            drafts={**result.drafts, **local.drafts},
+            warnings={**result.warnings, **local.warnings},
+        )
+
+    async def _translate_many_once(
+        self,
+        text: str,
+        session: LiveSession,
+        previous_context: dict[TargetLocale, str] | None = None,
+        sacred_replacements: dict[str, dict[str, str]] | None = None,
+        usage_text: str | None = None,
+        on_locale_ready: TranslationReadyCallback | None = None,
+        fallback_translations: dict[TargetLocale, str] | None = None,
+        recovery_drafts: dict[TargetLocale, str] | None = None,
+        recovery_warnings: dict[TargetLocale, list[TranslationWarning]] | None = None,
+        priority: int = 0,
+        locale_sources: dict[TargetLocale, tuple[str, dict[str, dict[str, str]]]] | None = None,
+        source_resolver: Callable | None = None,
+    ) -> TranslationBatchResult:
         targets = list(dict.fromkeys(session.target_locales))
         if not targets:
             return TranslationBatchResult({}, {}, {}, {})
@@ -1802,7 +1875,12 @@ class TranslationProviderSet:
         request_started = time.perf_counter()
         # Priority 0 is reserved for verified-source ASR. Initial translation,
         # corrections, and suggestions occupy priorities 1-3 respectively.
-        async with inference_scheduler.translation.lease(priority + 1):
+        gate = (
+            inference_scheduler.translation
+            if selected_engine == "local"
+            else inference_scheduler.cloud_translation
+        )
+        async with gate.lease(priority + 1):
             if source_resolver is not None:
                 text, locale_sources, usage_text = source_resolver()
             queue_wait_ms = int((time.perf_counter() - request_started) * 1000)
@@ -4737,6 +4815,17 @@ class AdaptiveLocalSpeechSession:
                         stream_utterance_id, pending_native_audio
                     )
                 except Exception as exc:
+                    if (
+                        isinstance(exc, NoSpeechDetected)
+                        and not fallback_text.strip()
+                        and self._voiced_seconds(pcm, self.noise_floor)
+                        <= self.boundary_overlap_seconds + 0.2
+                    ):
+                        # When the speaker stops, the successor stream holds
+                        # only the replayed handoff overlap (already in the
+                        # previous caption) plus silence. "No speech" is the
+                        # right answer there, not lost audio.
+                        return True
                     if not isinstance(exc, NoSpeechDetected):
                         detail = " ".join(str(exc).split())[:120]
                         reason = f"local_asr_stream_final:{type(exc).__name__}"
@@ -5520,6 +5609,19 @@ class AdaptiveLocalSpeechSession:
                 trim_count = size - 1 if truncated_completion else size
                 return " ".join(current_tokens[trim_count:]).strip()
         return current.strip()
+
+    @staticmethod
+    def _voiced_seconds(pcm: bytes, noise_floor: float) -> float:
+        """Seconds of 100 ms frames clearly louder than the room."""
+
+        frame = 3200
+        threshold = max(150.0, noise_floor * 2.0)
+        frames = len(pcm) // frame
+        voiced = sum(
+            1 for index in range(frames)
+            if AdaptiveLocalSpeechSession._rms(pcm[index * frame:(index + 1) * frame]) > threshold
+        )
+        return voiced * 0.1
 
     @staticmethod
     def _rms(pcm: bytes) -> float:

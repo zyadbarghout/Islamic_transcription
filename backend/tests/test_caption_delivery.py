@@ -13,9 +13,10 @@ from app.review_corrections import alternative_phrase, rebase_candidates
 
 
 def setup_store(tmp_path, **settings):
-    # These focused delivery invariants exercise the verified/adaptive path;
-    # the production default is intentionally the faster Nemotron-only mode.
+    # These delivery invariants exercise early publication on the adaptive
+    # path; the production default for adaptive is verified delivery.
     settings.setdefault("asr_engine", "adaptive")
+    settings.setdefault("caption_delivery", "early")
     store = LiveStore(tmp_path / "live.sqlite")
     session = store.create_session(LiveSessionCreate(title="Rehearsal", speaker="Test", target_locales=["en", "de"], **settings), selected_asr="test", selected_translation="test")
     broker = LiveEventBroker(store)
@@ -283,7 +284,7 @@ def test_checkpoint_verification_precedes_commit_and_is_not_repeated(tmp_path):
                 return EngineHypothesis(text="الحمد لله رب العالمين والصلاة والسلام على رسول الله", final=True, provider="cohere:test")
         finalizer = Finalizer()
         pipeline = LivePipeline(store, broker, None, None, finalizer)
-        # Per-checkpoint verification is opt-in (COHERE_CHECKPOINT_VERIFICATION).
+        # Per-checkpoint verification is off in production; exercised directly here.
         pipeline.checkpoint_verification_enabled = True
         hypothesis = EngineHypothesis(text="الحمد لله رب العالمين والصلاة على رسول الله", final=True,
             provider="nemotron:test", start_seconds=0, end_seconds=4, utterance_id="part-1")
