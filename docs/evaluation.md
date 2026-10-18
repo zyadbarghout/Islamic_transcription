@@ -1,5 +1,32 @@
 # Evaluation-Driven Project Definition
 
+## Day-to-day testing workflow
+
+You never need to feed a live khutbah to check a change. Pick the cheapest
+check that can catch what you touched:
+
+| Command | Time | Needs models | Catches |
+| --- | ---: | :---: | --- |
+| `make test` | ~1 min | no | logic regressions in v2 (the disabled v1 lecture API is skipped; `make test-legacy` runs it) |
+| `make check` | ~3 min | no | the above + TypeScript + browser e2e of the studio |
+| `make eval-quick` | ~2 min | yes | one real 5-minute sermon at 4x through the production pipeline: lost or duplicated captions, stalls, WER |
+| `make eval` | ~17 min | yes | the full 60-minute development split with human transcripts |
+| `make eval-translation` | ~10 min | yes + DeepL | whether caption errors come from ASR or from translation |
+
+Run `make eval-quick` after any change to ASR, boundaries, handoff or the
+caption pipeline: unit tests use fake decoders and cannot see real-audio
+failures (an odd-byte handoff once silenced Nemotron for 90 seconds while
+every unit test passed). Run `make eval` before merging such changes and
+compare `WER`, `valid` and the per-caption `review_reasons` with the previous
+report in `benchmarks/results/sermon-v1/`.
+
+`make eval-translation` reads the latest `make eval` report, translates each
+caption twice with the production local translator — once from the human
+reference Arabic and once from the ASR Arabic — and scores both against a
+DeepL translation of the reference. `mt_only` measures the translator,
+`asr_loss` measures what ASR errors cost the audience. It writes the worst
+captions to a Markdown file for a human to read.
+
 ## Mecca sermon suite
 
 The `sat-mecca-sermons-v1` suite exercises the same streaming ASR, semantic

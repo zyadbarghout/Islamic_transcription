@@ -1,4 +1,10 @@
-.PHONY: install build-ui dev dev-ui test typecheck up down
+.PHONY: install build-ui dev dev-ui test test-legacy typecheck check eval-quick eval eval-translation up down
+
+PY = PYTHONPATH=backend uv run
+# Real-audio evaluations use the running local sidecars (Nemotron, Hy-MT,
+# Cohere) and the .env provider configuration.
+EVAL = set -a && . ./.env && set +a && .venv/bin/python scripts/run_sermon_evaluation.py
+RESULTS = benchmarks/results/sermon-v1
 
 install:
 	uv sync
@@ -13,11 +19,33 @@ dev: build-ui
 dev-ui:
 	npm run dev --prefix frontend-live
 
+# Fast unit tests (~1 min). The disabled v1 lecture API is excluded.
 test:
-	PYTHONPATH=backend uv run pytest backend/tests -q
+	$(PY) pytest backend/tests -q
+
+test-legacy:
+	RUN_LEGACY_TESTS=1 $(PY) pytest backend/tests -q
 
 typecheck:
 	npm run typecheck --prefix frontend-live
+
+# Everything that runs without models: unit tests, typecheck, browser e2e.
+check: test typecheck
+	npm run test:unit --prefix frontend-live
+	npm run test:e2e --prefix frontend-live
+
+# ~2 min: one real 5-minute sermon through the production pipeline at 4x.
+# Catches lost/duplicated captions and stalls that unit tests cannot.
+eval-quick:
+	$(EVAL) --split dev --mode nemotron --ids sat_sermon_1_dev --output $(RESULTS)/quick.json
+
+# ~17 min: the full 60-minute development split with human transcripts.
+eval:
+	$(EVAL) --split dev --mode nemotron --output $(RESULTS)/dev-latest.json
+
+# ~10 min after `make eval`: is a bad caption caused by ASR or by translation?
+eval-translation:
+	.venv/bin/python scripts/run_translation_attribution.py $(RESULTS)/dev-latest.json
 
 up:
 	docker compose up --build

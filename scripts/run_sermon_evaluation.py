@@ -150,7 +150,9 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
                 target_locale="en",
                 target_locales=["en"],
                 input_profile="line",
-                review_policy="review_all",
+                # Same default as the studio, so the report shows how many
+                # captions would wait for a moderator at a real venue.
+                review_policy=args.review_policy,
                 auto_publish_delay_seconds=0,
                 phrase_hints=[],
             ),
@@ -252,6 +254,12 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
                 "boundary_kind": segment.boundary_kind,
                 "boundary_reason": segment.boundary_reason,
                 "verification_status": segment.verification_status,
+                # Publication outcome: how often a human would be needed.
+                "stage": segment.stage,
+                "published": segment.published,
+                "review_reasons": list(segment.review_reasons),
+                "start_seconds": segment.start_seconds,
+                "end_seconds": segment.end_seconds,
                 "asr_provider": segment.asr_provider,
                 "asr_candidates": [
                     candidate.model_dump(mode="json")
@@ -405,6 +413,11 @@ def main() -> int:
         help="Audio speed-up in accelerated mode (default: 4x)",
     )
     parser.add_argument("--ids", nargs="*")
+    parser.add_argument(
+        "--review-policy",
+        choices=("fast_safe_auto", "review_all"),
+        default="fast_safe_auto",
+    )
     parser.add_argument("--references", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--unlock-test", action="store_true")
     parser.add_argument(
