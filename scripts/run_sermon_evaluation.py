@@ -284,13 +284,19 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
         for event in events
         if event.type in {"audio.gap", "pipeline.degraded"}
     ]
+    # A verifier hiccup degrades accuracy, which WER already measures; it does
+    # not lose audio, so it does not make the run incomparable.
+    audio_incidents = [
+        incident for incident in incidents
+        if incident["payload"].get("component") != "asr_verification"
+    ]
     valid_run = bool(
-        not incidents
+        not audio_incidents
         and float(audio_metrics["coverage_ratio"]) >= 0.999
         and int(audio_metrics["dropped_bytes"]) == 0
     )
     invalid_reasons = []
-    if incidents:
+    if audio_incidents:
         invalid_reasons.append("pipeline_incident")
     if float(audio_metrics["coverage_ratio"]) < 0.999:
         invalid_reasons.append("audio_coverage_below_99_9_percent")

@@ -1,4 +1,4 @@
-.PHONY: install build-ui dev dev-ui test test-legacy typecheck check eval-quick eval eval-fast caption-report eval-translation eval-translators up down
+.PHONY: install build-ui dev dev-ui test test-legacy typecheck check eval-quick eval eval-live eval-fast caption-report eval-translation eval-translators up down
 
 PY = PYTHONPATH=backend uv run
 # Real-audio evaluations use the running local sidecars (Nemotron, Hy-MT,
@@ -47,6 +47,15 @@ eval-quick:
 eval:
 	$(EVAL) --split dev --mode adaptive --caption-delivery verified --output $(RESULTS)/dev-latest.json
 	$(PY) python scripts/caption_report.py $(RESULTS)/dev-latest.json
+
+# ~16 min: what the audience experiences. Three dev sermons (one easy, two
+# hard) at real time through the full default pipeline including DeepL, then
+# latency (incl. waiting behind held captions) and per-caption quality.
+eval-live:
+	$(EVAL) --split dev --mode adaptive --caption-delivery verified --pace realtime --translation deepl \
+		--ids sat_sermon_1_dev sat_sermon_9_dev sat_sermon_45_dev --output $(RESULTS)/live-latest.json
+	$(PY) python scripts/latency_report.py $(RESULTS)/live-latest.json
+	$(PY) python scripts/caption_report.py $(RESULTS)/live-latest.json
 
 # ~17 min: Fast mode (Nemotron only, no Cohere check).
 eval-fast:

@@ -7,6 +7,8 @@ For every published caption it reports:
 * ``after last word``  last spoken word -> caption on the audience screen
 * ``after first word`` first spoken word -> caption on screen (what the
                        audience actually waits for the start of a sentence)
+* ``behind hold``      after-last-word latency of a caption that follows a held
+                       one (the audience waits while the hold blocks the feed)
 * caption length in Arabic words and in seconds of speech
 """
 
@@ -27,12 +29,18 @@ def percentile(values: list[float], fraction: float) -> float | None:
 def summarize(path: Path) -> dict:
     report = json.loads(path.read_text(encoding="utf-8"))
     after_last, after_first, words, seconds, held = [], [], [], [], 0
+    behind_hold = []
     for result in report["results"]:
+        previous_held = False
         for segment in result["segments"]:
             published = (segment.get("latency_s") or {}).get("published")
             if published is None:
                 held += 1
+                previous_held = True
                 continue
+            if previous_held:
+                behind_hold.append(published)
+            previous_held = False
             duration = segment["end_seconds"] - segment["start_seconds"]
             after_last.append(published)
             after_first.append(published + duration)
@@ -49,6 +57,7 @@ def summarize(path: Path) -> dict:
         "after_last_p90": percentile(after_last, 0.9),
         "after_first_p50": percentile(after_first, 0.5),
         "after_first_p90": percentile(after_first, 0.9),
+        "behind_hold_p50": percentile(behind_hold, 0.5),
         "words_p50": percentile(words, 0.5),
         "speech_s_p50": percentile(seconds, 0.5),
         "wer": wer,
@@ -61,7 +70,8 @@ def main() -> int:
         return 2
     rows = [summarize(Path(arg)) for arg in sys.argv[1:]]
     header = ("report", "captions", "held", "after_last_p50", "after_last_p90",
-              "after_first_p50", "after_first_p90", "words_p50", "speech_s_p50", "wer")
+              "after_first_p50", "after_first_p90", "behind_hold_p50", "words_p50",
+              "speech_s_p50", "wer")
     print(" | ".join(header))
     for row in rows:
         print(" | ".join(

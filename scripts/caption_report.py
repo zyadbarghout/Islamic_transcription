@@ -4,7 +4,9 @@
 Word errors are attributed to the caption that produced them (deletions to
 the caption before the gap), so the report can answer questions a single WER
 cannot: are held captions actually worse than published ones, how long are
-captions, and which hold reasons fire most.
+captions, and which hold reasons fire most. "On air" counts only what the
+audience saw; the overall WER also scores held captions' live text, which
+varies from run to run and is the main source of run-to-run noise.
 
     scripts/caption_report.py benchmarks/results/sermon-v1/dev-latest.json [more.json ...]
 """
@@ -21,7 +23,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 
 from jiwer import process_words  # noqa: E402
 
-from app.sermon_evaluation import normalize_evaluation_text as norm  # noqa: E402
+from app.sermon_evaluation import normalize_evaluation_text as norm, score_transcript  # noqa: E402
 
 
 def caption_errors(reference: str, texts: list[str]) -> list[int]:
@@ -55,9 +57,11 @@ def summarize(path: Path) -> None:
     for result in report["results"]:
         reference = result.get("reference_text") or ""
         segments = result["segments"]
-        score = result["score"]
-        totals[0] += score["substitutions"] + score["deletions"] + score["insertions"]
-        totals[1] += score["reference_words"]
+        if reference:
+            # Re-score with the current scorer so old and new reports compare.
+            score = score_transcript(reference, " ".join(s["text"] for s in segments))
+            totals[0] += score.substitutions + score.deletions + score.insertions
+            totals[1] += score.reference_words
         errors = caption_errors(reference, [s["text"] for s in segments]) if reference else [0] * len(segments)
         for segment, error in zip(segments, errors):
             durations.append(segment["end_seconds"] - segment["start_seconds"])
@@ -73,9 +77,15 @@ def summarize(path: Path) -> None:
             group[3] += error / words >= 0.25
     captions = sum(group[0] for group in groups.values())
     published = groups.get("published", [0])[0]
+    on_air = groups.get("published", [0, 0, 0, 0])
+    all_words = sum(group[1] for group in groups.values())
     print(f"\n{path.name}")
     print(f"  WER {totals[0] / max(1, totals[1]):.1%} over all sermons; {captions} captions, "
           f"{captions - published} not published ({(captions - published) / max(1, captions):.0%})")
+    # What the audience actually saw: held captions never reach the screen,
+    # so they lower coverage instead of adding errors on air.
+    print(f"  on air: WER {on_air[2] / max(1, on_air[1]):.1%} of published words; "
+          f"coverage {on_air[1] / max(1, all_words):.0%} of transcribed words reached the audience")
     print(f"  caption length p10/p50/p90: {percentile(durations, .1):.1f} / "
           f"{percentile(durations, .5):.1f} / {percentile(durations, .9):.1f} s")
     print(f"  {'group':58s} {'captions':>8s} {'WER':>7s} {'>=25% wrong':>12s}")
