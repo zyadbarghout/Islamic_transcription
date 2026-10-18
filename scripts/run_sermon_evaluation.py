@@ -176,6 +176,27 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
         )
         if args.mode == "adaptive":
             await cohere.warm_for_session(str(session.id))
+        # Record each caption's first event of every type as it is published.
+        # The store prunes old events during long sessions, so reading them
+        # back afterwards lost latency for all but the last ~12 minutes.
+        first_event: dict[tuple[str, str], float] = {}
+        recorded_incidents: list = []
+        event_counts: dict[str, int] = {}
+        original_publish = broker.publish
+
+        def recording_publish(*args, **kwargs):
+            event = original_publish(*args, **kwargs)
+            event_type = getattr(event, "type", None)
+            event_counts[event_type] = event_counts.get(event_type, 0) + 1
+            if event_type in {"audio.gap", "pipeline.degraded"}:
+                recorded_incidents.append(event)
+            if getattr(event, "segment_id", None) is not None:
+                first_event.setdefault(
+                    (str(event.segment_id), event.type), event.occurred_at.timestamp()
+                )
+            return event
+
+        broker.publish = recording_publish
         stream = LiveAudioStream(session, pipeline, broker, factory)
         started = time.perf_counter()
         await stream.start()
@@ -203,7 +224,6 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
         wall_seconds = time.perf_counter() - started
         segments = store.segments(session.id)
         events = store.events_after(session.id, 0)
-        first_event: dict[tuple[str, str], float] = {}
         for event in events:
             if event.segment_id is not None:
                 first_event.setdefault(
@@ -281,8 +301,7 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
     }
     incidents = [
         {"type": event.type, "payload": event.payload}
-        for event in events
-        if event.type in {"audio.gap", "pipeline.degraded"}
+        for event in recorded_incidents
     ]
     # A verifier hiccup degrades accuracy, which WER already measures; it does
     # not lose audio, so it does not make the run incomparable.
@@ -393,10 +412,7 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
         if args.references
         else None,
         "stage_timings_ms": stage_timings,
-        "event_counts": {
-            event_type: sum(event.type == event_type for event in events)
-            for event_type in sorted({event.type for event in events})
-        },
+        "event_counts": dict(sorted(event_counts.items())),
         "pipeline_incidents": incidents,
     }
 
