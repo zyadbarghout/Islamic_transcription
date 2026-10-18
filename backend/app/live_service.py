@@ -459,6 +459,9 @@ class TextRelay:
 
 
 REVIEW_HOLD_MAX_SECONDS = 5.0
+# A session left "live" with no activity this long is a forgotten one, not
+# a khutbah to resume: an API restart does not load its models.
+STALE_SESSION_HOURS = 6
 # A 30-minute khutbah in English and German uses roughly 50,000 DeepL
 # characters including speculative translations that Cohere then changes.
 DEEPL_CHARACTERS_PER_SERMON = 50_000
@@ -10077,7 +10080,13 @@ class LiveRuntime:
             self.cohere_asr.status(),
         )
         for session in active_sessions:
-            if session.status == "live" and session.asr_engine in {
+            last_activity = self.store.last_activity(session.id) or session.started_at
+            stale = bool(
+                last_activity is not None
+                and datetime.now(timezone.utc) - last_activity
+                > timedelta(hours=STALE_SESSION_HOURS)
+            )
+            if session.status == "live" and not stale and session.asr_engine in {
                 "adaptive",
                 "whisperkit",
                 "cohere_arabic",

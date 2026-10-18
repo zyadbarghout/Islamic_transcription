@@ -7049,6 +7049,42 @@ def test_edge_restart_does_not_warm_models_for_stale_preflight_rooms(
     assert prepared == [active.id]
 
 
+def test_edge_restart_does_not_warm_models_for_a_forgotten_live_session(
+    monkeypatch,
+):
+    from datetime import datetime, timedelta, timezone
+
+    forgotten = create_session(live_runtime.store, asr_engine="adaptive")
+    current = create_session(live_runtime.store, asr_engine="adaptive")
+    for session in (forgotten, current):
+        live_runtime.store.set_session_status(session.id, "live")
+    prepared = []
+
+    class ReadyClient:
+        async def status(self):
+            return {"available": True}
+
+    async def prepare(session):
+        prepared.append(session.id)
+
+    real_last_activity = live_runtime.store.last_activity
+    monkeypatch.setattr(
+        live_runtime.store,
+        "last_activity",
+        lambda session_id: datetime.now(timezone.utc) - timedelta(hours=7)
+        if session_id == forgotten.id
+        else real_last_activity(session_id),
+    )
+    monkeypatch.setattr(live_runtime, "nemotron_asr", ReadyClient())
+    monkeypatch.setattr(live_runtime, "local_asr", ReadyClient())
+    monkeypatch.setattr(live_runtime, "cohere_asr", ReadyClient())
+    monkeypatch.setattr(live_runtime, "prepare_session", prepare)
+
+    asyncio.run(live_runtime.reconcile_pipeline_state())
+
+    assert prepared == [current.id]
+
+
 def test_translation_language_can_be_cancelled_without_discarding_ready_language(
     tmp_path,
 ):

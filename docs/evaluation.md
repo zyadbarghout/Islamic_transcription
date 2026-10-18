@@ -13,6 +13,7 @@ check that can catch what you touched:
 | `make eval` | ~20 min | yes | the full 60-minute development split with human transcripts, production default |
 | `make caption-report R=…` | seconds | no | for any report: WER, caption length, and how wrong held vs published captions are |
 | `make eval-fast` | ~17 min | yes | the same split in Fast mode (Nemotron only) |
+| `make eval-live` | ~16 min | yes + DeepL | three sermons at real time through the full default pipeline: what the audience waits for, including behind held captions |
 | `make eval-translation` | ~10 min | yes + DeepL | whether caption errors come from ASR or from translation |
 | `make eval-translators` | ~10 min | yes + DeepL | blind side-by-side of translators on 30 real captions |
 
@@ -71,6 +72,44 @@ Speed: DeepL no longer shares the single local GPU lease with Cohere (Cohere
 queue wait fell from ~0.4 s, worst 3.7 s, to 0), and with DeepL each caption
 is translated while Cohere is still checking it. The result is reused when
 Cohere confirms the words (about half of captions).
+
+### Reading a report: on-air WER and coverage
+
+Overall WER also scores the live text of held captions, which the audience
+never sees. Which captions get held varies between runs, so overall WER is
+noisy: three identical runs of one sermon gave 5.0%, 6.2% and 8.6%. The
+audience-facing numbers are stable (`make caption-report`):
+
+- **on-air WER**: errors in published captions only (4.7-4.9% on the same
+  three runs);
+- **coverage**: share of transcribed words that reached the audience.
+
+A change is better when it lowers on-air WER without lowering coverage, or
+raises coverage at the same on-air WER. Compare whole splits, not single
+sermons: per-sermon noise is a few points.
+
+| Run | on-air WER | coverage | median caption |
+| --- | ---: | ---: | ---: |
+| held-out, before 2026-10-18 changes | 5.7% | 85% | 12.0 s |
+| held-out, now | 4.6% | 97% | 9.9 s |
+| dev, before the 5 s hold and clause openers (accelerated) | 4.5% | 82% | 9.2 s |
+| dev, now (accelerated) | 4.9% | 86% | 9.3 s |
+| 3 hard dev sermons, real time with DeepL | 6.7% | 75% | 8.6 s |
+
+Hard sermons lose coverage because both engines are genuinely wrong there:
+on held captions Cohere's own text is 20-50% wrong, so publishing it instead
+would put wrong meaning on screen. A WhisperKit tie-breaker was tried and
+rejected (released captions still 17-24% wrong, +5 s per caption).
+
+### Production checks, 2026-10-18
+
+- Real time, full pipeline with DeepL (`make eval-live`): last word to screen
+  p50 5.2 s, p90 9.2 s; captions behind a held one waited 9.3 s with the old
+  15 s hold, now capped at 5 s. No stalls or audio loss.
+- Chaos: Cohere killed 60 s into a real-time session. The moderator saw the
+  offline alert after 6 s, captions continued at Fast quality, Cohere was
+  restarted automatically and Verified resumed after ~22 s. Nothing held or
+  lost.
 
 ### Translator comparison, 2026-10-18
 

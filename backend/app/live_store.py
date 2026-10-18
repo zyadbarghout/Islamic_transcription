@@ -1124,6 +1124,16 @@ class LiveStore:
             for row in rows
         ]
 
+    def last_activity(self, session_id: UUID) -> datetime | None:
+        """Time of the newest event of a session, if any."""
+
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT MAX(occurred_at) AS latest FROM live_events WHERE session_id = ?",
+                (str(session_id),),
+            ).fetchone()
+        return datetime.fromisoformat(row["latest"]) if row and row["latest"] else None
+
     def event_window(self, session_id: UUID) -> tuple[int | None, int]:
         """Return retained minimum and current maximum sequence numbers."""
 
