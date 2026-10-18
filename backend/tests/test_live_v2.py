@@ -7881,6 +7881,47 @@ def test_immediate_publication_preserves_a_held_chronological_blocker(
     assert store.segment(later.id).published is False
 
 
+def test_expired_review_hold_lets_later_captions_publish_without_the_held_one(
+    tmp_path,
+    monkeypatch,
+):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store, auto_publish_delay_seconds=30)
+    broker = LiveEventBroker(store)
+    pipeline = LivePipeline(store, broker, FakeTranslations(), FakeRelay())
+    monkeypatch.setattr(
+        "app.live_service.references.detect_local",
+        lambda text, confidence: [],
+    )
+
+    async def exercise():
+        held = await pipeline.final(
+            session.id,
+            EngineHypothesis(text="مقطع غير مؤكد", final=True, provider="test-asr", confidence=0.4),
+        )
+        later = await pipeline.final(
+            session.id,
+            EngineHypothesis(text="مقطع لاحق جاهز", final=True, provider="test-asr", confidence=0.9),
+        )
+        await asyncio.gather(*list(pipeline._enrichment_tasks))
+        await pipeline.update_publication_delay(session.id, 0)
+        # Within the hold window the held caption still blocks.
+        assert store.segment(later.id).published is False
+        pipeline.review_hold_max_seconds = 0.01
+        await asyncio.sleep(0.05)
+        await pipeline._flush_publication_queue(session.id)
+        return held, later
+
+    held, later = asyncio.run(exercise())
+    assert store.segment(later.id).published is True
+    # The uncertain caption never reaches the audience on its own...
+    assert store.segment(held.id).published is False
+    assert store.segment(held.id).stage == "review_required"
+    # ...and remains the next caption a moderator can still publish late.
+    pending = [item for item in store.segments(session.id) if not item.published]
+    assert pending[0].id == held.id
+
+
 def test_strict_partial_sacred_matches_are_display_only_and_clickable():
     quran_text = "إن الله مع الصابرين في كل حين"
     quran = LiveReference(

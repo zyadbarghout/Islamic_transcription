@@ -1039,6 +1039,10 @@ export function ModeratorApp() {
       Object.keys(event.payload.segment.translation_errors ?? {}).length === 0
     ) {
       setPipelineState("Ready for review");
+    } else if (event.type === "segment.review_skipped") {
+      // The audience moved on after the hold window; this caption stays first
+      // in the review queue and can still be corrected and published late.
+      setPipelineState("Held caption skipped on air · still in review");
     } else if (event.type === "segment.published") {
       setPipelineState("Live");
       const publishedId = String(

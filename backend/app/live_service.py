@@ -545,6 +545,14 @@ class LivePipeline:
         # the preceding caption during that unresolved ownership interval.
         self._acoustic_handoff_pending: set[UUID] = set()
         self._auto_publish_tasks: dict[UUID, asyncio.Task] = {}
+        # Publication is chronological, but a caption waiting for a human may
+        # hold the audience feed only this long. It is then skipped on air and
+        # stays reviewable; nothing unverified is published. 0 = never skip.
+        self.review_hold_max_seconds = max(
+            0.0, float(os.getenv("REVIEW_HOLD_MAX_SECONDS", "15"))
+        )
+        self._review_hold_wakeups: dict[UUID, asyncio.Task] = {}
+        self._review_hold_skipped: dict[UUID, set[UUID]] = defaultdict(set)
         self._latest_speech_started: dict[UUID, float] = {}
         self._latest_speech_ended: dict[UUID, float] = {}
         self._sessions_with_audio_gap: set[UUID] = set()
@@ -2534,6 +2542,10 @@ class LivePipeline:
         self._active_utterance_ranges.pop(session_id, None)
         self._retired_utterances.pop(session_id, None)
         self._rebound_utterances.pop(session_id, None)
+        self._review_hold_skipped.pop(session_id, None)
+        hold_wakeup = self._review_hold_wakeups.pop(session_id, None)
+        if hold_wakeup is not None:
+            hold_wakeup.cancel()
         self._pause_candidates.pop(session_id, None)
         self._semantic_best_token_boundary.pop(session_id, None)
         self._edge_tail_pending.discard(session_id)
@@ -3715,6 +3727,38 @@ class LivePipeline:
                 await self._flush_publication_queue_locked(updated.session_id)
             return self.store.segment(updated.id)
 
+    def _review_hold_remaining(self, segment: LiveSegment) -> float | None:
+        """Seconds a held caption may still block later ones; None = it blocks.
+
+        Only a caption waiting for a human can be skipped. Captions still being
+        prepared resolve on their own, and an active moderator edit keeps its
+        place so the corrected text is not overtaken mid-edit.
+        """
+
+        if (
+            self.review_hold_max_seconds <= 0
+            or segment.stage != "review_required"
+            or "moderator_editing" in segment.review_reasons
+        ):
+            return None
+        held_since = segment.source_ready_at or segment.created_at
+        elapsed = (datetime.now(timezone.utc) - held_since).total_seconds()
+        return max(0.0, self.review_hold_max_seconds - elapsed)
+
+    def _schedule_review_hold_wakeup(self, session_id: UUID, delay: float) -> None:
+        existing = self._review_hold_wakeups.get(session_id)
+        if existing is not None and not existing.done():
+            existing.cancel()
+
+        async def wake() -> None:
+            await asyncio.sleep(delay + 0.05)
+            try:
+                await self._flush_publication_queue(session_id)
+            except (KeyError, RuntimeError):
+                return
+
+        self._review_hold_wakeups[session_id] = asyncio.create_task(wake())
+
     async def _flush_publication_queue_locked(
         self, session_id: UUID
     ) -> list[LiveSegment]:
@@ -3727,9 +3771,34 @@ class LivePipeline:
                 for segment in self.store.segments(session_id)
                 if not segment.published
             ]
-            if not pending or pending[0].stage != "queued":
+            target: LiveSegment | None = None
+            for segment in pending:
+                if segment.stage == "queued":
+                    target = segment
+                    break
+                remaining = self._review_hold_remaining(segment)
+                if remaining is None:
+                    break
+                if remaining > 0:
+                    self._schedule_review_hold_wakeup(session_id, remaining)
+                    break
+                if segment.id not in self._review_hold_skipped[session_id]:
+                    self._review_hold_skipped[session_id].add(segment.id)
+                    # Moderator-only: the caption is off the live feed but
+                    # can still be corrected and published late, or discarded.
+                    self.broker.publish(
+                        session_id,
+                        "segment.review_skipped",
+                        {
+                            "segment_id": str(segment.id),
+                            "held_seconds": self.review_hold_max_seconds,
+                        },
+                        segment_id=segment.id,
+                        revision=segment.revision,
+                    )
+            if target is None:
                 break
-            published.append(await self._publish_ready_segment(pending[0]))
+            published.append(await self._publish_ready_segment(target))
         return published
 
     async def _flush_publication_queue(self, session_id: UUID) -> list[LiveSegment]:
