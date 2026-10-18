@@ -69,6 +69,19 @@ def test_deepl_reuses_http_client_and_posts_expected_languages(monkeypatch):
     assert requests[1]["json"]["target_lang"] == "DE"
     assert requests[0]["headers"]["Authorization"] == "DeepL-Auth-Key server-only-key"
 
+    provider.translate(
+        TranslationRequest("كلا والله", "ar", "en", metadata={"context": "ما كان يحمله من الأخلاق"})
+    )
+    assert requests[2]["json"]["context"] == "ما كان يحمله من الأخلاق"
+
+
+def test_live_translation_passes_only_the_previous_arabic_as_cloud_context():
+    from app.live_providers import _previous_arabic
+
+    block = "Previous Arabic: إن الحمد لله\nPrevious en translation: Praise be to Allah"
+    assert _previous_arabic(block) == "إن الحمد لله"
+    assert _previous_arabic(None) == ""
+
 
 def test_libretranslate_checks_for_loaded_arabic_model(monkeypatch):
     monkeypatch.setenv("LIBRETRANSLATE_URL", "http://localhost:5000/")

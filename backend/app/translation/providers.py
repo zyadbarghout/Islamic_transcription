@@ -104,6 +104,11 @@ class DeepLTranslatorProvider(TranslationProvider):
             "source_lang": request.source_lang.upper(),
             "target_lang": target,
         }
+        # DeepL uses `context` to disambiguate the text without translating
+        # it (for example the previous spoken sentence).
+        context = (request.metadata or {}).get("context")
+        if context:
+            body["context"] = context
         response = self._client().post(
             f"{endpoint}/v2/translate",
             json=body,
