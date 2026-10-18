@@ -12,6 +12,7 @@ check that can catch what you touched:
 | `make eval-quick` | ~2 min | yes | one real 5-minute sermon at 4x through the production pipeline: lost or duplicated captions, stalls, WER |
 | `make eval` | ~17 min | yes | the full 60-minute development split with human transcripts |
 | `make eval-translation` | ~10 min | yes + DeepL | whether caption errors come from ASR or from translation |
+| `make eval-translators` | ~10 min | yes + DeepL | blind side-by-side of translators on 30 real captions |
 
 Run `make eval-quick` after any change to ASR, boundaries, handoff or the
 caption pipeline: unit tests use fake decoders and cannot see real-audio
@@ -26,6 +27,23 @@ reference Arabic and once from the ASR Arabic — and scores both against a
 DeepL translation of the reference. `mt_only` measures the translator,
 `asr_loss` measures what ASR errors cost the audience. It writes the worst
 captions to a Markdown file for a human to read.
+
+### Translator comparison, 2026-10-18
+
+Blind review of 30 dev-split captions (12 sermons), translated from the ASR
+Arabic, scored 0-3 for meaning against what the speaker said:
+
+| Translator | EN mean | EN major/wrong | DE mean | DE major/wrong | p50 latency |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DeepL + previous-caption context | 2.50 | 3/30 | 2.47 | 4/30 | 0.54 s |
+| Hy-MT2-7B Q4_K_M + context + glossary | 2.20 | 6/30 | 2.13 | 5/30 | 3.2 s |
+| DeepL without context | 2.10 | 6/30 | 1.97 | 10/30 | 0.54 s |
+| Hy-MT2-1.8B Q4_K_M + context + glossary | 1.47 | 18/30 | 1.17 | 19/30 | 0.9 s |
+
+Two of the worst errors came from ASR, not translation, and every translator
+reproduced them: "وارض اللهم" heard as "وضل اللهم" (a prayer for the caliphs
+became "may Allah turn away from them") and "إن الله ليحمي" heard as "لا يحمي"
+(a negation flip in a hadith).
 
 ## Mecca sermon suite
 

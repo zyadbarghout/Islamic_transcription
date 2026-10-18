@@ -1,4 +1,4 @@
-.PHONY: install build-ui dev dev-ui test test-legacy typecheck check eval-quick eval eval-translation up down
+.PHONY: install build-ui dev dev-ui test test-legacy typecheck check eval-quick eval eval-translation eval-translators up down
 
 PY = PYTHONPATH=backend uv run
 # Real-audio evaluations use the running local sidecars (Nemotron, Hy-MT,
@@ -45,7 +45,13 @@ eval:
 
 # ~10 min after `make eval`: is a bad caption caused by ASR or by translation?
 eval-translation:
-	.venv/bin/python scripts/run_translation_attribution.py $(RESULTS)/dev-latest.json
+	set -a && . ./.env && set +a && .venv/bin/python scripts/run_translation_attribution.py $(RESULTS)/dev-latest.json
+
+# Translate 30 real captions with each candidate and write a blind review
+# sheet; score it, then reveal with: scripts/compare_translators.py --score F
+# Add HY7=http://127.0.0.1:8091 when a Hy-MT2-7B llama-server runs there.
+eval-translators:
+	set -a && . ./.env && set +a && .venv/bin/python scripts/compare_translators.py $(RESULTS)/dev-latest.json $(if $(HY7),--hy7-url $(HY7))
 
 up:
 	docker compose up --build
