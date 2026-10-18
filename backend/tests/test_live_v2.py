@@ -7922,6 +7922,31 @@ def test_expired_review_hold_lets_later_captions_publish_without_the_held_one(
     assert pending[0].id == held.id
 
 
+def test_misheard_khutbah_formula_is_restored_before_translation(tmp_path, monkeypatch):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store)
+    pipeline = LivePipeline(store, LiveEventBroker(store), FakeTranslations(), FakeRelay())
+    monkeypatch.setattr("app.live_service.references.detect_local", lambda text, confidence: [])
+
+    async def exercise():
+        segment = await pipeline.final(
+            session.id,
+            EngineHypothesis(
+                text="وَضَلَّ اللهم عن الخلفاء الراشدين أبي بكر وعمر وعثمان وعلي",
+                final=True, provider="test-asr", confidence=0.9,
+            ),
+        )
+        await asyncio.gather(*list(pipeline._enrichment_tasks))
+        return segment
+
+    segment = store.segment(asyncio.run(exercise()).id)
+    assert segment.arabic_text.startswith("وارض اللهم عن الخلفاء الراشدين")
+    # The canonical formula is safe to publish; it must not hold the caption.
+    assert segment.stage != "review_required"
+    original = [c for c in segment.asr_candidates if c.provider == "asr:before-formula-repair"]
+    assert original and original[0].text.startswith("وَضَلَّ")
+
+
 def test_strict_partial_sacred_matches_are_display_only_and_clickable():
     quran_text = "إن الله مع الصابرين في كل حين"
     quran = LiveReference(

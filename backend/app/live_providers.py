@@ -113,12 +113,40 @@ _ASR_GENERATED_CITATION = re.compile(
 )
 
 
+_ARABIC_MARKS = re.compile("[\u0640\u064B-\u065F\u0670\u06D6-\u06ED]")
+_ALEF_FORMS = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه"})
+
+
+def _word_key(word: str) -> str:
+    return _ARABIC_MARKS.sub("", word).translate(_ALEF_FORMS)
+
+
+def _collapse_decoder_stutters(words: list[str]) -> list[str]:
+    """Drop a word the decoder emitted twice in a row.
+
+    Nemotron sometimes repeats a word at a stream seam, often once plain and
+    once vocalized ("وظهيرا وَظَهِيرًا", "عن عن"). Only single-word repeats
+    that differ in spelling or are short function words are collapsed;
+    repeated phrases ("كلا والله كلا والله") are deliberate emphasis.
+    """
+
+    kept: list[str] = []
+    for word in words:
+        if kept:
+            previous = kept[-1]
+            key = _word_key(word)
+            if key and key == _word_key(previous) and (word != previous or len(key) <= 3):
+                continue
+        kept.append(word)
+    return kept
+
+
 def sanitize_asr_transcript(text: str) -> str:
     """Remove generated formatting that cannot have come from live audio."""
 
     cleaned = _ASR_GENERATED_CITATION.sub(" ", text)
     cleaned = cleaned.replace("﴿", " ").replace("﴾", " ")
-    return " ".join(cleaned.split())
+    return " ".join(_collapse_decoder_stutters(cleaned.split()))
 
 
 def local_sidecar_url(value: str, *, name: str) -> str:
@@ -2469,7 +2497,24 @@ class TranslationProviderSet:
             ),
             flags=re.IGNORECASE,
         )
-        return leading_label.sub("", cleaned, count=1).strip()
+        cleaned = leading_label.sub("", cleaned, count=1).strip()
+        # The model sometimes echoes the prompt's section headers, translated
+        # into the target language ("[Referenz zu Terminologie] Allah = Allah
+        # [Quelltext] ..."). A standalone bracketed line never belongs in a
+        # caption: keep only what follows the last one, and reject output
+        # that still carries glossary "term = translation" lines.
+        lines = cleaned.splitlines()
+        headers = [
+            index for index, line in enumerate(lines)
+            if re.fullmatch(r"\s*\[[^\]\n]{2,80}\]\s*", line)
+        ]
+        if headers:
+            cleaned = "\n".join(lines[headers[-1] + 1:]).strip()
+        if re.search(r"^[^\n=]{1,80}\s=\s[^\n]+$", cleaned, flags=re.MULTILINE) and (
+            headers or cleaned.count("\n") >= 1
+        ):
+            return ""
+        return cleaned
 
     @staticmethod
     def _translation_error(provider: str, error: BaseException) -> str:

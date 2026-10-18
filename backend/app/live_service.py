@@ -69,6 +69,7 @@ from .semantic_boundaries import (
     right_context_confirms_boundary,
     typical_pause_seconds,
 )
+from .khutbah_formulas import repair_formulas
 from .services import normalize_arabic, references
 
 
@@ -6260,6 +6261,31 @@ class LivePipeline:
             processing_generation = segment.processing_generation
             session = self.store.session(segment.session_id)
             if (
+                processing_generation <= 1
+                and moderator_translations is None
+                and approved_reference is None
+            ):
+                # Restore misheard standard khutbah formulas before anything is
+                # translated. Only ASR text on its first pass is touched; the
+                # spoken ASR wording stays selectable as an alternative.
+                repaired_text, formula_repairs = repair_formulas(
+                    segment.arabic_text, normalize_arabic
+                )
+                if formula_repairs:
+                    segment = self.store.update_segment(
+                        segment.id,
+                        expected_processing_generation=processing_generation,
+                        arabic_text=repaired_text,
+                        asr_candidates=[
+                            *segment.asr_candidates,
+                            AsrCandidate(
+                                provider="asr:before-formula-repair",
+                                text=segment.arabic_text,
+                                selected=False,
+                            ),
+                        ],
+                    )
+            if (
                 segment.bundle_status != "preparing"
                 or segment.review_deadline_at is not None
             ):
@@ -7847,6 +7873,34 @@ class LivePipeline:
         )
         return updated
 
+    _NEGATIONS = frozenset({"لا", "لم", "لن", "ليس", "ليست"})
+
+    @staticmethod
+    def _negation_conflicts(detected: str, canonical: str) -> bool:
+        """Whether an otherwise matching quote flips a negation of its source."""
+
+        def negated(words: list[str]) -> bool:
+            return any(
+                word in LivePipeline._NEGATIONS
+                or (word[:1] in {"و", "ف"} and word[1:] in LivePipeline._NEGATIONS)
+                for word in words
+            )
+
+        spoken = [normalize_arabic(word) for word in detected.split()]
+        source = [normalize_arabic(word) for word in canonical.split()]
+        if len(spoken) < 5 or not source:
+            return False
+        matcher = SequenceMatcher(None, spoken, source, autojunk=False)
+        opcodes = matcher.get_opcodes()
+        anchored = sum(a2 - a1 for tag, a1, a2, _b1, _b2 in opcodes if tag == "equal")
+        if anchored < 5 or matcher.ratio() < 0.5:
+            return False
+        # Only substitutions: inserted repeats of a phrase are not a flip.
+        return any(
+            tag == "replace" and negated(spoken[a1:a2]) != negated(source[b1:b2])
+            for tag, a1, a2, b1, b2 in opcodes
+        )
+
     @staticmethod
     def _accepted_reference_reasons(reasons: list[str], kind: str) -> list[str]:
         resolved = (
@@ -8638,6 +8692,13 @@ class LivePipeline:
             reasons.append("review_all")
         if segment.confidence is not None and segment.confidence < 0.65:
             reasons.append("low_asr_confidence")
+        if any(
+            LivePipeline._negation_conflicts(match.detected_text or "", match.canonical_replacement_text or "")
+            for match in matches
+        ):
+            # A quoted hadith/ayah whose negation differs from the source
+            # (ليقوم heard as لا يقوم) inverts its meaning for the audience.
+            reasons.append("negation_differs_from_source")
         # Reference ambiguity is recorded on the reference itself. It does not
         # block ordinary speech or silently create a public citation. The
         # reviewer can inspect candidates after holding the five-second window.
