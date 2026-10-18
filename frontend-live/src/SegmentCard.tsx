@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -821,7 +822,7 @@ function DirectCaptionEditor({
   );
 }
 
-export function SegmentCard({
+function SegmentCardView({
   segment,
   targetLocales = ["en"],
   earlyOutput = false,
@@ -2789,3 +2790,7 @@ export function SegmentCard({
     </article>
   );
 }
+
+// Re-render only when this card's own props change, not on every studio
+// render (telemetry, video position, unrelated segments).
+export const SegmentCard = memo(SegmentCardView);

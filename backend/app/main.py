@@ -17,6 +17,7 @@ from .performance import performance, server_timing_header
 from .schemas import Lecture, LectureCreate, LectureUpdate, ReferenceApply, ReferenceCreate, RetranslateRequest, Segment, SegmentCreate, SegmentUpdate, Status, TranslationUpdate
 from .services import asr_router, gemma_audio, hub, normalize_arabic, references, segment_best_text, store, translator, whisper
 from .live_service import live_runtime
+from .media_sources import media_sources
 from .v2 import router as live_v2_router
 
 LEGACY_API_ENABLED = os.getenv("ENABLE_LEGACY_API", "false").strip().lower() in {
@@ -30,6 +31,7 @@ async def lifespan(_app: FastAPI):
     await live_runtime.reconcile_pipeline_state()
     yield
     await live_runtime.shutdown()
+    await media_sources.aclose()
 
 
 app = FastAPI(

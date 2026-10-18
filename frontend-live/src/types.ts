@@ -24,6 +24,9 @@ export interface MediaSourceInfo {
   webpage_url: string;
   extractor: string | null;
   content_url: string;
+  /** Split-track sources: content_url is video-only and this audio drives capture. */
+  audio_url?: string | null;
+  has_video?: boolean;
 }
 export type ReviewPolicy = "fast_safe_auto" | "review_all";
 export type TargetLocale = "en" | "de";

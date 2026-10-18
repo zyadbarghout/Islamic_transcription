@@ -157,7 +157,7 @@ export async function startAudioCapture(
 
 export async function startVideoElementCapture(
   sessionId: string,
-  element: HTMLVideoElement,
+  element: HTMLMediaElement,
   onTelemetry: (telemetry: AudioTelemetry) => void,
   onStatus: (message: string) => void,
   identity: CaptureIdentity = {

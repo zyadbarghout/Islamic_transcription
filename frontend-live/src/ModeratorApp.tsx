@@ -1,4 +1,5 @@
 import {
+  createElement,
   FormEvent,
   forwardRef,
   memo,
@@ -9,6 +10,8 @@ import {
   useReducer,
   useRef,
   useState,
+  useSyncExternalStore,
+  type SyntheticEvent,
 } from "react";
 import QRCode from "qrcode";
 import { api, connectEvents, type EventConnection } from "./api";
@@ -94,6 +97,17 @@ interface SetupState {
 }
 
 const modelDefaultsKey = "iltp:model-defaults:v1";
+const noOutputs: CaptionOutput[] = [];
+
+function bufferedEndAt(player: HTMLMediaElement): number {
+  const { buffered, currentTime } = player;
+  for (let index = 0; index < buffered.length; index += 1) {
+    if (buffered.start(index) <= currentTime + 0.25 && currentTime <= buffered.end(index)) {
+      return buffered.end(index);
+    }
+  }
+  return currentTime;
+}
 const videoSourceKey = (sessionId: string) => `iltp:video-source:${sessionId}`;
 
 function rememberVideoSource(sessionId: string, source: MediaSourceInfo) {
@@ -253,6 +267,65 @@ function upsert(segments: LiveSegment[], incoming: LiveSegment): LiveSegment[] {
   return next;
 }
 
+interface MediaClock {
+  get: () => number;
+  set: (seconds: number) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+// The video position changes ~4x/s. Keeping it outside React state means a
+// timeupdate re-renders only the scrubber, not the whole studio.
+function createMediaClock(): MediaClock {
+  let seconds = 0;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => seconds,
+    set: (next) => {
+      if (next === seconds) return;
+      seconds = next;
+      listeners.forEach((listener) => listener());
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+function VideoScrubber({
+  clock,
+  durationSeconds,
+  disabled,
+  onSeek,
+}: {
+  clock: MediaClock;
+  durationSeconds: number | null;
+  disabled: boolean;
+  onSeek: (seconds: number) => void;
+}) {
+  const { t } = useI18n();
+  const position = useSyncExternalStore(clock.subscribe, clock.get);
+  return (
+    <div className="video-test-player__scrubber">
+      <input
+        aria-label={t("Video position")}
+        disabled={disabled}
+        max={Math.max(1, durationSeconds ?? 1)}
+        min={0}
+        onChange={(event) => onSeek(event.currentTarget.valueAsNumber)}
+        step={0.1}
+        type="range"
+        value={Math.min(position, durationSeconds ?? position)}
+      />
+      <output>
+        {formatMediaDuration(position)} / {formatMediaDuration(durationSeconds ?? 0)}
+      </output>
+    </div>
+  );
+}
+
 function formatMediaDuration(totalSeconds: number): string {
   const rounded = Math.max(0, Math.round(totalSeconds));
   const hours = Math.floor(rounded / 3600);
@@ -348,13 +421,18 @@ export function ModeratorApp() {
   const [mediaSource, setMediaSource] = useState<MediaSourceInfo | null>(null);
   const [mediaPlayerGeneration, setMediaPlayerGeneration] = useState(0);
   const [mediaResumeAt, setMediaResumeAt] = useState(0);
-  const [mediaPosition, setMediaPosition] = useState(0);
+  const [mediaClock] = useState(createMediaClock);
+  const setMediaPosition = mediaClock.set;
   const [mediaFailed, setMediaFailed] = useState(false);
   const [checkpointState, setCheckpointState] = useState("");
   const eventConnection = useRef<EventConnection | null>(null);
   const capture = useRef<LiveAudioCapture | null>(null);
   const inputMonitor = useRef<LiveAudioCapture | null>(null);
-  const videoElement = useRef<HTMLVideoElement | null>(null);
+  // The playback master: the <video> for one-file sources, or the hidden
+  // <audio> for split sources. Capture, recovery and seeking use it.
+  const videoElement = useRef<HTMLMediaElement | null>(null);
+  // Muted video-only display that follows the audio master (split sources).
+  const videoDisplay = useRef<HTMLVideoElement | null>(null);
   const videoRecovery = useRef({
     inFlight: false,
     resume: false,
@@ -365,6 +443,8 @@ export function ModeratorApp() {
     generation: 0,
     lastPosition: 0,
     lastProgressAt: 0,
+    lastBufferedEnd: 0,
+    lastBufferProgressAt: 0,
   });
   const headerSignalMeter = useRef<SignalMeterHandle | null>(null);
   const testSignalMeter = useRef<SignalMeterHandle | null>(null);
@@ -418,12 +498,21 @@ export function ModeratorApp() {
     : pendingQueue.find((segment) => segment.id === selectedSegmentId) ??
       pendingQueue[0] ??
       null;
+  // Reuse the memoized presentation so the memoized SegmentCard keeps a
+  // stable segment prop between unrelated studio renders.
   const selectedPresentedPending = selectedPending
-    ? presentedSegment(
-        selectedPending,
-        sourcePresentations[selectedPending.id],
-      )
+    ? presentedPendingQueue.find((segment) => segment.id === selectedPending.id) ??
+      presentedSegment(selectedPending, sourcePresentations[selectedPending.id])
     : null;
+  const outputsBySegment = useMemo(() => {
+    const grouped = new Map<string, CaptionOutput[]>();
+    for (const output of outputs) {
+      const existing = grouped.get(output.segment_id);
+      if (existing) existing.push(output);
+      else grouped.set(output.segment_id, [output]);
+    }
+    return grouped;
+  }, [outputs]);
   const audienceUrl = useMemo(() => {
     if (!session?.audience_token) return "";
     const url = new URL(
@@ -468,7 +557,7 @@ export function ModeratorApp() {
     setSelectedSegmentId(segmentId);
   }
 
-  function removeCaptionFromReview(segmentId: string) {
+  const removeCaptionFromReview = useCallback((segmentId: string) => {
     reviewerChoseTab.current = false;
     setSelectedSegmentId(null);
     setSegments((current) =>
@@ -479,15 +568,15 @@ export function ModeratorApp() {
       delete next[segmentId];
       return next;
     });
-  }
+  }, []);
 
-  function applyModeratorSegment(incoming: LiveSegment) {
+  const applyModeratorSegment = useCallback((incoming: LiveSegment) => {
     setSegments((current) => upsert(current, incoming));
     setSourcePresentations((current) => ({
       ...current,
       [incoming.id]: sourcePresentationFromSegment(incoming),
     }));
-  }
+  }, []);
 
   useEffect(() => {
     async function restoreSession() {
@@ -521,7 +610,9 @@ export function ModeratorApp() {
           const persisted = saved ? JSON.parse(saved) as MediaSourceInfo : null;
           const sourceId = latestVideo?.source_id.slice("video:".length) ?? persisted?.id;
           if (sourceId) {
-            setMediaSource(persisted ?? {
+            setMediaSource(persisted ?? await api<MediaSourceInfo>(
+              `/api/v2/media-sources/${sourceId}`,
+            ).catch(() => ({
               id: sourceId,
               title: restored.title,
               duration_seconds: null,
@@ -529,7 +620,7 @@ export function ModeratorApp() {
               webpage_url: "",
               extractor: null,
               content_url: `/api/v2/media-sources/${sourceId}/content`,
-            });
+            })));
             setMediaResumeAt(latestVideo?.media_seconds ?? 0);
             setMediaPosition(latestVideo?.media_seconds ?? 0);
           }
@@ -1177,7 +1268,7 @@ export function ModeratorApp() {
 
   async function beginListening(
     takeover = false,
-    videoPlayer?: HTMLVideoElement,
+    videoPlayer?: HTMLMediaElement,
     shouldContinue?: () => boolean,
   ): Promise<boolean> {
     if (!session) return false;
@@ -1260,6 +1351,8 @@ export function ModeratorApp() {
       setListening(true);
       videoRecovery.current.lastPosition = videoElement.current?.currentTime ?? 0;
       videoRecovery.current.lastProgressAt = performance.now();
+      videoRecovery.current.lastBufferedEnd = 0;
+      videoRecovery.current.lastBufferProgressAt = performance.now();
       setResolvingBoundary(false);
       setCaptureConflict(null);
       setPipelineIssues((current) =>
@@ -1292,7 +1385,7 @@ export function ModeratorApp() {
       const next = await api<MediaSourceInfo>("/api/v2/media-sources", {
         method: "POST", body: JSON.stringify({ url: webpageUrl }),
       });
-      setMediaResumeAt(mediaPosition);
+      setMediaResumeAt(mediaClock.get());
       setMediaSource(next);
       if (session) rememberVideoSource(session.id, next);
       setMediaFailed(false);
@@ -1322,7 +1415,7 @@ export function ModeratorApp() {
     recovery.startedAt = 0;
     const generation = ++recovery.generation;
     const player = videoElement.current;
-    const position = player?.currentTime ?? mediaPosition;
+    const position = player?.currentTime ?? mediaClock.get();
     setPipelineState("Restoring video playback");
     try {
       await capture.current?.stop();
@@ -1373,7 +1466,7 @@ export function ModeratorApp() {
     }
   }
 
-  async function resumeRecoveredVideo(player: HTMLVideoElement) {
+  async function resumeRecoveredVideo(player: HTMLMediaElement) {
     const recovery = videoRecovery.current;
     if (!recovery.inFlight || !recovery.resume || recovery.resuming) return;
     recovery.resuming = true;
@@ -1398,6 +1491,46 @@ export function ModeratorApp() {
   }
 
   useEffect(() => {
+    // Split sources: keep the muted video-only display on the audio clock.
+    // The audio element is the master because it is what capture hears.
+    const master = videoElement.current;
+    const display = videoDisplay.current;
+    if (!mediaSource?.audio_url || !master || !display) return;
+    const align = (force = false) => {
+      if (display.seeking) return;
+      if (force || Math.abs(display.currentTime - master.currentTime) > 0.5) {
+        display.currentTime = master.currentTime;
+      }
+    };
+    const follow = () => {
+      align();
+      if (!master.paused && display.paused) void display.play().catch(() => undefined);
+    };
+    const onPlay = () => {
+      align(true);
+      void display.play().catch(() => undefined);
+    };
+    const onPause = () => display.pause();
+    const onSeeked = () => align(true);
+    const onRate = () => {
+      display.playbackRate = master.playbackRate;
+    };
+    master.addEventListener("play", onPlay);
+    master.addEventListener("pause", onPause);
+    master.addEventListener("seeked", onSeeked);
+    master.addEventListener("timeupdate", follow);
+    master.addEventListener("ratechange", onRate);
+    align(true);
+    return () => {
+      master.removeEventListener("play", onPlay);
+      master.removeEventListener("pause", onPause);
+      master.removeEventListener("seeked", onSeeked);
+      master.removeEventListener("timeupdate", follow);
+      master.removeEventListener("ratechange", onRate);
+    };
+  }, [mediaSource?.audio_url, mediaSource?.id, mediaPlayerGeneration]);
+
+  useEffect(() => {
     if (!listening || !mediaSource) return;
     const timer = window.setInterval(() => {
       const player = videoElement.current;
@@ -1413,12 +1546,31 @@ export function ModeratorApp() {
         return;
       }
       if (!player || player.ended) return;
+      const now = performance.now();
       if (Math.abs(player.currentTime - recovery.lastPosition) > 0.05) {
         recovery.lastPosition = player.currentTime;
-        recovery.lastProgressAt = performance.now();
-      } else if (
+        recovery.lastProgressAt = now;
+        return;
+      }
+      const bufferedEnd = bufferedEndAt(player);
+      if (bufferedEnd > recovery.lastBufferedEnd + 0.05) {
+        recovery.lastBufferedEnd = bufferedEnd;
+        recovery.lastBufferProgressAt = now;
+      }
+      // Slow buffering is not a failure: remounting the element discards its
+      // buffer and starts the download again. Recover only when the element
+      // is broken, paused behind our back, has stopped receiving data, or
+      // holds data it is not playing.
+      const stillFetching =
+        !player.paused &&
+        !player.error &&
+        player.networkState !== HTMLMediaElement.NETWORK_NO_SOURCE &&
+        bufferedEnd - player.currentTime < 3 &&
+        now - recovery.lastBufferProgressAt < 15_000;
+      if (
         recovery.lastProgressAt > 0 &&
-        performance.now() - recovery.lastProgressAt > 8000
+        now - recovery.lastProgressAt > 8000 &&
+        !stillFetching
       ) {
         void recoverVideoPlayback();
       }
@@ -2336,11 +2488,22 @@ export function ModeratorApp() {
                       : t("Choose a starting point, then press Go live")}
                   </div>
                 </header>
-                <video
-                  data-source-id={mediaSource?.id}
-                  key={`${mediaSource.id}-${mediaPlayerGeneration}`}
-                  onEnded={() => void handleVideoEnded()}
-                  onLoadedMetadata={(event) => {
+                {mediaSource.audio_url && (
+                  <video
+                    aria-hidden="true"
+                    key={`${mediaSource.id}-${mediaPlayerGeneration}-display`}
+                    muted
+                    playsInline
+                    preload="auto"
+                    ref={videoDisplay}
+                    src={mediaSource.content_url}
+                  />
+                )}
+                {createElement(mediaSource.audio_url ? "audio" : "video", {
+                  "data-source-id": mediaSource?.id,
+                  key: `${mediaSource.id}-${mediaPlayerGeneration}`,
+                  onEnded: () => void handleVideoEnded(),
+                  onLoadedMetadata: (event: SyntheticEvent<HTMLMediaElement>) => {
                     if (event.currentTarget !== videoElement.current) return;
                     setMediaFailed(false);
                     const player = event.currentTarget;
@@ -2353,17 +2516,16 @@ export function ModeratorApp() {
                     if (videoRecovery.current.inFlight && !player.seeking) {
                       void resumeRecoveredVideo(player);
                     }
-                  }}
-                  onSeeked={(event) => {
+                  },
+                  onSeeked: (event: SyntheticEvent<HTMLMediaElement>) => {
                     if (event.currentTarget !== videoElement.current) return;
                     if (videoRecovery.current.inFlight) {
                       void resumeRecoveredVideo(event.currentTarget);
                     }
-                  }}
-                  onTimeUpdate={(event) =>
-                    setMediaPosition(event.currentTarget.currentTime)
-                  }
-                  onError={(event) => {
+                  },
+                  onTimeUpdate: (event: SyntheticEvent<HTMLMediaElement>) =>
+                    setMediaPosition(event.currentTarget.currentTime),
+                  onError: (event: SyntheticEvent<HTMLMediaElement>) => {
                     if (event.currentTarget !== videoElement.current) return;
                     if (videoRecovery.current.operatorPaused) return;
                     if (videoRecovery.current.inFlight) {
@@ -2379,12 +2541,12 @@ export function ModeratorApp() {
                     }
                     setMediaFailed(true);
                     setError("The video could not play. Reload the video link and try again.");
-                  }}
-                  playsInline
-                  preload="metadata"
-                  ref={videoElement}
-                  src={mediaSource.content_url}
-                />
+                  },
+                  playsInline: true,
+                  preload: "metadata",
+                  ref: videoElement,
+                  src: mediaSource.audio_url ?? mediaSource.content_url,
+                })}
                 {mediaFailed && !listening && (
                   <div className="video-test-player__recovery">
                     {!mediaSource.webpage_url && (
@@ -2401,33 +2563,18 @@ export function ModeratorApp() {
                     </button>
                   </div>
                 )}
-                <div className="video-test-player__scrubber">
-                  <input
-                    aria-label={t("Video position")}
-                    disabled={listening}
-                    max={Math.max(1, mediaSource.duration_seconds ?? 1)}
-                    min={0}
-                    onChange={(event) => {
-                      const position = event.currentTarget.valueAsNumber;
-                      setMediaPosition(position);
-                      setMediaResumeAt(position);
-                      if (videoElement.current) {
-                        videoElement.current.currentTime = position;
-                      }
-                    }}
-                    step={0.1}
-                    type="range"
-                    value={Math.min(
-                      mediaPosition,
-                      mediaSource.duration_seconds ?? mediaPosition,
-                    )}
-                  />
-                  <output>
-                    {formatMediaDuration(mediaPosition)} / {formatMediaDuration(
-                      mediaSource.duration_seconds ?? 0,
-                    )}
-                  </output>
-                </div>
+                <VideoScrubber
+                  clock={mediaClock}
+                  disabled={listening}
+                  durationSeconds={mediaSource.duration_seconds}
+                  onSeek={(position) => {
+                    setMediaPosition(position);
+                    setMediaResumeAt(position);
+                    if (videoElement.current) {
+                      videoElement.current.currentTime = position;
+                    }
+                  }}
+                />
                 {listening && (
                   <small>{t("Pause from the live toolbar before seeking in the video.")}</small>
                 )}
@@ -2506,7 +2653,7 @@ export function ModeratorApp() {
                         segment={selectedPresentedPending}
                         targetLocales={session.target_locales}
                         earlyOutput={session.caption_delivery === "early"}
-                        outputs={outputs.filter((output) => output.segment_id === selectedPending.id)}
+                        outputs={outputsBySegment.get(selectedPending.id) ?? noOutputs}
                       />
                     </div>
                   </div>
@@ -2596,13 +2743,11 @@ export function ModeratorApp() {
                         moderatorRevisions[segment.id]
                       }
                       onChange={applyModeratorSegment}
-                      onDiscard={(segmentId) =>
-                        removeCaptionFromReview(segmentId)
-                      }
+                      onDiscard={removeCaptionFromReview}
                       segment={segment}
                       targetLocales={session.target_locales}
                       earlyOutput={session.caption_delivery === "early"}
-                      outputs={outputs.filter((output) => output.segment_id === segment.id)}
+                      outputs={outputsBySegment.get(segment.id) ?? noOutputs}
                     />
                   ))}
                   {published.length === 0 && (

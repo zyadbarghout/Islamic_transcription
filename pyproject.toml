@@ -14,7 +14,7 @@ dependencies = [
   "rapidfuzz==3.14.5",
   "uvicorn[standard]==0.34.2",
   "websockets==16.1.1",
-  "yt-dlp[default]==2026.7.4",
+  "yt-dlp[default]==2026.8.19",
 ]
 
 [dependency-groups]

@@ -307,6 +307,34 @@ async def media_source_content_head(source_id: UUID, request: Request):
     return await media_sources.proxy(source_id, request)
 
 
+@router.get(
+    "/media-sources/{source_id}/audio",
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def media_source_audio(source_id: UUID, request: Request):
+    return await media_sources.proxy(source_id, request, "audio")
+
+
+@router.head(
+    "/media-sources/{source_id}/audio",
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def media_source_audio_head(source_id: UUID, request: Request):
+    return await media_sources.proxy(source_id, request, "audio")
+
+
+@router.get(
+    "/media-sources/{source_id}",
+    response_model=MediaSourceInfo,
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def media_source_info(source_id: UUID) -> MediaSourceInfo:
+    try:
+        return (await media_sources.source(source_id)).public()
+    except KeyError as exc:
+        raise HTTPException(404, "Video source expired; load the URL again") from exc
+
+
 @router.delete(
     "/media-sources/{source_id}",
     status_code=204,
