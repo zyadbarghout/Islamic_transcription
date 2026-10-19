@@ -868,6 +868,25 @@ function SegmentCardView({
   const [revisions, setRevisions] = useState<SegmentRevision[] | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  // Pointer over the card pauses its countdowns on the server; leaving
+  // resumes them where they stopped. No click is needed.
+  const [pointerInside, setPointerInside] = useState(false);
+  const pausable = !segment.published;
+  useEffect(() => {
+    if (!pointerInside || !pausable) return;
+    const send = (active: boolean) =>
+      api<LiveSegment>(`/api/v2/segments/${segment.id}/attention`, {
+        method: "POST",
+        body: JSON.stringify({ active }),
+      }).catch(() => null);
+    void send(true);
+    // The server lease is 30 s; renew it while the pointer stays.
+    const renew = window.setInterval(() => void send(true), 15_000);
+    return () => {
+      window.clearInterval(renew);
+      void send(false);
+    };
+  }, [pointerInside, pausable, segment.id]);
   const [autoPublishSeconds, setAutoPublishSeconds] = useState<number | null>(
     null,
   );
@@ -1008,9 +1027,12 @@ function SegmentCardView({
         ),
       );
     update();
+    // Frozen while the reviewer points at the card (the server has paused it).
+    if (pointerInside) return;
     const timer = window.setInterval(update, 250);
     return () => window.clearInterval(timer);
   }, [
+    pointerInside,
     segment.auto_publish_at,
     segment.id,
     segment.published,
@@ -1891,6 +1913,10 @@ function SegmentCardView({
       ? t("Waiting for translation · {{seconds}}s", {
           seconds: elapsedSeconds,
         })
+      : segment.stage === "auto_pending" && pointerInside
+        ? t("Paused while you read · {{seconds}}s left", {
+            seconds: autoPublishSeconds ?? 0,
+          })
       : segment.stage === "auto_pending"
         ? t("Publishes automatically in {{seconds}}s", {
             seconds: autoPublishSeconds ?? 0,
@@ -1954,6 +1980,8 @@ function SegmentCardView({
   return (
     <article
       className={`segment-card stage-${segment.stage} source-${segment.source_status}`}
+      onMouseEnter={() => setPointerInside(true)}
+      onMouseLeave={() => setPointerInside(false)}
     >
       <header className="segment-card__header">
         <div className="review-card-status">

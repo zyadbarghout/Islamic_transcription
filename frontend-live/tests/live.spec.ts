@@ -2517,3 +2517,49 @@ test("advanced model choices expose provider reasons and persist defaults", asyn
   await page.getByRole("button", { name: "Advanced" }).click();
   await expect(translation).toHaveValue("auto");
 });
+
+test("pointing at a caption pauses its countdown until the pointer leaves", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(60_000);
+  await endActiveSessions(request);
+  const createdResponse = await request.post("/api/v2/sessions", {
+    data: {
+      title: "Hover pause",
+      speaker: "Imam Test",
+      mode: "local_only",
+      source_locale: "ar-SA",
+      target_locale: "en",
+      target_locales: ["en"],
+      input_profile: "microphone",
+      review_policy: "fast_safe_auto",
+      auto_publish_delay_seconds: 4,
+      phrase_hints: [],
+    },
+  });
+  expect(createdResponse.ok()).toBeTruthy();
+  const session = (await createdResponse.json()) as { id: string };
+  await page.goto("/");
+  const injectedResponse = await request.post(`/api/v2/sessions/${session.id}/segments`, {
+    data: { text: "إِنَّ مَعَ الْعُسْرِ يُسْرًا", confidence: 0.95 },
+  });
+  expect(injectedResponse.ok()).toBeTruthy();
+  const segment = (await injectedResponse.json()) as { id: string };
+  const stage = async () => {
+    const response = await request.get(`/api/v2/segments/${segment.id}`);
+    const current = (await response.json()) as { stage: string; published: boolean };
+    return current.published ? "published" : current.stage;
+  };
+  const active = page.locator(".active-review .segment-card");
+  await expect(active.getByText(/Publishes automatically in \d+s/)).toBeVisible({ timeout: 20_000 });
+
+  await active.locator(".segment-card__header").hover();
+  await expect(active.getByText(/Paused while you read · \d+s left/)).toBeVisible();
+  await page.waitForTimeout(6_000); // longer than the 4 s window
+  expect(await stage()).toBe("auto_pending");
+
+  await page.mouse.move(2, 2);
+  await expect.poll(stage, { timeout: 8_000 }).toBe("published");
+  await request.post(`/api/v2/sessions/${session.id}/end`);
+});

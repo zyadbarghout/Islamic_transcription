@@ -460,6 +460,10 @@ class SegmentHoldRequest(BaseModel):
     expected_revision: int = Field(ge=1)
 
 
+class SegmentAttentionRequest(BaseModel):
+    active: bool
+
+
 class SegmentEditingRequest(BaseModel):
     expected_revision: int = Field(ge=1)
 

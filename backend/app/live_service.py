@@ -459,6 +459,10 @@ class TextRelay:
 
 
 REVIEW_HOLD_MAX_SECONDS = 5.0
+# While a reviewer's pointer rests on a caption its countdowns stop. The studio
+# renews this lease while the pointer stays, so a closed laptop or dropped
+# connection cannot freeze the audience feed.
+ATTENTION_LEASE_SECONDS = 30.0
 # A session left "live" with no activity this long is a forgotten one, not
 # a khutbah to resume: an API restart does not load its models.
 STALE_SESSION_HOURS = 6
@@ -568,6 +572,14 @@ class LivePipeline:
         # the preceding caption during that unresolved ownership interval.
         self._acoustic_handoff_pending: set[UUID] = set()
         self._auto_publish_tasks: dict[UUID, asyncio.Task] = {}
+        # Reviewer attention (pointer over a caption): lease expiry (monotonic),
+        # when it began, total paused seconds, the paused auto-publish time,
+        # and the lease watcher.
+        self._attention: dict[UUID, float] = {}
+        self._attention_started: dict[UUID, datetime] = {}
+        self._attention_paused_seconds: dict[UUID, float] = {}
+        self._paused_countdowns: dict[UUID, float] = {}
+        self._attention_watchers: dict[UUID, asyncio.Task] = {}
         # Publication is chronological, but a caption waiting for a human may
         # hold the audience feed only this long. It is then skipped on air and
         # stays reviewable; nothing unverified is published. At 15 s, captions
@@ -2346,6 +2358,12 @@ class LivePipeline:
         deadline: datetime,
     ) -> None:
         self._cancel_auto_publish(segment_id)
+        if self._attention_active(segment_id):
+            # The reviewer is looking at it: keep the time, start on leave.
+            self._paused_countdowns[segment_id] = max(
+                0.0, (deadline - datetime.now(timezone.utc)).total_seconds()
+            )
+            return
         task = asyncio.create_task(
             self._release_auto_publish_after(segment_id, deadline)
         )
@@ -2459,6 +2477,92 @@ class LivePipeline:
                 revision=updated.revision,
             )
             await self._flush_publication_queue_locked(updated.session_id)
+
+    def _attention_active(self, segment_id: UUID) -> bool:
+        expiry = self._attention.get(segment_id)
+        return expiry is not None and time.monotonic() < expiry
+
+    async def pause_countdown(self, segment_id: UUID) -> LiveSegment:
+        """Stop this caption's countdowns while the reviewer points at it."""
+
+        initial = self.store.segment(segment_id)
+        async with self._publication_locks[initial.session_id]:
+            segment = self.store.segment(segment_id)
+            if segment.id not in self._attention:
+                self._attention_started[segment.id] = datetime.now(timezone.utc)
+            self._attention[segment.id] = time.monotonic() + ATTENTION_LEASE_SECONDS
+            if (
+                not segment.published
+                and segment.stage == "auto_pending"
+                and segment.auto_publish_at is not None
+                and segment.id not in self._paused_countdowns
+            ):
+                self._cancel_auto_publish(segment.id)
+                self._paused_countdowns[segment.id] = max(
+                    0.0,
+                    (segment.auto_publish_at - datetime.now(timezone.utc)).total_seconds(),
+                )
+            watcher = self._attention_watchers.get(segment.id)
+            if watcher is None or watcher.done():
+                self._attention_watchers[segment.id] = asyncio.create_task(
+                    self._expire_attention(segment.id)
+                )
+            return segment
+
+    async def _expire_attention(self, segment_id: UUID) -> None:
+        while True:
+            expiry = self._attention.get(segment_id)
+            if expiry is None:
+                return
+            remaining = expiry - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(remaining + 0.05)
+        self._attention_watchers.pop(segment_id, None)
+        try:
+            await self.resume_countdown(segment_id)
+        except KeyError:
+            return
+
+    async def resume_countdown(self, segment_id: UUID) -> LiveSegment:
+        """Continue a paused countdown from where it stopped."""
+
+        initial = self.store.segment(segment_id)
+        async with self._publication_locks[initial.session_id]:
+            segment = self.store.segment(segment_id)
+            self._attention.pop(segment.id, None)
+            watcher = self._attention_watchers.pop(segment.id, None)
+            if watcher is not None and watcher is not asyncio.current_task():
+                watcher.cancel()
+            started = self._attention_started.pop(segment.id, None)
+            if started is not None:
+                self._attention_paused_seconds[segment.id] = self._attention_paused_seconds.get(
+                    segment.id, 0.0
+                ) + (datetime.now(timezone.utc) - started).total_seconds()
+            remaining = self._paused_countdowns.pop(segment.id, None)
+            if (
+                remaining is not None
+                and not segment.published
+                and segment.stage == "auto_pending"
+            ):
+                # Leave at least a second so a reviewer who just moved away
+                # can still come back before it goes out.
+                deadline = datetime.now(timezone.utc) + timedelta(seconds=max(1.0, remaining))
+                segment = self.store.update_segment(
+                    segment.id,
+                    auto_publish_at=deadline,
+                    review_deadline_at=deadline,
+                )
+                self.broker.publish(
+                    segment.session_id,
+                    "segment.auto_publish_rescheduled",
+                    {"segment": segment.model_dump(mode="json")},
+                    segment_id=segment.id,
+                    revision=segment.revision,
+                )
+                self._schedule_auto_publish(segment.id, deadline)
+            await self._flush_publication_queue_locked(segment.session_id)
+            return self.store.segment(segment.id)
 
     async def resume_auto_publish(self, session_id: UUID) -> None:
         """Restore persisted grace-period timers after an edge restart."""
@@ -2584,6 +2688,21 @@ class LivePipeline:
         self._review_hold_skipped.pop(session_id, None)
         self._verification_offline_sessions.discard(session_id)
         self._verification_warm_attempted_at.pop(session_id, None)
+        for segment_id in [
+            key for key in (*self._attention, *self._attention_paused_seconds, *self._paused_countdowns)
+        ]:
+            try:
+                owner = self.store.segment(segment_id).session_id
+            except KeyError:
+                owner = session_id
+            if owner == session_id:
+                self._attention.pop(segment_id, None)
+                self._attention_started.pop(segment_id, None)
+                self._attention_paused_seconds.pop(segment_id, None)
+                self._paused_countdowns.pop(segment_id, None)
+                watcher = self._attention_watchers.pop(segment_id, None)
+                if watcher is not None:
+                    watcher.cancel()
 
         self.outputs.close_session(session_id)
         for task_map in (
@@ -3785,8 +3904,11 @@ class LivePipeline:
             or "moderator_editing" in segment.review_reasons
         ):
             return None
+        if self._attention_active(segment.id):
+            return None
         held_since = segment.source_ready_at or segment.created_at
         elapsed = (datetime.now(timezone.utc) - held_since).total_seconds()
+        elapsed -= self._attention_paused_seconds.get(segment.id, 0.0)
         return max(0.0, self.review_hold_max_seconds - elapsed)
 
     def _schedule_review_hold_wakeup(self, session_id: UUID, delay: float) -> None:

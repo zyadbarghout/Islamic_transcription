@@ -37,6 +37,7 @@ from .live_models import (
     ReferenceSearchResponse,
     SegmentDiscardRequest,
     SegmentEditingRequest,
+    SegmentAttentionRequest,
     SegmentHoldRequest,
     SegmentRestoreRequest,
     SegmentRevision,
@@ -821,6 +822,23 @@ async def hold_segment(
         raise HTTPException(409, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+@router.post(
+    "/segments/{segment_id}/attention",
+    response_model=LiveSegment,
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def segment_attention(
+    segment_id: UUID,
+    body: SegmentAttentionRequest,
+) -> LiveSegment:
+    """Pause (active) or resume this caption's countdowns. Renew while active."""
+
+    _segment_or_404(segment_id)
+    if body.active:
+        return await live_runtime.pipeline.pause_countdown(segment_id)
+    return await live_runtime.pipeline.resume_countdown(segment_id)
 
 
 @router.post(

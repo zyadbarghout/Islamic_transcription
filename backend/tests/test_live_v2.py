@@ -9441,3 +9441,89 @@ def test_pcm_byte_conversion_is_sample_aligned():
         assert AdaptiveLocalSpeechSession._pcm_bytes(seconds) % 2 == 0
     assert AdaptiveLocalSpeechSession._sample_floor(17_385) == 17_384
     assert AdaptiveLocalSpeechSession._sample_floor(-3) == 0
+
+
+def test_pointing_at_a_caption_pauses_its_countdown_and_leaving_resumes_it(tmp_path):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store, auto_publish_delay_seconds=30)
+    pipeline = LivePipeline(store, LiveEventBroker(store), FakeTranslations(), FakeRelay())
+    segment = store.create_segment(
+        LiveSegment(
+            session_id=session.id, arabic_text="الحمد لله", asr_provider="test",
+            stage="auto_pending", bundle_status="review_window", source_status="ready",
+            translations={"en": "Praise belongs to Allah."},
+            auto_publish_at=datetime.now(timezone.utc) + timedelta(seconds=0.4),
+        )
+    )
+
+    async def exercise():
+        pipeline._schedule_auto_publish(segment.id, segment.auto_publish_at)
+        await pipeline.pause_countdown(segment.id)
+        await asyncio.sleep(0.8)  # well past the original deadline
+        assert store.segment(segment.id).published is False
+        resumed = await pipeline.resume_countdown(segment.id)
+        # It continues from the time left (at least 1 s), not a fresh window.
+        left = (resumed.auto_publish_at - datetime.now(timezone.utc)).total_seconds()
+        assert 0.5 < left <= 1.05
+        await asyncio.sleep(1.3)
+        pipeline.clear_session_transient(session.id)
+
+    asyncio.run(exercise())
+    assert store.segment(segment.id).published is True
+
+
+def test_a_countdown_pause_expires_if_the_studio_disappears(tmp_path, monkeypatch):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store, auto_publish_delay_seconds=30)
+    pipeline = LivePipeline(store, LiveEventBroker(store), FakeTranslations(), FakeRelay())
+    monkeypatch.setattr("app.live_service.ATTENTION_LEASE_SECONDS", 0.3)
+    segment = store.create_segment(
+        LiveSegment(
+            session_id=session.id, arabic_text="الحمد لله", asr_provider="test",
+            stage="auto_pending", bundle_status="review_window", source_status="ready",
+            translations={"en": "Praise belongs to Allah."},
+            auto_publish_at=datetime.now(timezone.utc) + timedelta(seconds=0.2),
+        )
+    )
+
+    async def exercise():
+        pipeline._schedule_auto_publish(segment.id, segment.auto_publish_at)
+        await pipeline.pause_countdown(segment.id)  # never followed by a resume
+        await asyncio.sleep(1.8)
+        pipeline.clear_session_transient(session.id)
+
+    asyncio.run(exercise())
+    assert store.segment(segment.id).published is True
+
+
+def test_pointing_at_a_held_caption_keeps_the_feed_waiting_for_the_reviewer(tmp_path, monkeypatch):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store, auto_publish_delay_seconds=30)
+    pipeline = LivePipeline(store, LiveEventBroker(store), FakeTranslations(), FakeRelay())
+    monkeypatch.setattr("app.live_service.references.detect_local", lambda text, confidence: [])
+
+    async def exercise():
+        held = await pipeline.final(
+            session.id,
+            EngineHypothesis(text="مقطع غير مؤكد", final=True, provider="test-asr", confidence=0.4),
+        )
+        later = await pipeline.final(
+            session.id,
+            EngineHypothesis(text="مقطع لاحق جاهز", final=True, provider="test-asr", confidence=0.9),
+        )
+        await asyncio.gather(*list(pipeline._enrichment_tasks))
+        await pipeline.update_publication_delay(session.id, 0)
+        await pipeline.pause_countdown(held.id)
+        pipeline.review_hold_max_seconds = 0.2
+        await asyncio.sleep(0.4)
+        await pipeline._flush_publication_queue(session.id)
+        assert store.segment(later.id).published is False  # reviewer is looking
+        await pipeline.resume_countdown(held.id)
+        # The time spent looking does not count against the hold.
+        assert store.segment(later.id).published is False
+        await asyncio.sleep(0.4)
+        await pipeline._flush_publication_queue(session.id)
+        assert store.segment(later.id).published is True
+        pipeline.clear_session_transient(session.id)
+
+    asyncio.run(exercise())
