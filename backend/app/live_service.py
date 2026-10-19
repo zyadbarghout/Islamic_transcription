@@ -26,6 +26,7 @@ from .audio_coverage import AudioCoverageLedger
 from .asr_selection import AsrSelectionPolicy, trim_previous_verification_overlap, trim_unowned_edges
 from .caption_outputs import CaptionOutputs, source_key
 from .caption_boundaries import choose_caption_boundaries
+from .system_memory import memory_status
 from .review_corrections import rebase_candidates
 from .live_broker import LiveEventBroker
 from .live_models import (
@@ -10730,6 +10731,20 @@ class LiveRuntime:
             local_translation["available"] and local_translation["license_accepted"]
         ):
             warnings.append("No translation engine is available")
+        memory = await run_in_threadpool(memory_status)
+        if memory is not None:
+            # Room for the Cohere check (~4.5 GB) if it is not loaded yet.
+            needed = 1.5 if cohere_asr.get("server_available") else 6.0
+            if memory["available_gb"] < needed:
+                warnings.append(
+                    f"Only {memory['available_gb']:.1f} GB of memory is free: close other apps "
+                    "before the khutbah, or speech recognition may stall"
+                )
+            elif memory["swap_used_gb"] >= 2.0:
+                warnings.append(
+                    f"The Mac has {memory['swap_used_gb']:.1f} GB swapped out: close other apps "
+                    "or restart it before the khutbah, or speech recognition may stall"
+                )
         usage_method = getattr(self.translations, "deepl_usage", None)
         deepl_usage = await usage_method() if usage_method is not None else None
         if deepl_usage and deepl_usage["character_limit"]:

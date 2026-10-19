@@ -259,10 +259,14 @@ tested combination.
 
 Before the khutbah (5 minutes):
 
-1. Open the studio and check the readiness list: Nemotron, Cohere Arabic and a
+1. Use the Mac for captioning only: quit other apps (browsers, chat and video
+   apps). The speech models need about 7 GB; when macOS starts swapping,
+   recognition stalls and captions arrive late. The readiness list warns about
+   low memory or heavy swap; restart the Mac if it does.
+2. Open the studio and check the readiness list: Nemotron, Cohere Arabic and a
    translator must be ready. A DeepL quota warning appears when fewer than two
    sermons' worth of characters remain this month.
-2. Start a session with the defaults and speak or play 20 seconds of Arabic.
+3. Start a session with the defaults and speak or play 20 seconds of Arabic.
    A caption should appear on an audience phone about 5 s after you stop.
 
 During the khutbah, the moderator only needs the review queue:
