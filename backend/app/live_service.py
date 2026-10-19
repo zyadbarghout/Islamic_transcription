@@ -6626,6 +6626,15 @@ class LivePipeline:
             # Context follows the actual speech order. A reviewer countdown on
             # the previous unit must not deprive the next translation of it.
             previous_segments = ordered_segments[:current_index]
+            # Two captions of Arabic context: with ~9 s captions, one was often
+            # too little for DeepL ("باب التضرع" became "the chapter on
+            # supplication" instead of "the door to supplication").
+            context_arabic = " ".join(
+                item.arabic_text
+                for item in [item for item in previous_segments if item.stage != "assembling"][-2:]
+            )
+            if len(context_arabic) > 400:
+                context_arabic = context_arabic[-400:].split(" ", 1)[-1]
             previous = {}
             for locale in session.target_locales:
                 prior = next(
@@ -6637,7 +6646,7 @@ class LivePipeline:
                     None,
                 )
                 previous[locale] = (
-                    f"Previous Arabic: {prior.arabic_text}\n"
+                    f"Previous Arabic: {context_arabic or prior.arabic_text}\n"
                     f"Previous {locale} translation: {prior.translations[locale]}"
                     if prior is not None
                     else ""
