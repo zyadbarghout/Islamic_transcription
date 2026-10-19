@@ -100,6 +100,13 @@ def test_verifier_overlap_words_from_neighbouring_captions_are_dropped():
     live = "إنهما في الحقيقة كتلكم الشمعة التي تحترق حتى تذوب"
     # Dropped when the previous caption ends with the same word (duplicate).
     assert trim_unowned_edges(live, "فقالوا " + live, previous_text="ثم قالوا لهم فقالوا") == live
+    # Echoes are often clipped or misheard; they are overlap all the same.
+    live = "لينجو منها وأعظم الخلق غرورا"
+    assert trim_unowned_edges(live, "فتن " + live, previous_text="حتى لا يقع في الفتنة") == live
+    live = "يا عمرو نعم المال الصالح"
+    assert trim_unowned_edges(live, "وقال " + live, previous_text="مع رسول الله فقال") == live
+    live = "ينجيكم ربكم من الفتن"
+    assert trim_unowned_edges(live, "حين " + live, previous_text="سلف الأمة الصالحين") == live
     live = "وكان من أغنى الناس وإن لم يكن له"
     assert trim_unowned_edges(live, live + " حظ كبير") == live
     # Corrections inside the caption stay, including at its first word.
@@ -388,3 +395,18 @@ def test_cohere_wins_when_nemotron_repeats_the_previous_captions_tail():
         segment, "أما بعد فاتقوا الله عباد الله حق التقوى", risk_score=0.5,
     )
     assert decision.use_cohere and "owned_opening" not in decision.reason
+
+
+def test_cohere_does_not_win_by_moving_nemotrons_opening_to_the_end():
+    from uuid import uuid4
+    from app.asr_selection import AsrSelectionPolicy
+    from app.live_models import LiveSegment
+
+    segment = LiveSegment(
+        session_id=uuid4(), arabic_text="أن ترفع درجاتهم فيها ويشفع لعصاة استوجبوا النار فينجيهم الله",
+        asr_provider="nemotron", start_seconds=0, end_seconds=8,
+    )
+    decision = AsrSelectionPolicy().choose_candidate(
+        segment, "ويشفع لعصاة استوجبوا النار فينجيهم الله قد دخلوا الجنة أن ترفع درجاتهم فيها", risk_score=0.5,
+    )
+    assert not decision.use_cohere

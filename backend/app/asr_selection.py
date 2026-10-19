@@ -20,6 +20,36 @@ _LATIN = re.compile(r"[A-Za-z]")
 MAX_UNOWNED_EDGE_WORDS = 3
 
 
+def _without_prefixes(token: str) -> set[str]:
+    forms = {token}
+    if len(token) > 3 and token[0] in "وف":
+        forms.add(token[1:])
+    for form in list(forms):
+        if len(form) > 4 and form.startswith("ال"):
+            forms.add(form[2:])
+        elif len(form) > 3 and form[0] in "بلك":
+            forms.add(form[1:])
+    return forms
+
+
+def _echoes_previous_end(run: list[str], previous_text: str) -> bool:
+    """True when a leading verifier-only run repeats the previous caption's end."""
+
+    tail = [normalize_arabic(word) for word in previous_text.split()[-3:]]
+    for token in run:
+        for word in tail:
+            # A clipped echo keeps only the word's end: "حين" of "الصالحين".
+            if len(token) >= 3 and len(word) > len(token) and word.endswith(token):
+                return True
+            if any(
+                SequenceMatcher(None, mine, theirs, autojunk=False).ratio() >= 0.8
+                for mine in _without_prefixes(token)
+                for theirs in _without_prefixes(word)
+            ):
+                return True
+    return False
+
+
 def trim_unowned_edges(
     live_text: str,
     verifier_text: str,
@@ -37,10 +67,14 @@ def trim_unowned_edges(
     ``max_run`` verifier-only words beyond that anchor are overlap. On the SAT
     dev split this removed ~45% of insertions (WER 8.9% -> 7.4%).
 
-    Leading words are dropped only when the previous caption actually ends
-    with them. Otherwise they are real words Nemotron missed at the cut:
+    Leading words are dropped only when they echo the previous caption's
+    last words. Otherwise they are real words Nemotron missed at the cut:
     dropping them lost "عباد" from "عباد الله إن" and "وارض" from "وارض
-    اللهم" on the held-out and dev splits.
+    اللهم" on the held-out and dev splits. The echo is often clipped or
+    misheard ("فتن" for "الفتنة", "وقال" for "فقال", "حين" for "الصالحين"), so
+    the run's words are compared, prefixes aside, with the previous caption's
+    last three words. Requiring an exact repeat instead let those echoes
+    through and raised held-out on-air WER from 6.0% to 6.6%.
     """
 
     live_tokens = normalize_arabic(live_text).split()
@@ -57,15 +91,7 @@ def trim_unowned_edges(
         return verifier_text.strip()
     first, last = blocks[0], blocks[-1]
     start, end = 0, len(words)
-    previous_tail = [normalize_arabic(word) for word in previous_text.split()[-6:]]
-    if (
-        first.b == 0
-        and 0 < first.a <= max_run
-        and all(
-            any(SequenceMatcher(None, token, tail, autojunk=False).ratio() >= 0.8 for tail in previous_tail)
-            for token in tokens[: first.a]
-        )
-    ):
+    if first.b == 0 and 0 < first.a <= max_run and _echoes_previous_end(tokens[: first.a], previous_text):
         start = first.a
     trailing = len(tokens) - (last.a + last.size)
     if last.b + last.size == len(live_tokens) and 0 < trailing <= max_run:
@@ -347,7 +373,11 @@ class AsrSelectionPolicy:
             return True
         tag, i1, i2, j1, j2 = SequenceMatcher(None, nemo_tokens, cohere_tokens, autojunk=False).get_opcodes()[0]
         if tag == "delete":
-            return True
+            # Unless Cohere moved those words rather than leaving them out:
+            # "أن ترفع درجاتهم فيها ويشفع ..." came back as "ويشفع ... أن
+            # ترفع درجاتهم فيها" on the held-out split.
+            leading = " ".join(nemo_tokens[i1:i2])
+            return i2 - i1 < 2 or f" {leading} " not in f" {' '.join(cohere_tokens)} "
         # A specialist can recover one short word immediately before the
         # streaming hypothesis (``قبل أن تُشغلوا`` versus ``أن تُشغلوا``),
         # provided Nemotron's anchor appears within the first two words.
