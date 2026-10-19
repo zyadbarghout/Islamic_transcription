@@ -27,6 +27,7 @@ from .asr_selection import AsrSelectionPolicy, trim_previous_verification_overla
 from .caption_outputs import CaptionOutputs, source_key
 from .caption_boundaries import choose_caption_boundaries
 from .system_memory import memory_status
+from sacrebleu.metrics import CHRF
 from .review_corrections import rebase_candidates
 from .live_broker import LiveEventBroker
 from .live_models import (
@@ -54,7 +55,9 @@ from .live_providers import (
     TranslationBatchResult,
     TranslationProviderSet,
     is_non_speech_transcript,
+    mark_vocatives,
 )
+from .translation.base import TranslationRequest
 from .live_store import LiveStore, RevisionConflict
 from .live_suggestions import ReviewSuggestionService
 from .semantic_boundaries import (
@@ -460,6 +463,14 @@ class TextRelay:
 
 
 REVIEW_HOLD_MAX_SECONDS = 5.0
+TRANSLATION_AGREEMENT_MIN_CHRF = 65.0
+_CHRF = CHRF()
+_NEGATION = re.compile(r"\b(not|no|never|nothing|none|nobody|neither|nor|without|cannot)\b|n't\b", re.I)
+
+
+def _english_negations(text: str) -> list[str]:
+    return sorted(match.group(0).lower() for match in _NEGATION.finditer(text))
+
 # A gap this long between two decoded words counts as a pause candidate.
 TOKEN_PAUSE_MIN_SECONDS = 0.30
 # While a reviewer's pointer rests on a caption its countdowns stop. The studio
@@ -6179,6 +6190,18 @@ class LivePipeline:
                 cohere_sacred_score=cohere_sacred_score,
             )
             disagreement = selection.hold
+            released_by_translation = False
+            if (
+                disagreement
+                and selection.use_cohere
+                and not sacred_near_match
+                and not sacred_references
+                and await self._translations_agree(session, segment.arabic_text, cohere_text)
+            ):
+                # The engines disagree in Arabic but say the same thing to the
+                # audience: holding the caption only loses coverage.
+                disagreement = False
+                released_by_translation = True
             # Cohere covered the audio but lacked content the live text had.
             # That is often only live stutter, so Cohere may still win; if it
             # does not, nothing verified this caption and it stays held.
@@ -6265,6 +6288,7 @@ class LivePipeline:
                     "cohere_retry_count": int(retrying_checkpoint),
                     "cohere_retried_windows": cohere.verification_retried_windows,
                     "asr_candidate_advantage_milli": round(selection.advantage * 1000),
+                    "asr_disagreement_released_by_translation": int(released_by_translation),
                 },
             )
             self.store.audit(
@@ -6501,6 +6525,44 @@ class LivePipeline:
             self.broker.publish(session_id, "pipeline.recovered", {
                 "component": "asr_verification",
             })
+
+    async def _translations_agree(self, session: LiveSession, live_text: str, verifier_text: str) -> bool:
+        """Whether two Arabic readings of a caption translate to the same English.
+
+        On 82 dev captions held for engine disagreement, those whose two
+        translations agreed at chrF >= 65 translated as well as ordinary
+        published captions (measured against the human transcript's
+        translation); below ~60 real meaning errors appeared. Finding first
+        made in a parallel session's offline translation-agreement test.
+        Cloud MT only (a local Hy-MT check would hold the GPU), bounded to
+        4 s; any failure keeps the caption held.
+        """
+
+        if not self._cloud_translation(session):
+            return False
+        router = getattr(self.translations, "cloud_router", None)
+        try:
+            provider = router.providers.get(self.translations._resolved_engine(session)) if router else None
+        except Exception:
+            provider = None
+        if provider is None:
+            return False
+
+        def translate(text: str) -> str:
+            return provider.translate(TranslationRequest(
+                text=mark_vocatives(text), source_lang="ar", target_lang="en", privacy_mode=False,
+            ))
+
+        try:
+            live, verified = await asyncio.wait_for(
+                asyncio.gather(asyncio.to_thread(translate, live_text), asyncio.to_thread(translate, verifier_text)),
+                timeout=4,
+            )
+        except Exception:
+            return False
+        if _english_negations(live) != _english_negations(verified):
+            return False
+        return _CHRF.sentence_score(verified, [live]).score >= TRANSLATION_AGREEMENT_MIN_CHRF
 
     def _cloud_translation(self, session: LiveSession) -> bool:
         resolve = getattr(self.translations, "_resolved_engine", None)

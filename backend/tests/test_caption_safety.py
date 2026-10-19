@@ -336,3 +336,37 @@ def test_translations_use_the_house_term_allah():
     assert apply_house_terms("Gottesbewusstsein", "التقوى لله", "de") == "Gottesbewusstsein"
     assert apply_house_terms("O God", "يا رب", "en") == "O God"
     assert apply_house_terms("false gods", "الله", "en") == "false gods"
+
+
+def test_engine_disagreement_is_released_only_when_both_readings_translate_alike(tmp_path):
+    import asyncio
+    from uuid import uuid4
+    from types import SimpleNamespace
+    from app.live_models import LiveSession
+    from app.live_service import LivePipeline
+    from app.live_store import LiveStore
+    from app.live_broker import LiveEventBroker
+
+    english = {
+        "اللهم انصر الإسلام والمسلمين وأذل الشرك والمشركين": "O Allah, grant victory to Islam and the Muslims and humiliate polytheism and the polytheists",
+        "اللهم انصر الاسلام والمسلمين واذل الشرك والمشركين": "O Allah, grant victory to Islam and the Muslims, and humiliate polytheism and polytheists",
+        "ما كان الله ليعذبهم وأنت فيهم": "Allah would not punish them while you are among them",
+        "كان الله ليعذبهم وأنت فيهم": "Allah would punish them while you are among them",
+        "فعسى أن تكرهوا شيئا": "Perhaps you dislike something",
+        "فعصى أن تكرهوا شيئا": "He disobeyed so that you hate a thing",
+    }
+
+    class Provider:
+        def translate(self, request):
+            return english[request.text]
+
+    translations = SimpleNamespace(cloud_router=SimpleNamespace(providers={"deepl": Provider()}),
+                                   _resolved_engine=lambda session: "deepl")
+    store = LiveStore(tmp_path / "live.sqlite3")
+    pipeline = LivePipeline(store, LiveEventBroker(store), translations, None)
+    session = LiveSession(id=uuid4(), title="K", speaker="I", mode="cloud_allowed", translation_engine="auto",
+                          source_locale="ar-SA", input_profile="line", review_policy="fast_safe_auto")
+    agree = lambda a, b: asyncio.run(pipeline._translations_agree(session, a, b))
+    assert agree("اللهم انصر الإسلام والمسلمين وأذل الشرك والمشركين", "اللهم انصر الاسلام والمسلمين واذل الشرك والمشركين")
+    assert not agree("ما كان الله ليعذبهم وأنت فيهم", "كان الله ليعذبهم وأنت فيهم")  # negation differs
+    assert not agree("فعسى أن تكرهوا شيئا", "فعصى أن تكرهوا شيئا")  # meaning differs

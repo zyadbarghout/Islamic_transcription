@@ -46,7 +46,23 @@ DEFAULT_RESULTS = ROOT / "benchmarks" / "results" / "sermon-v1"
 
 
 class EvaluationTranslations:
-    """Keep production enrichment intact without spending time on translation."""
+    """Keep production enrichment intact without spending time on translation.
+
+    With ``agreement=True`` the production engine-disagreement check still
+    translates both Arabic readings with DeepL (English only, disputed
+    captions only), so coverage matches a DeepL session at a fraction of the
+    quota a fully translated run would use.
+    """
+
+    def __init__(self, agreement: bool = False) -> None:
+        self.agreement = agreement
+        if agreement:
+            from app.translation.router import TranslationRouter
+
+            self.cloud_router = TranslationRouter()
+
+    def _resolved_engine(self, session) -> str:
+        return "deepl" if self.agreement else "local"
 
     async def translate_many(self, _text, session, *args, **kwargs):
         translations = {
@@ -140,13 +156,13 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
             semantic_completion_probe=references.has_complete_quran_ending,
             semantic_continuation_probe=references.has_likely_quran_continuation,
         )
-        if args.translation == "none":
-            translations = EvaluationTranslations()
+        if args.translation in {"none", "agreement"}:
+            translations = EvaluationTranslations(agreement=args.translation == "agreement")
         else:
             from app.live_providers import TranslationProviderSet
 
             translations = TranslationProviderSet()
-        locales = ["en"] if args.translation == "none" else ["en", "de"]
+        locales = ["en"] if args.translation in {"none", "agreement"} else ["en", "de"]
         pipeline = LivePipeline(
             store,
             broker,
@@ -158,7 +174,7 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
             LiveSessionCreate(
                 title=f"Evaluation {window['id']}",
                 speaker="SAT benchmark",
-                mode="cloud_allowed" if args.translation == "deepl" else "local_only",
+                mode="cloud_allowed" if args.translation in {"deepl", "agreement"} else "local_only",
                 asr_engine=args.mode,
                 translation_engine="deepl" if args.translation == "deepl" else "local",
                 source_locale="ar-SA",
@@ -561,9 +577,11 @@ def main() -> int:
     parser.add_argument("--wav", help="Evaluate any 16 kHz mono WAV (latency only, no WER)")
     parser.add_argument(
         "--translation",
-        choices=("none", "local", "deepl"),
+        choices=("none", "agreement", "local", "deepl"),
         default="none",
-        help="Translate captions for real (EN+DE) to measure end-to-end latency",
+        help="none: no translation; agreement: no caption translation, but the engine-"
+             "disagreement check uses DeepL as in production; local/deepl: translate "
+             "every caption (EN+DE) to measure end-to-end latency",
     )
     parser.add_argument(
         "--review-policy",
