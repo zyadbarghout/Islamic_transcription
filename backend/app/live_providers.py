@@ -4992,9 +4992,12 @@ class AdaptiveLocalSpeechSession:
                 ):
                     risk_reasons.append("asr_low_tail_posterior")
                 duration = max(0.1, end - start)
-                words_per_second = len(hypothesis.text.split()) / duration
-                if words_per_second > 6.5 or (
-                    duration >= 3 and words_per_second < 0.25
+                words = len(hypothesis.text.split())
+                # Sparse is judged against voiced time: a long pause (the
+                # sitting between the khutbahs) is not missing speech.
+                voiced = max(0.5, self._voiced_seconds(pcm, self.noise_floor)) if pcm else duration
+                if words / duration > 6.5 or (
+                    duration >= 3 and words / voiced < 0.25
                 ):
                     risk_reasons.append("asr_implausible_word_rate")
                 hypothesis.uncertainty_reasons = list(dict.fromkeys(risk_reasons))

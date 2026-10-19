@@ -459,6 +459,8 @@ class TextRelay:
 
 
 REVIEW_HOLD_MAX_SECONDS = 5.0
+# A gap this long between two decoded words counts as a pause candidate.
+TOKEN_PAUSE_MIN_SECONDS = 0.30
 # While a reviewer's pointer rests on a caption its countdowns stop. The studio
 # renews this lease while the pointer stays, so a closed laptop or dropped
 # connection cannot freeze the audience feed.
@@ -491,6 +493,8 @@ class LivePipeline:
         self._reference_cache_lock = RLock()
         self._pending_final_audio_start: dict[tuple[UUID, str], float] = {}
         self._early_translation_tasks: dict[tuple[UUID, int], asyncio.Task] = {}
+        # Per session: uncertainty reason -> (start, end) of the audio it came from.
+        self._draft_reason_scope: dict[UUID, dict[str, tuple[float, float]]] = {}
         self._verification_offline_sessions: set[UUID] = set()
         self._verification_warm_attempted_at: dict[UUID, float] = {}
         self._speculative_translation_stats: dict[str, int] = {"reused": 0, "discarded": 0}
@@ -1159,6 +1163,35 @@ class LivePipeline:
             stage_timings_ms=draft.stage_timings_ms,
         )
 
+    def _scope_draft_reasons(self, session_id: UUID, hypothesis: EngineHypothesis) -> list[str]:
+        """Remember which stretch of audio each uncertainty reason came from."""
+
+        scope = self._draft_reason_scope.setdefault(session_id, {})
+        for reason in hypothesis.uncertainty_reasons:
+            start, end = scope.get(reason, (hypothesis.start_seconds, hypothesis.end_seconds))
+            scope[reason] = (min(start, hypothesis.start_seconds), max(end, hypothesis.end_seconds))
+        return list(hypothesis.uncertainty_reasons)
+
+    def _split_draft_reasons(
+        self, session_id: UUID, reasons: list[str], boundary_seconds: float,
+    ) -> tuple[list[str], list[str]]:
+        """Reasons for the committed caption and for the remaining draft.
+
+        A reason raised by one acoustic utterance (a sparse stretch across the
+        sitting between the khutbahs, an audio gap) belongs only to captions
+        that overlap that utterance. Copying it to every later caption held
+        most of a second khutbah on a real recording. Reasons with unknown
+        scope (for example after a restart) stay on both sides.
+        """
+
+        scope = self._draft_reason_scope.get(session_id, {})
+        prefix = [r for r in reasons if r not in scope or scope[r][0] < boundary_seconds - 0.05]
+        remainder = [r for r in reasons if r not in scope or scope[r][1] > boundary_seconds + 0.05]
+        for reason in list(scope):
+            if reason not in remainder:
+                scope.pop(reason, None)
+        return prefix, remainder
+
     def _save_partial_draft_locked(
         self,
         session_id: UUID,
@@ -1431,7 +1464,7 @@ class LivePipeline:
                     dict.fromkeys(
                         [
                             *current.asr_uncertainty_reasons,
-                            *hypothesis.uncertainty_reasons,
+                            *self._scope_draft_reasons(session_id, hypothesis),
                         ]
                     )
                 ),
@@ -1956,6 +1989,9 @@ class LivePipeline:
             stage_timings[
                 "asr_unexplained_gap_after_token"
             ] = unexplained_gap_after_token
+        prefix_reasons, remainder_reasons = self._split_draft_reasons(
+            session_id, draft.asr_uncertainty_reasons, boundary_seconds,
+        )
         segment = LiveSegment(
             id=draft.id,
             session_id=session_id,
@@ -1964,15 +2000,15 @@ class LivePipeline:
             bundle_status="held" if hold_incomplete else "preparing",
             asr_provider=draft.asr_provider,
             asr_candidates=prefix_asr_candidates,
-            asr_uncertainty_reasons=draft.asr_uncertainty_reasons,
+            asr_uncertainty_reasons=prefix_reasons,
             review_reasons=(
                 list(
                     dict.fromkeys(
-                        [*draft.asr_uncertainty_reasons, "incomplete_session_end"]
+                        [*prefix_reasons, "incomplete_session_end"]
                     )
                 )
                 if hold_incomplete
-                else draft.asr_uncertainty_reasons
+                else prefix_reasons
             ),
             verification_status=(
                 "review_required"
@@ -2029,6 +2065,7 @@ class LivePipeline:
                     "checkpoint_count": len(remainder_checkpoint_records),
                     "checkpoint_verifications": remainder_checkpoint_records,
                     "asr_candidates": remainder_asr_candidates,
+                    "asr_uncertainty_reasons": remainder_reasons,
                     "start_seconds": boundary_seconds,
                     "stage_timings_ms": {
                         key: value
@@ -2688,6 +2725,7 @@ class LivePipeline:
         self._review_hold_skipped.pop(session_id, None)
         self._verification_offline_sessions.discard(session_id)
         self._verification_warm_attempted_at.pop(session_id, None)
+        self._draft_reason_scope.pop(session_id, None)
         for segment_id in [
             key for key in (*self._attention, *self._attention_paused_seconds, *self._paused_countdowns)
         ]:
@@ -4200,6 +4238,29 @@ class LivePipeline:
             )
             boundary_times[caption_index] = candidate.start_seconds
         self._pause_candidates[session_id] = retained
+        # Word-timestamp pauses. In a real mosque, reverberation, the PA and
+        # the congregation keep the signal energy up, so the VAD reports no
+        # silence at all; a 2-minute khutbah stretch then had no break the
+        # caption rules could accept. A gap between two decoded words is
+        # pause evidence that does not depend on the room.
+        gaps = []
+        for index in range(1, len(timeline)):
+            gap = timeline[index].start_seconds - timeline[index - 1].end_seconds
+            gaps.append(round(gap, 2))
+            if gap < TOKEN_PAUSE_MIN_SECONDS:
+                continue
+            caption_index = self._caption_boundary_for_timeline_index(index, mapping)
+            if caption_index is None or caption_index <= 0 or caption_index >= len(words):
+                continue
+            if caption_index not in pauses:
+                pauses[caption_index] = gap
+                boundary_times[caption_index] = timeline[index - 1].end_seconds
+        debug_path = os.getenv("CAPTION_BOUNDARY_DEBUG")
+        if debug_path:
+            with open(debug_path + ".gaps", "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"gaps": gaps, "tokens": [
+                    [t.text, round(t.start_seconds, 2), round(t.end_seconds, 2)] for t in timeline[-12:]
+                ]}, ensure_ascii=False) + "\n")
         if hypothesis.boundary_pause_seconds and left_count > 0 and not pauses:
             pauses[left_count] = max(
                 pauses.get(left_count, 0.0), hypothesis.boundary_pause_seconds

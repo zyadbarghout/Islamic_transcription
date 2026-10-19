@@ -1,4 +1,4 @@
-.PHONY: install build-ui dev dev-ui test test-legacy typecheck check eval-quick eval eval-live eval-fast caption-report eval-translation eval-translators up down
+.PHONY: install build-ui dev dev-ui test test-legacy typecheck check eval-quick eval eval-live eval-mecca eval-extra eval-fast caption-report eval-translation eval-translators up down
 
 PY = PYTHONPATH=backend uv run
 # Real-audio evaluations use the running local sidecars (Nemotron, Hy-MT,
@@ -56,6 +56,18 @@ eval-live:
 		--ids sat_sermon_1_dev sat_sermon_9_dev sat_sermon_45_dev --output $(RESULTS)/live-latest.json
 	$(PY) python scripts/latency_report.py $(RESULTS)/live-latest.json
 	$(PY) python scripts/caption_report.py $(RESULTS)/live-latest.json
+
+# ~55 min: eight complete Mecca khutbahs in natural audio, scored against the
+# published khutbah text (fetch once: scripts/fetch_mecca_khutbahs.py).
+eval-mecca:
+	$(EVAL) --suite mecca --mode adaptive --caption-delivery verified --output $(RESULTS)/mecca-latest.json
+	$(PY) python scripts/caption_report.py $(RESULTS)/mecca-latest.json
+
+# ~55 min: 32 more SAT sermons, never used for tuning
+# (fetch once: scripts/fetch_sermon_evaluation.py --split extra).
+eval-extra:
+	$(EVAL) --split extra --mode adaptive --caption-delivery verified --output $(RESULTS)/extra-latest.json
+	$(PY) python scripts/caption_report.py $(RESULTS)/extra-latest.json
 
 # ~17 min: Fast mode (Nemotron only, no Cohere check).
 eval-fast:

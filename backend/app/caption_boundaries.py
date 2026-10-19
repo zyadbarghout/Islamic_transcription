@@ -22,6 +22,8 @@ SHORT_CAPTION_MIN_SECONDS = 3.5
 # followed by one of these clause openers may close it without a pause.
 LONG_CAPTION_SECONDS = 10.0
 LONG_CAPTION_WORDS = 18
+OVERLONG_CAPTION_SECONDS = 20.0
+OVERLONG_CAPTION_WORDS = 40
 # Deliberately excluded: الا/إلا ("لا إله | إلا الله" would show "there is no
 # god" alone), ولا/فلا, كما, وهو/وهي and bare اذا, which usually continue the
 # sentence.
@@ -81,8 +83,13 @@ def choose_caption_boundaries(
             long_draft and left >= 10 and right_tokens and right_tokens[0] in CLAUSE_OPENERS
             and len(right_tokens) >= 2
         )
+        # Last resort for a draft that found no pause at all (reverberant
+        # room): past this length a complete clause may close it anyway.
+        overlong = left >= OVERLONG_CAPTION_WORDS or (
+            left_seconds is not None and left_seconds >= OVERLONG_CAPTION_SECONDS
+        )
         meaningful = (explicit or left in pauses or starts_new_discourse(candidate.right_text)
-                      or clause_opener)
+                      or clause_opener or overlong)
         if not meaningful:
             reject(left, "not_meaningful")
             continue

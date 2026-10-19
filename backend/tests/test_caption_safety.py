@@ -223,3 +223,53 @@ def test_the_sitting_between_two_khutbahs_is_confirmed_silence_not_lost_audio():
     # Words Cohere could not complete are not silence.
     assert asyncio.run(run(IncompleteVerification("x", {"text": "الحمد لله رب"}))) == (None, False)
     assert degraded
+
+
+def test_an_uncertainty_reason_stays_with_the_audio_it_came_from(tmp_path):
+    from uuid import uuid4
+    from app.live_models import EngineHypothesis
+    from app.live_service import LivePipeline
+    from app.live_store import LiveStore
+    from app.live_broker import LiveEventBroker
+
+    store = LiveStore(tmp_path / "live.sqlite3")
+    pipeline = LivePipeline(store, LiveEventBroker(store), None, None)
+    session_id = uuid4()
+    sparse = EngineHypothesis(text="وأستغفر الله", final=True, provider="t", start_seconds=480, end_seconds=506,
+                              uncertainty_reasons=["asr_implausible_word_rate"])
+    later = EngineHypothesis(text="الحمد لله على إحسانه", final=True, provider="t", start_seconds=506, end_seconds=520)
+    reasons = pipeline._scope_draft_reasons(session_id, sparse) + pipeline._scope_draft_reasons(session_id, later)
+    # Cut after the flagged utterance: only the caption holding it keeps it.
+    prefix, remainder = pipeline._split_draft_reasons(session_id, reasons, 506.0)
+    assert prefix == ["asr_implausible_word_rate"] and remainder == []
+    # A later caption no longer inherits it.
+    assert pipeline._split_draft_reasons(session_id, remainder, 515.0) == ([], [])
+    # A cut inside the flagged utterance keeps it on both sides.
+    pipeline._scope_draft_reasons(session_id, sparse)
+    assert pipeline._split_draft_reasons(session_id, ["asr_implausible_word_rate"], 490.0) == (
+        ["asr_implausible_word_rate"], ["asr_implausible_word_rate"])
+
+
+def test_a_gap_between_words_is_a_pause_even_when_the_room_is_never_silent(tmp_path):
+    from uuid import uuid4
+    from app.live_models import EngineHypothesis, LiveSegment, StableAsrToken
+    from app.live_service import LivePipeline
+    from app.live_store import LiveStore
+    from app.live_broker import LiveEventBroker
+
+    pipeline = LivePipeline(LiveStore(tmp_path / "live.sqlite3"), LiveEventBroker(LiveStore(tmp_path / "b.sqlite3")), None, None)
+    session_id = uuid4()
+    words = "إن الحمد لله نحمده ونستعينه ومن يهده الله فلا مضل له".split()
+    tokens, t = [], 10.0
+    for index, word in enumerate(words):
+        if index == 5:
+            t += 0.6  # the imam breathes before "ومن"; the VAD never sees silence
+        tokens.append(StableAsrToken(text=word, start_seconds=t, end_seconds=t + 0.4, stable=True))
+        t += 0.5
+    pipeline._record_stable_tokens(session_id, tokens)
+    segment = LiveSegment(session_id=session_id, arabic_text=" ".join(words), asr_provider="t",
+                          start_seconds=10.0, end_seconds=t)
+    hypothesis = EngineHypothesis(text=segment.arabic_text, final=True, provider="t")
+    pauses, times = pipeline._token_pause_indices(session_id, segment, hypothesis, 0)
+    assert 5 in pauses and abs(pauses[5] - 0.7) < 0.05
+    assert all(index == 5 for index in pauses)  # ordinary 0.1 s gaps are not pauses
