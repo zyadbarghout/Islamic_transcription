@@ -106,6 +106,11 @@ rejected (released captions still 17-24% wrong, +5 s per caption).
 - Real time, full pipeline with DeepL (`make eval-live`): last word to screen
   p50 5.2 s, p90 9.2 s; captions behind a held one waited 9.3 s with the old
   15 s hold, now capped at 5 s. No stalls or audio loss.
+- Soak: all 12 dev sermons back to back (72 min) at real time through the
+  full pipeline with the local translator. Zero incidents or stalls, 99.99%
+  audio coverage, nothing dropped; last word to screen p50 6.5-7.3 s in
+  every 12-minute block (DeepL is ~1.5 s faster); memory of Nemotron,
+  Cohere and the pipeline flat, llama-server levels off at ~300 MB.
 - Chaos: Cohere killed 60 s into a real-time session. The moderator saw the
   offline alert after 6 s, captions continued at Fast quality, Cohere was
   restarted automatically and Verified resumed after ~22 s. Nothing held or
