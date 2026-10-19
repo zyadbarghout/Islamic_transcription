@@ -24,6 +24,7 @@ def trim_unowned_edges(
     live_text: str,
     verifier_text: str,
     *,
+    previous_text: str = "",
     max_run: int = MAX_UNOWNED_EDGE_WORDS,
 ) -> str:
     """Drop verifier words that lie outside the live caption's own edges.
@@ -35,6 +36,11 @@ def trim_unowned_edges(
     starts (or ends) exactly on a word the verifier also has, up to
     ``max_run`` verifier-only words beyond that anchor are overlap. On the SAT
     dev split this removed ~45% of insertions (WER 8.9% -> 7.4%).
+
+    Leading words are dropped only when the previous caption actually ends
+    with them. Otherwise they are real words Nemotron missed at the cut:
+    dropping them lost "عباد" from "عباد الله إن" and "وارض" from "وارض
+    اللهم" on the held-out and dev splits.
     """
 
     live_tokens = normalize_arabic(live_text).split()
@@ -51,7 +57,15 @@ def trim_unowned_edges(
         return verifier_text.strip()
     first, last = blocks[0], blocks[-1]
     start, end = 0, len(words)
-    if first.b == 0 and 0 < first.a <= max_run:
+    previous_tail = [normalize_arabic(word) for word in previous_text.split()[-6:]]
+    if (
+        first.b == 0
+        and 0 < first.a <= max_run
+        and all(
+            any(SequenceMatcher(None, token, tail, autojunk=False).ratio() >= 0.8 for tail in previous_tail)
+            for token in tokens[: first.a]
+        )
+    ):
         start = first.a
     trailing = len(tokens) - (last.a + last.size)
     if last.b + last.size == len(live_tokens) and 0 < trailing <= max_run:

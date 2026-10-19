@@ -98,15 +98,18 @@ def test_verifier_overlap_words_from_neighbouring_captions_are_dropped():
     from app.asr_selection import trim_unowned_edges
 
     live = "إنهما في الحقيقة كتلكم الشمعة التي تحترق حتى تذوب"
-    assert trim_unowned_edges(live, "فقالوا " + live) == live
+    # Dropped when the previous caption ends with the same word (duplicate).
+    assert trim_unowned_edges(live, "فقالوا " + live, previous_text="ثم قالوا لهم فقالوا") == live
     live = "وكان من أغنى الناس وإن لم يكن له"
     assert trim_unowned_edges(live, live + " حظ كبير") == live
     # Corrections inside the caption stay, including at its first word.
     assert trim_unowned_edges("ليستضي الأولاد باحتراقها", "ليستضيء الأولاد باحتراقها") == "ليستضيء الأولاد باحتراقها"
     assert trim_unowned_edges("كتلكم الشمعة التي تحترق", "كتلك الشمعة التي تحترق") == "كتلك الشمعة التي تحترق"
-    # Known trade-off: a word Nemotron truly missed at the edge is dropped as
-    # well; the neighbouring caption usually owns it, and net it is -95 errors.
-    assert trim_unowned_edges("أن تشغلوا بالدنيا عنها", "قبل أن تشغلوا بالدنيا عنها") == "أن تشغلوا بالدنيا عنها"
+    # A word Nemotron missed at the cut, absent from the previous caption, is
+    # real and stays ("عباد" in "عباد الله إن ..." used to be lost).
+    assert trim_unowned_edges("الله إن النجاح والإنجاز", "عباد الله إن النجاح والإنجاز",
+                              previous_text="والسبق والمثابرة") == "عباد الله إن النجاح والإنجاز"
+    assert trim_unowned_edges("أن تشغلوا بالدنيا عنها", "قبل أن تشغلوا بالدنيا عنها") == "قبل أن تشغلوا بالدنيا عنها"
     # Never trims a caption down to a fragment.
     assert trim_unowned_edges("الله أكبر", "فقالوا الله أكبر") == "فقالوا الله أكبر"
 

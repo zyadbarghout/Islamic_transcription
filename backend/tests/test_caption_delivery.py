@@ -494,7 +494,7 @@ def test_verified_mode_shows_fast_captions_while_cohere_is_offline(tmp_path, mon
     asyncio.run(run())
 
 
-def test_a_doubtful_check_is_used_only_when_it_wins(tmp_path, monkeypatch):
+def test_a_doubtful_check_holds_the_caption_with_the_live_wording(tmp_path, monkeypatch):
     from app.live_service import LivePipeline
     from app.live_providers import TranslationBatchResult
 
@@ -519,8 +519,12 @@ def test_a_doubtful_check_is_used_only_when_it_wins(tmp_path, monkeypatch):
         return result
 
     (tmp_path / "ومن ").mkdir(); (tmp_path / "فقال").mkdir()
+    # Even when Cohere's text would win the comparison, a check that lacks
+    # content the live text has is not published: it added deletions on the
+    # held-out split. The live wording is kept for the moderator.
     won = asyncio.run(run("ومن تبعهم بإحسان إلى يوم الدين أما بعد فأوصيكم أيها الناس"))
-    assert won.published and won.arabic_text.endswith("أما بعد فأوصيكم أيها الناس")
+    assert not won.published and "asr_verification_incomplete" in won.review_reasons
+    assert won.arabic_text.endswith("أما بعد ما بعد فأوصيكم أيها الناس")
     # Cohere opens on an unrelated word, so the live text is kept; with the
     # check in doubt, nothing verified it.
     lost = asyncio.run(run("فقالوا تبعهم بإحسان إلى يوم الدين أما بعد فأوصيكم أيها الناس"))

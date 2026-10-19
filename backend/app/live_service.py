@@ -904,7 +904,7 @@ class LivePipeline:
             text = sanitize_asr_transcript(cohere.text)
             if previous_text:
                 text = trim_previous_verification_overlap(previous_text, text, hypothesis.text, max_tokens=3)
-            text = trim_unowned_edges(hypothesis.text, text)
+            text = trim_unowned_edges(hypothesis.text, text, previous_text=previous_text or "")
             if not text or is_non_speech_transcript(text) or verifier_repetition_hallucination(text):
                 return result
             baseline = LiveSegment(session_id=session_id, arabic_text=hypothesis.text,
@@ -6082,7 +6082,11 @@ class LivePipeline:
                     expected_reference = segment.boundary_reason.partition(":")[2]
                     if cohere_reference == expected_reference:
                         cohere_text = cohere_prefix
-            cohere_text = trim_unowned_edges(segment.arabic_text, cohere_text)
+            cohere_text = trim_unowned_edges(
+                segment.arabic_text,
+                cohere_text,
+                previous_text=ordered_segments[current_index - 1].arabic_text if current_index > 0 else "",
+            )
             cohere_tokens = normalize_arabic(cohere_text).split()
             if (
                 verifier_repetition_hallucination(cohere_text)
@@ -6189,6 +6193,13 @@ class LivePipeline:
                 nemo_sacred_score=sacred_reference_score,
                 cohere_sacred_score=cohere_sacred_score,
             )
+            if cohere.verification_content_doubt:
+                # Cohere's text lacks words the live text has. Publishing it
+                # anyway (when it won the comparison) added deletions: on the
+                # held-out split on-air WER went 5.0% -> 6.0% at the same
+                # coverage, deletions 77 -> 120. Keep the live wording and
+                # hold, as before 61107b5d.
+                selection = replace(selection, use_cohere=False)
             disagreement = selection.hold
             released_by_translation = False
             if (
@@ -6205,7 +6216,7 @@ class LivePipeline:
             # Cohere covered the audio but lacked content the live text had.
             # That is often only live stutter, so Cohere may still win; if it
             # does not, nothing verified this caption and it stays held.
-            doubtful = bool(cohere.verification_content_doubt and not selection.use_cohere)
+            doubtful = bool(cohere.verification_content_doubt)
             held_reasons = [
                 *(["asr_engine_disagreement"] if disagreement else []),
                 *(["asr_verification_incomplete"] if doubtful else []),
