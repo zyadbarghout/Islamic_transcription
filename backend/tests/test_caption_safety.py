@@ -175,3 +175,51 @@ def test_long_flowing_speech_breaks_at_a_clause_opener_but_never_inside_the_shah
     times = {i: i * 0.7 for i in range(1, len(words))}
     ranked = choose_caption_boundaries(shahada, {}, times, typical_pause=0.6, start_seconds=0.0)
     assert words.index("إلا") not in [c.split_index for c in ranked]
+
+
+def test_the_sitting_between_two_khutbahs_is_confirmed_silence_not_lost_audio():
+    """Nemotron hears nothing in room noise; Cohere agrees: no alert, no gap."""
+    import asyncio
+    from uuid import uuid4
+    from app.live_models import LiveSession
+    from app.live_providers import (
+        AdaptiveLocalSpeechSession, IncompleteVerification, NoSpeechDetected, SpeechSessionCallbacks,
+    )
+
+    degraded = []
+
+    async def on_degraded(reason):
+        degraded.append(reason)
+
+    async def nothing(*_args):
+        return None
+
+    class Live:
+        async def transcribe(self, *args):
+            raise NoSpeechDetected("none")
+
+    class Cohere:
+        def __init__(self, error):
+            self.error = error
+
+        async def transcribe(self, *args):
+            raise self.error
+
+    session = LiveSession(
+        id=uuid4(), title="Khutbah", speaker="Imam", mode="local_only", asr_engine="adaptive",
+        source_locale="ar-SA", input_profile="line", review_policy="fast_safe_auto",
+    )
+    callbacks = SpeechSessionCallbacks(on_hypothesis=nothing, on_degraded=on_degraded, on_recovered=nothing)
+
+    async def run(error):
+        speech = AdaptiveLocalSpeechSession(session, Live(), callbacks, final_client=Cohere(error))
+        result = await speech._recover_empty_stream_final(b"\0\0" * 16_000, None)
+        return result, speech._recovery_confirmed_silence
+
+    assert asyncio.run(run(NoSpeechDetected("none"))) == (None, True)
+    # Sound but no decoded words is the same answer.
+    assert asyncio.run(run(IncompleteVerification("x", {"text": ""}))) == (None, True)
+    assert degraded == []
+    # Words Cohere could not complete are not silence.
+    assert asyncio.run(run(IncompleteVerification("x", {"text": "الحمد لله رب"}))) == (None, False)
+    assert degraded

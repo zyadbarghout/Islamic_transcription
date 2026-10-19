@@ -11,8 +11,19 @@
     "attribution": "Al-Sarem et al., SAT: Arabic Speech Audio and Text Corpus for Islamic Preaching"
   },
   "splits": {
-    "dev": {"target_minutes": 60, "locked": false},
-    "test": {"target_minutes": 30, "locked": true}
+    "dev": {
+      "target_minutes": 60,
+      "locked": false
+    },
+    "test": {
+      "target_minutes": 30,
+      "locked": true
+    },
+    "extra": {
+      "target_minutes": 161,
+      "locked": false,
+      "note": "One window from each remaining SAT sermon. Never used for tuning."
+    }
   },
   "boundary_annotations": {
     "path": "boundaries.jsonl",
@@ -24,23 +35,455 @@
     "note": "SAT removed detected pauses and retained 200 ms at each chunk edge. A documented 450 ms PCM silence is inserted between chunks so the production VAD receives realistic endpoint candidates; spoken PCM is unchanged."
   },
   "windows": [
-    {"id":"sat_sermon_1_dev","split":"dev","sermon":"sermon_1","start_index":45,"end_index":192,"duration_seconds":300.870,"reference_words":538},
-    {"id":"sat_sermon_5_dev","split":"dev","sermon":"sermon_5","start_index":80,"end_index":208,"duration_seconds":299.049,"reference_words":496},
-    {"id":"sat_sermon_9_dev","split":"dev","sermon":"sermon_9","start_index":544,"end_index":709,"duration_seconds":301.101,"reference_words":559},
-    {"id":"sat_sermon_13_dev","split":"dev","sermon":"sermon_13","start_index":31,"end_index":128,"duration_seconds":303.048,"reference_words":456},
-    {"id":"sat_sermon_17_dev","split":"dev","sermon":"sermon_17","start_index":210,"end_index":322,"duration_seconds":301.669,"reference_words":461},
-    {"id":"sat_sermon_21_dev","split":"dev","sermon":"sermon_21","start_index":374,"end_index":495,"duration_seconds":300.115,"reference_words":483},
-    {"id":"sat_sermon_25_dev","split":"dev","sermon":"sermon_25","start_index":16,"end_index":129,"duration_seconds":300.271,"reference_words":458},
-    {"id":"sat_sermon_29_dev","split":"dev","sermon":"sermon_29","start_index":231,"end_index":420,"duration_seconds":300.272,"reference_words":604},
-    {"id":"sat_sermon_33_dev","split":"dev","sermon":"sermon_33","start_index":303,"end_index":425,"duration_seconds":300.565,"reference_words":552},
-    {"id":"sat_sermon_37_dev","split":"dev","sermon":"sermon_37","start_index":32,"end_index":146,"duration_seconds":301.182,"reference_words":428},
-    {"id":"sat_sermon_41_dev","split":"dev","sermon":"sermon_41","start_index":182,"end_index":302,"duration_seconds":302.867,"reference_words":490},
-    {"id":"sat_sermon_45_dev","split":"dev","sermon":"sermon_45","start_index":373,"end_index":484,"duration_seconds":301.107,"reference_words":427},
-    {"id":"sat_sermon_3_test","split":"test","sermon":"sermon_3","start_index":21,"end_index":87,"duration_seconds":300.283,"reference_words":430},
-    {"id":"sat_sermon_11_test","split":"test","sermon":"sermon_11","start_index":211,"end_index":334,"duration_seconds":300.934,"reference_words":474},
-    {"id":"sat_sermon_19_test","split":"test","sermon":"sermon_19","start_index":226,"end_index":334,"duration_seconds":298.128,"reference_words":485},
-    {"id":"sat_sermon_27_test","split":"test","sermon":"sermon_27","start_index":79,"end_index":191,"duration_seconds":301.611,"reference_words":498},
-    {"id":"sat_sermon_35_test","split":"test","sermon":"sermon_35","start_index":191,"end_index":298,"duration_seconds":302.502,"reference_words":461},
-    {"id":"sat_sermon_43_test","split":"test","sermon":"sermon_43","start_index":344,"end_index":533,"duration_seconds":300.315,"reference_words":607}
+    {
+      "id": "sat_sermon_1_dev",
+      "split": "dev",
+      "sermon": "sermon_1",
+      "start_index": 45,
+      "end_index": 192,
+      "duration_seconds": 300.87,
+      "reference_words": 538
+    },
+    {
+      "id": "sat_sermon_5_dev",
+      "split": "dev",
+      "sermon": "sermon_5",
+      "start_index": 80,
+      "end_index": 208,
+      "duration_seconds": 299.049,
+      "reference_words": 496
+    },
+    {
+      "id": "sat_sermon_9_dev",
+      "split": "dev",
+      "sermon": "sermon_9",
+      "start_index": 544,
+      "end_index": 709,
+      "duration_seconds": 301.101,
+      "reference_words": 559
+    },
+    {
+      "id": "sat_sermon_13_dev",
+      "split": "dev",
+      "sermon": "sermon_13",
+      "start_index": 31,
+      "end_index": 128,
+      "duration_seconds": 303.048,
+      "reference_words": 456
+    },
+    {
+      "id": "sat_sermon_17_dev",
+      "split": "dev",
+      "sermon": "sermon_17",
+      "start_index": 210,
+      "end_index": 322,
+      "duration_seconds": 301.669,
+      "reference_words": 461
+    },
+    {
+      "id": "sat_sermon_21_dev",
+      "split": "dev",
+      "sermon": "sermon_21",
+      "start_index": 374,
+      "end_index": 495,
+      "duration_seconds": 300.115,
+      "reference_words": 483
+    },
+    {
+      "id": "sat_sermon_25_dev",
+      "split": "dev",
+      "sermon": "sermon_25",
+      "start_index": 16,
+      "end_index": 129,
+      "duration_seconds": 300.271,
+      "reference_words": 458
+    },
+    {
+      "id": "sat_sermon_29_dev",
+      "split": "dev",
+      "sermon": "sermon_29",
+      "start_index": 231,
+      "end_index": 420,
+      "duration_seconds": 300.272,
+      "reference_words": 604
+    },
+    {
+      "id": "sat_sermon_33_dev",
+      "split": "dev",
+      "sermon": "sermon_33",
+      "start_index": 303,
+      "end_index": 425,
+      "duration_seconds": 300.565,
+      "reference_words": 552
+    },
+    {
+      "id": "sat_sermon_37_dev",
+      "split": "dev",
+      "sermon": "sermon_37",
+      "start_index": 32,
+      "end_index": 146,
+      "duration_seconds": 301.182,
+      "reference_words": 428
+    },
+    {
+      "id": "sat_sermon_41_dev",
+      "split": "dev",
+      "sermon": "sermon_41",
+      "start_index": 182,
+      "end_index": 302,
+      "duration_seconds": 302.867,
+      "reference_words": 490
+    },
+    {
+      "id": "sat_sermon_45_dev",
+      "split": "dev",
+      "sermon": "sermon_45",
+      "start_index": 373,
+      "end_index": 484,
+      "duration_seconds": 301.107,
+      "reference_words": 427
+    },
+    {
+      "id": "sat_sermon_3_test",
+      "split": "test",
+      "sermon": "sermon_3",
+      "start_index": 21,
+      "end_index": 87,
+      "duration_seconds": 300.283,
+      "reference_words": 430
+    },
+    {
+      "id": "sat_sermon_11_test",
+      "split": "test",
+      "sermon": "sermon_11",
+      "start_index": 211,
+      "end_index": 334,
+      "duration_seconds": 300.934,
+      "reference_words": 474
+    },
+    {
+      "id": "sat_sermon_19_test",
+      "split": "test",
+      "sermon": "sermon_19",
+      "start_index": 226,
+      "end_index": 334,
+      "duration_seconds": 298.128,
+      "reference_words": 485
+    },
+    {
+      "id": "sat_sermon_27_test",
+      "split": "test",
+      "sermon": "sermon_27",
+      "start_index": 79,
+      "end_index": 191,
+      "duration_seconds": 301.611,
+      "reference_words": 498
+    },
+    {
+      "id": "sat_sermon_35_test",
+      "split": "test",
+      "sermon": "sermon_35",
+      "start_index": 191,
+      "end_index": 298,
+      "duration_seconds": 302.502,
+      "reference_words": 461
+    },
+    {
+      "id": "sat_sermon_43_test",
+      "split": "test",
+      "sermon": "sermon_43",
+      "start_index": 344,
+      "end_index": 533,
+      "duration_seconds": 300.315,
+      "reference_words": 607
+    },
+    {
+      "id": "sat_sermon_2_extra",
+      "split": "extra",
+      "sermon": "sermon_2",
+      "start_index": 43,
+      "end_index": 137,
+      "duration_seconds": 301.558,
+      "reference_words": 435
+    },
+    {
+      "id": "sat_sermon_4_extra",
+      "split": "extra",
+      "sermon": "sermon_4",
+      "start_index": 361,
+      "end_index": 503,
+      "duration_seconds": 302.41,
+      "reference_words": 427
+    },
+    {
+      "id": "sat_sermon_6_extra",
+      "split": "extra",
+      "sermon": "sermon_6",
+      "start_index": 63,
+      "end_index": 170,
+      "duration_seconds": 300.443,
+      "reference_words": 506
+    },
+    {
+      "id": "sat_sermon_7_extra",
+      "split": "extra",
+      "sermon": "sermon_7",
+      "start_index": 57,
+      "end_index": 155,
+      "duration_seconds": 300.864,
+      "reference_words": 455
+    },
+    {
+      "id": "sat_sermon_8_extra",
+      "split": "extra",
+      "sermon": "sermon_8",
+      "start_index": 384,
+      "end_index": 511,
+      "duration_seconds": 301.365,
+      "reference_words": 444
+    },
+    {
+      "id": "sat_sermon_10_extra",
+      "split": "extra",
+      "sermon": "sermon_10",
+      "start_index": 51,
+      "end_index": 167,
+      "duration_seconds": 300.29,
+      "reference_words": 564
+    },
+    {
+      "id": "sat_sermon_12_extra",
+      "split": "extra",
+      "sermon": "sermon_12",
+      "start_index": 144,
+      "end_index": 267,
+      "duration_seconds": 301.083,
+      "reference_words": 477
+    },
+    {
+      "id": "sat_sermon_14_extra",
+      "split": "extra",
+      "sermon": "sermon_14",
+      "start_index": 97,
+      "end_index": 197,
+      "duration_seconds": 300.47,
+      "reference_words": 467
+    },
+    {
+      "id": "sat_sermon_15_extra",
+      "split": "extra",
+      "sermon": "sermon_15",
+      "start_index": 197,
+      "end_index": 307,
+      "duration_seconds": 301.329,
+      "reference_words": 502
+    },
+    {
+      "id": "sat_sermon_16_extra",
+      "split": "extra",
+      "sermon": "sermon_16",
+      "start_index": 103,
+      "end_index": 207,
+      "duration_seconds": 301.755,
+      "reference_words": 458
+    },
+    {
+      "id": "sat_sermon_18_extra",
+      "split": "extra",
+      "sermon": "sermon_18",
+      "start_index": 219,
+      "end_index": 317,
+      "duration_seconds": 300.988,
+      "reference_words": 456
+    },
+    {
+      "id": "sat_sermon_20_extra",
+      "split": "extra",
+      "sermon": "sermon_20",
+      "start_index": 351,
+      "end_index": 492,
+      "duration_seconds": 300.166,
+      "reference_words": 543
+    },
+    {
+      "id": "sat_sermon_22_extra",
+      "split": "extra",
+      "sermon": "sermon_22",
+      "start_index": 24,
+      "end_index": 148,
+      "duration_seconds": 302.045,
+      "reference_words": 487
+    },
+    {
+      "id": "sat_sermon_23_extra",
+      "split": "extra",
+      "sermon": "sermon_23",
+      "start_index": 58,
+      "end_index": 168,
+      "duration_seconds": 302.675,
+      "reference_words": 485
+    },
+    {
+      "id": "sat_sermon_24_extra",
+      "split": "extra",
+      "sermon": "sermon_24",
+      "start_index": 55,
+      "end_index": 141,
+      "duration_seconds": 301.127,
+      "reference_words": 455
+    },
+    {
+      "id": "sat_sermon_26_extra",
+      "split": "extra",
+      "sermon": "sermon_26",
+      "start_index": 151,
+      "end_index": 278,
+      "duration_seconds": 300.216,
+      "reference_words": 350
+    },
+    {
+      "id": "sat_sermon_28_extra",
+      "split": "extra",
+      "sermon": "sermon_28",
+      "start_index": 309,
+      "end_index": 535,
+      "duration_seconds": 301.242,
+      "reference_words": 542
+    },
+    {
+      "id": "sat_sermon_30_extra",
+      "split": "extra",
+      "sermon": "sermon_30",
+      "start_index": 132,
+      "end_index": 235,
+      "duration_seconds": 302.946,
+      "reference_words": 491
+    },
+    {
+      "id": "sat_sermon_31_extra",
+      "split": "extra",
+      "sermon": "sermon_31",
+      "start_index": 170,
+      "end_index": 289,
+      "duration_seconds": 301.559,
+      "reference_words": 471
+    },
+    {
+      "id": "sat_sermon_32_extra",
+      "split": "extra",
+      "sermon": "sermon_32",
+      "start_index": 42,
+      "end_index": 155,
+      "duration_seconds": 301.031,
+      "reference_words": 439
+    },
+    {
+      "id": "sat_sermon_34_extra",
+      "split": "extra",
+      "sermon": "sermon_34",
+      "start_index": 15,
+      "end_index": 154,
+      "duration_seconds": 300.503,
+      "reference_words": 474
+    },
+    {
+      "id": "sat_sermon_36_extra",
+      "split": "extra",
+      "sermon": "sermon_36",
+      "start_index": 59,
+      "end_index": 188,
+      "duration_seconds": 302.823,
+      "reference_words": 489
+    },
+    {
+      "id": "sat_sermon_38_extra",
+      "split": "extra",
+      "sermon": "sermon_38",
+      "start_index": 165,
+      "end_index": 269,
+      "duration_seconds": 300.359,
+      "reference_words": 420
+    },
+    {
+      "id": "sat_sermon_39_extra",
+      "split": "extra",
+      "sermon": "sermon_39",
+      "start_index": 396,
+      "end_index": 630,
+      "duration_seconds": 300.607,
+      "reference_words": 487
+    },
+    {
+      "id": "sat_sermon_40_extra",
+      "split": "extra",
+      "sermon": "sermon_40",
+      "start_index": 27,
+      "end_index": 157,
+      "duration_seconds": 300.218,
+      "reference_words": 467
+    },
+    {
+      "id": "sat_sermon_42_extra",
+      "split": "extra",
+      "sermon": "sermon_42",
+      "start_index": 272,
+      "end_index": 382,
+      "duration_seconds": 302.083,
+      "reference_words": 516
+    },
+    {
+      "id": "sat_sermon_44_extra",
+      "split": "extra",
+      "sermon": "sermon_44",
+      "start_index": 49,
+      "end_index": 179,
+      "duration_seconds": 300.886,
+      "reference_words": 524
+    },
+    {
+      "id": "sat_sermon_46_extra",
+      "split": "extra",
+      "sermon": "sermon_46",
+      "start_index": 175,
+      "end_index": 323,
+      "duration_seconds": 300.8,
+      "reference_words": 552
+    },
+    {
+      "id": "sat_sermon_47_extra",
+      "split": "extra",
+      "sermon": "sermon_47",
+      "start_index": 136,
+      "end_index": 247,
+      "duration_seconds": 301.979,
+      "reference_words": 393
+    },
+    {
+      "id": "sat_sermon_48_extra",
+      "split": "extra",
+      "sermon": "sermon_48",
+      "start_index": 83,
+      "end_index": 181,
+      "duration_seconds": 303.17,
+      "reference_words": 448
+    },
+    {
+      "id": "sat_sermon_49_extra",
+      "split": "extra",
+      "sermon": "sermon_49",
+      "start_index": 190,
+      "end_index": 404,
+      "duration_seconds": 300.311,
+      "reference_words": 566
+    },
+    {
+      "id": "sat_sermon_50_extra",
+      "split": "extra",
+      "sermon": "sermon_50",
+      "start_index": 269,
+      "end_index": 376,
+      "duration_seconds": 302.719,
+      "reference_words": 499
+    }
   ]
 }

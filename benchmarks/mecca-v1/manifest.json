@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "suite_id": "mecca-khutbah-v1",
+  "description": "Complete Masjid al-Haram Friday khutbahs (1434 AH) in natural recorded audio, scored against the published written khutbah text.",
+  "audio_source": "General Authority for the Affairs of the Two Holy Mosques, official YouTube channel",
+  "text_source": "alukah.net, section خطب المسجد الحرام (published written khutbah)",
+  "reference_caveat": "The imams deliver from this written text, but small spoken departures (repeated phrases, omitted words) count as errors. Treat WER as an upper bound.",
+  "usage": "Local evaluation only; audio and text are not redistributed (benchmarks/data is gitignored).",
+  "windows": [
+    {
+      "id": "mecca_rZAlu1HVyEE",
+      "split": "mecca",
+      "imam": "سعود الشريم",
+      "date_hijri": "13/12/1434",
+      "title": "وصايا للحجاج في ختام الحج",
+      "youtube_id": "rZAlu1HVyEE",
+      "text_url": "https://www.alukah.net/alaqeel/1220/67009/",
+      "duration_seconds": 1018.0,
+      "reference_words": 1512
+    },
+    {
+      "id": "mecca_bIAAGCDjjpo",
+      "split": "mecca",
+      "imam": "أسامة خياط",
+      "date_hijri": "21/11/1434",
+      "title": "مظاهر العبودية لله في الحج",
+      "youtube_id": "bIAAGCDjjpo",
+      "text_url": "https://www.alukah.net/alaqeel/1220/66910/",
+      "duration_seconds": 1080.9,
+      "reference_words": 1649
+    },
+    {
+      "id": "mecca_KHMHiKzOBVs",
+      "split": "mecca",
+      "imam": "صالح بن حميد",
+      "date_hijri": "23/10/1434",
+      "title": "حقوق الجار في الإسلام",
+      "youtube_id": "KHMHiKzOBVs",
+      "text_url": "https://www.alukah.net/alaqeel/1220/66904/",
+      "duration_seconds": 1423.3,
+      "reference_words": 2477
+    },
+    {
+      "id": "mecca_9gBNxPIU5r8",
+      "split": "mecca",
+      "imam": "عبدالرحمن السديس",
+      "date_hijri": "16/10/1434",
+      "title": "أهمية الوحدة بين المسلمين",
+      "youtube_id": "9gBNxPIU5r8",
+      "text_url": "https://www.alukah.net/alaqeel/1220/66902/",
+      "duration_seconds": 1498.1,
+      "reference_words": 2101
+    },
+    {
+      "id": "mecca_tFO8S-pbyDY",
+      "split": "mecca",
+      "imam": "سعود الشريم",
+      "date_hijri": "2/10/1434",
+      "title": "ماذا بعد انقضاء رمضان؟",
+      "youtube_id": "tFO8S-pbyDY",
+      "text_url": "https://www.alukah.net/alaqeel/1220/66871/",
+      "duration_seconds": 847.6,
+      "reference_words": 1269
+    },
+    {
+      "id": "mecca_P85be288vmk",
+      "split": "mecca",
+      "imam": "صالح بن حميد",
+      "date_hijri": "17/9/1434",
+      "title": "الشكر وفضل الشاكرين",
+      "youtube_id": "P85be288vmk",
+      "text_url": "https://www.alukah.net/alaqeel/1220/66507/",
+      "duration_seconds": 1420.8,
+      "reference_words": 2366
+    },
+    {
+      "id": "mecca_eR1IyTY4yrE",
+      "split": "mecca",
+      "imam": "صالح بن حميد",
+      "date_hijri": "12/8/1434",
+      "title": "التحذير من الإسراف والتبذير",
+      "youtube_id": "eR1IyTY4yrE",
+      "text_url": "https://www.alukah.net/alaqeel/1220/66217/",
+      "duration_seconds": 1482.1,
+      "reference_words": 2362
+    },
+    {
+      "id": "mecca_UaXVkyLWR4w",
+      "split": "mecca",
+      "imam": "عبدالرحمن السديس",
+      "date_hijri": "28/7/1434",
+      "title": "خطورة تقديم العقل على النقل",
+      "youtube_id": "UaXVkyLWR4w",
+      "text_url": "https://www.alukah.net/alaqeel/1220/65886/",
+      "duration_seconds": 1272.6,
+      "reference_words": 1930
+    }
+  ]
+}

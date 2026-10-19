@@ -103,7 +103,7 @@ def concatenate_wavs(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch the SAT sermon evaluation suite")
-    parser.add_argument("--split", choices=("dev", "test", "all"), default="dev")
+    parser.add_argument("--split", choices=("dev", "test", "extra", "all"), default="dev")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()

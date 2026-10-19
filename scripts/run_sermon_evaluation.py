@@ -40,6 +40,8 @@ from app.services import references  # noqa: E402
 
 MANIFEST_PATH = ROOT / "benchmarks" / "sermon-v1" / "manifest.json"
 DATA_ROOT = ROOT / "benchmarks" / "data" / "sermon-v1"
+MECCA_MANIFEST_PATH = ROOT / "benchmarks" / "mecca-v1" / "manifest.json"
+MECCA_DATA_ROOT = ROOT / "benchmarks" / "data" / "mecca-v1"
 DEFAULT_RESULTS = ROOT / "benchmarks" / "results" / "sermon-v1"
 
 
@@ -108,8 +110,9 @@ async def gold_references(text: str) -> set[tuple[str, str]]:
 
 
 async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dict:
-    audio_path = Path(window["wav"]) if window.get("wav") else DATA_ROOT / "audio" / f"{window['id']}.wav"
-    transcript_path = DATA_ROOT / "transcripts" / f"{window['id']}.txt"
+    data_root = Path(window.get("data_root") or DATA_ROOT)
+    audio_path = Path(window["wav"]) if window.get("wav") else data_root / "audio" / f"{window['id']}.wav"
+    transcript_path = data_root / "transcripts" / f"{window['id']}.txt"
     if not audio_path.exists() or (not window.get("wav") and not transcript_path.exists()):
         raise RuntimeError(
             f"Missing {window['id']}; run scripts/fetch_sermon_evaluation.py first"
@@ -444,7 +447,14 @@ def write_html(results: list[dict], path: Path) -> None:
 
 
 async def main_async(args) -> int:
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    if args.suite == "mecca":
+        # Natural-audio Mecca khutbahs scored against their published text.
+        manifest = json.loads(MECCA_MANIFEST_PATH.read_text(encoding="utf-8"))
+        for row in manifest["windows"]:
+            row["data_root"] = str(MECCA_DATA_ROOT)
+        args.split = "mecca"
+    else:
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     if args.split in {"test", "all"} and not args.unlock_test:
         raise SystemExit("The held-out test split requires --unlock-test")
     requested_ids = set(args.ids or [])
@@ -455,6 +465,7 @@ async def main_async(args) -> int:
         row
         for row in manifest["windows"]
         if (args.split == "all" or row["split"] == args.split)
+        and (args.split != "all" or row["split"] != "test" or args.unlock_test)
         and (not requested_ids or row["id"] in requested_ids)
         ]
     annotations = load_boundary_annotations(
@@ -506,7 +517,13 @@ async def main_async(args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the production live pipeline on SAT sermons")
-    parser.add_argument("--split", choices=("dev", "test", "all"), default="dev")
+    parser.add_argument("--split", choices=("dev", "test", "extra", "all"), default="dev")
+    parser.add_argument(
+        "--suite",
+        choices=("sat", "mecca"),
+        default="sat",
+        help="sat: SAT sermon windows (by --split); mecca: complete natural-audio Mecca khutbahs",
+    )
     parser.add_argument("--mode", choices=("nemotron", "adaptive"), default="nemotron")
     parser.add_argument("--pace", choices=("accelerated", "realtime"), default="accelerated")
     parser.add_argument(

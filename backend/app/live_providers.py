@@ -1432,6 +1432,7 @@ class CohereArabicClient:
             "decode_ms": round(
                 float(payload.get("elapsed_seconds", 0) or 0) * 1000
             ),
+            "text": str(payload.get("text") or "").strip(),
         }
         if payload.get("truncated"):
             raise IncompleteVerification(
@@ -3159,6 +3160,7 @@ class AdaptiveLocalSpeechSession:
             else "cohere_finalizer"
         )
         self.recovery_client = recovery_client
+        self._recovery_confirmed_silence = False
         self.secondary_recovery_client = secondary_recovery_client
         self.callbacks = callbacks
         self.asr_selector = AsrSelectionPolicy()
@@ -4809,6 +4811,12 @@ class AdaptiveLocalSpeechSession:
                         prompt,
                         emit_gap=False,
                     )
+                    if (
+                        hypothesis is None
+                        and self._recovery_confirmed_silence
+                        and not fallback_text.strip()
+                    ):
+                        return True
                     if hypothesis is None:
                         preserved = " ".join(fallback_text.split()).strip()
                         if preserved:
@@ -4865,6 +4873,8 @@ class AdaptiveLocalSpeechSession:
                     )
                     if hypothesis is None:
                         preserved = " ".join(fallback_text.split()).strip()
+                        if not preserved and self._recovery_confirmed_silence:
+                            return True
                         if not preserved:
                             await self._emit_audio_gap(
                                 "asr_unrecoverable_final",
@@ -5020,6 +5030,8 @@ class AdaptiveLocalSpeechSession:
                 self._prompt(),
                 emit_gap=False,
             )
+            if hypothesis is None and not preserved and self._recovery_confirmed_silence:
+                return True
             recovered = hypothesis is not None
             if hypothesis is None and preserved:
                 hypothesis = EngineHypothesis(
@@ -5097,8 +5109,15 @@ class AdaptiveLocalSpeechSession:
         *,
         emit_gap: bool = True,
     ) -> EngineHypothesis | None:
-        """Decode PCM once with the unloaded recovery adapter before erasure."""
+        """Decode PCM once with the unloaded recovery adapter before erasure.
 
+        When every engine consulted also hears no speech, the interval is
+        confirmed non-speech (for example the sitting between the two
+        khutbahs, with room noise and murmur): ``_recovery_confirmed_silence``
+        is set so the caller neither alerts nor reports lost audio.
+        """
+
+        self._recovery_confirmed_silence = False
         clients = [
             client
             for client in (self.recovery_client, self.secondary_recovery_client)
@@ -5106,12 +5125,20 @@ class AdaptiveLocalSpeechSession:
             and client is not self.client
             and client is not self.final_client
         ]
+        if (
+            self.session.asr_engine == "adaptive"
+            and self.final_client is not None
+            and self.final_client is not self.client
+        ):
+            # Verified mode already runs Cohere: it is the second opinion.
+            clients.append(self.final_client)
         if not clients:
             await self.callbacks.on_degraded(
                 "local_asr_empty_final:no_recovery_adapter"
             )
             return None
         last_error: Exception | None = None
+        no_speech_votes = 0
         for client in clients:
             try:
                 recovered = await asyncio.wait_for(
@@ -5122,7 +5149,7 @@ class AdaptiveLocalSpeechSession:
                     ),
                     timeout=self.final_deadline_seconds,
                 )
-                if not recovered.text.strip():
+                if not recovered.text.strip() or is_non_speech_transcript(recovered.text):
                     raise NoSpeechDetected("Recovery ASR returned no speech")
                 recovered.uncertainty_reasons = list(
                     dict.fromkeys(
@@ -5134,8 +5161,20 @@ class AdaptiveLocalSpeechSession:
                 )
                 await self.callbacks.on_recovered("local_asr")
                 return recovered
+            except NoSpeechDetected as exc:
+                no_speech_votes += 1
+                last_error = exc
+            except IncompleteVerification as exc:
+                # Cohere heard sound but decoded no words at all: for this
+                # question ("is there speech here?") that is a no.
+                last_error = exc
+                if is_non_speech_transcript(str(exc.evidence.get("text") or "")):
+                    no_speech_votes += 1
             except Exception as exc:
                 last_error = exc
+        if no_speech_votes == len(clients):
+            self._recovery_confirmed_silence = True
+            return None
         assert last_error is not None
         detail = " ".join(str(last_error).split())[:120]
         reason = f"local_asr_empty_final:{type(last_error).__name__}"
