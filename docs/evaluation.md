@@ -116,6 +116,26 @@ rejected (released captions still 17-24% wrong, +5 s per caption).
   restarted automatically and Verified resumed after ~22 s. Nothing held or
   lost.
 
+### Final evaluation, 2026-10-19 (commit 9b247b7b)
+
+Production default (Verified, DeepL agreement check via `--translation
+agreement`), accelerated pace, nothing else running. 58 windows, 57 valid
+(one extra-split sermon had a Nemotron stall).
+
+| Suite | Audio | on-air WER | coverage | median caption |
+| --- | ---: | ---: | ---: | ---: |
+| SAT dev (12) | 60 min | 5.8% | 90% | 9.2 s |
+| SAT held-out (6) | 30 min | 6.0% | 97% | 9.6 s |
+| SAT extra (32, never tuned on) | 160 min | 6.8% | 91% | 9.2 s |
+| Mecca khutbahs, natural audio (8) | 167 min | 7.2% | 83% | 10.4 s |
+
+Compared with yesterday's code run on the same day and machine (held-out):
+on-air WER 5.0% -> 6.0% at the same coverage, almost entirely extra
+deletions: Cohere's shorter text published under "content doubt", and words
+lost at caption starts. The opening-rule change is a net win (Mecca 177 ->
+64 errors in the captions it affects, dev 27 -> 8, extra 78 -> 54; held-out
+4 -> 6). Coverage rose on every suite (dev 86% -> 90%, Mecca 78% -> 83%).
+
 ### Translator comparison, 2026-10-18
 
 Blind review of 30 dev-split captions (12 sermons), translated from the ASR
