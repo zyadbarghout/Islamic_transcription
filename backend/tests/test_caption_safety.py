@@ -313,3 +313,26 @@ def test_a_backlogged_draft_drains_near_the_target_length():
     ranked = choose_caption_boundaries(text, pauses, times, typical_pause=0.5, start_seconds=0.0)
     assert ranked, "an overgrown draft must be able to commit an older break"
     assert ranked[0].split_index <= 26  # close to the ~7-10 s target, not 60+ words
+
+
+def test_a_mid_sentence_address_is_translated_as_an_address_not_a_noun():
+    from app.live_providers import mark_vocatives
+
+    assert mark_vocatives("الأبوان عباد الله هما للأولاد") == "الأبوان، يا عباد الله، هما للأولاد"
+    assert mark_vocatives("فاتقوا الله عباد الله، واعلموا") == "فاتقوا الله، يا عباد الله، واعلموا"
+    # The same words as a noun phrase must stay untouched.
+    for text in ("وكان من عباد الله الصالحين", "إن عباد الله المخلصين لا ينالهم", "هم عباد الله الصالحون",
+                 "يا عباد الله اتقوا الله", "عباد الله اتقوا الله"):
+        assert mark_vocatives(text) == text
+
+
+def test_translations_use_the_house_term_allah():
+    from app.live_providers import apply_house_terms
+
+    assert apply_house_terms("O servants of God, fear God's punishment", "عباد الله", "en") == (
+        "O servants of Allah, fear Allah's punishment")
+    assert apply_house_terms("ihr Diener Gottes, fürchtet Gott", "عباد الله", "de") == "ihr Diener Allahs, fürchtet Allah"
+    # Taqwa ("Gottesbewusstsein"), other words for God, and "gods" stay.
+    assert apply_house_terms("Gottesbewusstsein", "التقوى لله", "de") == "Gottesbewusstsein"
+    assert apply_house_terms("O God", "يا رب", "en") == "O God"
+    assert apply_house_terms("false gods", "الله", "en") == "false gods"

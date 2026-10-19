@@ -147,6 +147,71 @@ def _collapse_decoder_stutters(words: list[str]) -> list[str]:
 _DETACHED_CONJUNCTION = re.compile(r"(?<!\S)([وف])\s+(?=[\u0621-\u064A])")
 
 
+# Khutbahs address the congregation mid-sentence ("الأبوان عباد الله هما ..."
+# = "Parents, O servants of Allah, are ..."). Without the vocative particle
+# DeepL read it as part of the sentence: "Parents, as servants of God" /
+# "die Eltern, die Gott dienen". Only the translator input is changed.
+_VOCATIVE_PHRASES = ("عباد الله", "معاشر المسلمين", "معاشر المؤمنين", "إخوة الإيمان", "إخوة الإسلام")
+_NOT_VOCATIVE_BEFORE = {
+    "من", "في", "على", "إلى", "الى", "عن", "مع", "بين", "عند", "لدى", "من", "كل", "بعض", "أكثر",
+    "إن", "ان", "أن", "إنّ", "أنّ", "لكن", "ولكن", "كان", "وإن", "فإن", "يا", "أيها", "حال",
+}
+
+
+def mark_vocatives(text: str) -> str:
+    words = text.split()
+    out: list[str] = []
+    index = 0
+    while index < len(words):
+        match = next(
+            (
+                phrase for phrase in _VOCATIVE_PHRASES
+                if " ".join(words[index:index + len(phrase.split())]).rstrip("،,.:؛") == phrase
+            ),
+            None,
+        )
+        if match is None:
+            out.append(words[index])
+            index += 1
+            continue
+        size = len(match.split())
+        previous = out[-1].rstrip("،,") if out else ""
+        following = words[index + size] if index + size < len(words) else ""
+        governed = previous in _NOT_VOCATIVE_BEFORE
+        # "عباد الله الصالحين": an adjective follows, so it is a noun phrase.
+        described = following.startswith("ال") and following.endswith(("ين", "ون"))
+        if index == 0 or governed or described:
+            out.extend(words[index:index + size])
+        else:
+            if out and not out[-1].endswith(("،", ",")):
+                out[-1] += "،"
+            out.extend(["يا", *match.split()])
+            out[-1] += "،"
+        index += size
+    return " ".join(out)
+
+
+_GOD_EN = re.compile(r"\bGod(?='s\b|\b)")
+_GOD_DE = re.compile(r"\bGott(es)?\b")
+
+
+def apply_house_terms(translation: str, source: str, locale: str) -> str:
+    """Render "الله" as "Allah", as the project terminology lists require.
+
+    DeepL alternated between "God" and "Allah" within one sermon. Only when
+    the Arabic names Allah is "God"/"Gott" replaced; "Gottesbewusstsein"
+    (taqwa) and lowercase "gods" are untouched.
+    """
+
+    if "الله" not in source.replace("ٱ", "ا") and "لله" not in source:
+        return translation
+    if locale == "en":
+        return _GOD_EN.sub("Allah", translation)
+    if locale == "de":
+        return _GOD_DE.sub(lambda m: "Allahs" if m.group(1) else "Allah", translation)
+    return translation
+
+
 def reattach_conjunctions(text: str) -> str:
     """Join a standalone و/ف to the next word ("و هو" -> "وهو").
 
@@ -2017,13 +2082,14 @@ class TranslationProviderSet:
                     translated = await asyncio.to_thread(
                         provider.translate,
                         TranslationRequest(
-                            text=locale_text,
+                            text=mark_vocatives(locale_text),
                             source_lang=session.source_locale.split("-", 1)[0],
                             target_lang=locale,
                             privacy_mode=False,
                             metadata={"context": previous_arabic} if previous_arabic else None,
                         ),
                     )
+                    translated = apply_house_terms(translated, locale_text, locale)
                     return await report_ready(locale, translated, selected_engine)
                 if locale_protected:
                     # Reviewed excerpts are inserted by code, never reproduced
