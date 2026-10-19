@@ -273,3 +273,43 @@ def test_a_gap_between_words_is_a_pause_even_when_the_room_is_never_silent(tmp_p
     pauses, times = pipeline._token_pause_indices(session_id, segment, hypothesis, 0)
     assert 5 in pauses and abs(pauses[5] - 0.7) < 0.05
     assert all(index == 5 for index in pauses)  # ordinary 0.1 s gaps are not pauses
+
+
+def test_live_stutter_and_split_words_do_not_make_a_correct_check_look_wrong():
+    from uuid import uuid4
+    from app.asr_selection import AsrSelectionPolicy, comparable_live_text
+    from app.live_models import LiveSegment
+
+    # Nemotron split "زاحم" into "زاح ما" and restarted "أما بعد" mid-word.
+    assert comparable_live_text("الذي زاح ما فرقد السما", "الذي زاحم فرقد السما") == "الذي زاح فرقد السما"
+    assert comparable_live_text("أما بعد ما بعد فأوصيكم", "أما بعد فأوصيكم") == "أما بعد فأوصيكم"
+    # Real negations are never removed.
+    assert comparable_live_text("ما كان الله ليعذبهم", "كان الله ليعذبهم") == "ما كان الله ليعذبهم"
+    assert comparable_live_text("لا إله إلا الله", "إله إلا الله") == "لا إله إلا الله"
+
+    live = "ومن تبعهم بإحسان إلى يوم الدين أما بعد ما بعد فأوصيلكم أيها الناس ونفسي بتقوى الله"
+    cohere = "ومن تبعهم بإحسان إلى يوم الدين أما بعد فأوصيكم أيها الناس ونفسي بتقوى الله"
+    segment = LiveSegment(session_id=uuid4(), arabic_text=live, asr_provider="nemotron", start_seconds=0, end_seconds=8)
+    decision = AsrSelectionPolicy().choose_candidate(segment, cohere, risk_score=0.5)
+    assert decision.use_cohere and not decision.hold
+    # A dropped real negation still blocks the verifier's text.
+    negated = AsrSelectionPolicy().choose_candidate(
+        LiveSegment(session_id=uuid4(), arabic_text="ما كان الله ليعذبهم وأنت فيهم", asr_provider="nemotron",
+                    start_seconds=0, end_seconds=4),
+        "كان الله ليعذبهم وأنت فيهم", risk_score=0.5,
+    )
+    assert not negated.use_cohere
+
+
+def test_a_backlogged_draft_drains_near_the_target_length():
+    from app.caption_boundaries import choose_caption_boundaries
+
+    clause = "اللهم اغفر لنا ذنوبنا وإسرافنا في أمرنا وثبت أقدامنا وانصرنا على القوم الكافرين"
+    text = " ".join([clause] * 6)  # 78 words, ~55 s, never cut in time
+    words = text.split()
+    size = len(clause.split())
+    times = {i: i * 0.7 for i in range(1, len(words))}
+    pauses = {i: 0.6 for i in range(size, len(words), size)}  # a breath after each du'a
+    ranked = choose_caption_boundaries(text, pauses, times, typical_pause=0.5, start_seconds=0.0)
+    assert ranked, "an overgrown draft must be able to commit an older break"
+    assert ranked[0].split_index <= 26  # close to the ~7-10 s target, not 60+ words

@@ -37,8 +37,13 @@ if ! command -v llama-server >/dev/null 2>&1; then
   exit 1
 fi
 
+# --cache-ram 0: llama.cpp otherwise keeps a host prompt cache of up to 8 GB.
+# Every caption is a new prompt, so it never helps; after three days at the
+# venue it held 9.7 GB on a 16 GB Mac and pushed Nemotron and Cohere into
+# swap (stalled ASR, Cohere terminated by the OS).
 exec llama-server \
   -hf "$MODEL" \
+  --cache-ram 0 \
   --host 127.0.0.1 \
   --port "$PORT" \
   --ctx-size 4096 \

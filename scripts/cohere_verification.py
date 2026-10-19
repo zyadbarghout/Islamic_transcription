@@ -304,8 +304,13 @@ def transcribe_with_evidence(
         if item.get("retried"):
             item["complete"] = item_index not in unresolved_retry_windows
     intervals_complete &= empty_signal_windows == 0
-    intervals_complete &= not final_omission and not final_critical_loss
+    # Missing or "critical" words relative to the live baseline are a content
+    # question, not an audio-coverage one: the baseline itself stutters and
+    # splits words ("زاحم" -> "زاح ما"). Report the doubt and let the selector,
+    # which guards negations and numbers, decide. Treating it as incomplete
+    # held captions where Cohere was right.
     return {
+        "content_doubt": bool(final_omission or final_critical_loss),
         "text": final_text,
         "truncated": any(int(count) >= allowance for count in counts),
         "audio_complete": intervals_complete,

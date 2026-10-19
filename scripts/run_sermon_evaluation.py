@@ -132,7 +132,7 @@ async def evaluate_window(window: dict, args, boundary_annotations: dict) -> dic
         broker = LiveEventBroker(store)
         nemotron = LocalNemotronClient()
         whisper = LocalWhisperKitClient()
-        cohere = CohereArabicClient()
+        cohere = shared_cohere()
         factory = SpeechProviderFactory(
             whisper,
             cohere,
@@ -446,6 +446,24 @@ def write_html(results: list[dict], path: Path) -> None:
     )
 
 
+_COHERE: CohereArabicClient | None = None
+RUN_LEASE = "evaluation-run"
+
+
+def shared_cohere() -> CohereArabicClient:
+    """One Cohere client per run, like the production service.
+
+    A fresh client per sermon stopped and restarted the sidecar at every
+    sermon boundary and let a late warm-up from one sermon race the next,
+    which showed up as verifier outages in the middle of sermons.
+    """
+
+    global _COHERE
+    if _COHERE is None:
+        _COHERE = CohereArabicClient()
+    return _COHERE
+
+
 async def main_async(args) -> int:
     if args.suite == "mecca":
         # Natural-audio Mecca khutbahs scored against their published text.
@@ -472,12 +490,17 @@ async def main_async(args) -> int:
         ROOT / "benchmarks" / "sermon-v1" / "boundaries.jsonl"
     )
     results = []
+    if args.mode == "adaptive":
+        # Keeps the sidecar loaded between sermons; released after the run.
+        await shared_cohere().warm_for_session(RUN_LEASE)
     for index, window in enumerate(windows, 1):
         print(f"[{index}/{len(windows)}] Evaluating {window['id']}...", flush=True)
         results.append(await evaluate_window(window, args, annotations))
         validity = "valid" if results[-1]["valid_run"] else "INVALID"
         wer = f"WER {results[-1]['score']['wer']:.1%}" if results[-1]["reference_text"] else "no transcript"
         print(f"  {wer}, RTF {results[-1]['real_time_factor']:.2f}, {validity}", flush=True)
+    if args.mode == "adaptive":
+        await shared_cohere().release_session(RUN_LEASE)
     output = Path(args.output) if args.output else DEFAULT_RESULTS / f"{args.split}-{args.mode}-{args.pace}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     # --wav recordings have no human transcript and cannot be scored.

@@ -492,3 +492,36 @@ def test_verified_mode_shows_fast_captions_while_cohere_is_offline(tmp_path, mon
         assert warmed == [str(session.id)]
         pipeline.clear_session_transient(session.id)
     asyncio.run(run())
+
+
+def test_a_doubtful_check_is_used_only_when_it_wins(tmp_path, monkeypatch):
+    from app.live_service import LivePipeline
+    from app.live_providers import TranslationBatchResult
+
+    async def run(cohere_text):
+        store, session, broker, outputs = setup_store(tmp_path / cohere_text[:4], caption_delivery="verified")
+        item = caption(store, session, text="ومن تبعهم بإحسان إلى يوم الدين أما بعد ما بعد فأوصيكم أيها الناس")
+        class Translator:
+            async def translate_many(self, text, session, *args, **kwargs):
+                return TranslationBatchResult({"en": "x", "de": "y"}, {"en": "f", "de": "f"}, {"en": 1, "de": 1}, {})
+        class Finalizer:
+            async def status(self): return {"available": True}
+            async def transcribe(self, *args, **kwargs):
+                return EngineHypothesis(text=cohere_text, final=True, provider="cohere:test",
+                                        verification_content_doubt=True)
+        class Relay:
+            async def publish(self, event): pass
+        pipeline = LivePipeline(store, broker, Translator(), Relay(), Finalizer())
+        monkeypatch.setattr(pipeline, "_detect_references_bounded", lambda *args: [])
+        pipeline._semantic_audio[item.id] = bytearray(32000)
+        result = await asyncio.wait_for(pipeline.enrich(item.id), 3)
+        pipeline.clear_session_transient(session.id)
+        return result
+
+    (tmp_path / "ومن ").mkdir(); (tmp_path / "فقال").mkdir()
+    won = asyncio.run(run("ومن تبعهم بإحسان إلى يوم الدين أما بعد فأوصيكم أيها الناس"))
+    assert won.published and won.arabic_text.endswith("أما بعد فأوصيكم أيها الناس")
+    # Cohere opens on an unrelated word, so the live text is kept; with the
+    # check in doubt, nothing verified it.
+    lost = asyncio.run(run("فقالوا تبعهم بإحسان إلى يوم الدين أما بعد فأوصيكم أيها الناس"))
+    assert not lost.published and "asr_verification_incomplete" in lost.review_reasons

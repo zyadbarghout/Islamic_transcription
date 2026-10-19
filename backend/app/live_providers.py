@@ -1179,6 +1179,7 @@ class CohereArabicClient:
         self._realtime_factors: deque[float] = deque(maxlen=32)
         self._circuit_open_until = 0.0
         self.last_error: str | None = None
+        self.last_probe_error: str | None = None
         self.circuit_cooldown_seconds = max(
             5.0,
             float(os.getenv("COHERE_ASR_CIRCUIT_SECONDS", "30")),
@@ -1238,8 +1239,9 @@ class CohereArabicClient:
                 # Treating busy as down sent healthy captions to the fallback
                 # 1-3 times per sermon.
                 available = True
-            except Exception:
+            except Exception as exc:
                 available = False
+                self.last_probe_error = f"{type(exc).__name__}: {' '.join(str(exc).split())[:120]}"
         device_check = self._device_check()
         return {
             "available": available and device_check["valid"],
@@ -1254,7 +1256,7 @@ class CohereArabicClient:
             "url": self.base_url,
             "circuit_open": circuit_open,
             "request_busy": request_busy,
-            "last_error": self.last_error if circuit_open else None,
+            "last_error": self.last_error if circuit_open else self.last_probe_error,
             "adaptive_sessions": len(self._adaptive_sessions),
         }
 
@@ -1275,15 +1277,26 @@ class CohereArabicClient:
             return True
         async with self._lifecycle_lock:
             if self._process is None or self._process.returncode is not None:
+                # Keep the sidecar's own output: a crash or watchdog exit
+                # mid-khutbah is otherwise impossible to diagnose.
+                log_path = self.root / "data" / "logs" / "cohere-asr.log"
+                try:
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log = open(log_path, "ab")
+                except OSError:
+                    log = None
                 try:
                     self._process = await asyncio.create_subprocess_exec(
                         str(launcher),
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
+                        stdout=log or asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.STDOUT if log else asyncio.subprocess.DEVNULL,
                     )
                 except OSError:
                     self._process = None
                     return False
+                finally:
+                    if log is not None:
+                        log.close()
         deadline = asyncio.get_running_loop().time() + max(
             5.0,
             float(os.getenv("COHERE_WARMUP_TIMEOUT_SECONDS", "45")),
@@ -1457,6 +1470,11 @@ class CohereArabicClient:
             confidence=None,
             asr_latency_ms=int((time.perf_counter() - started) * 1000),
             verification_audio_complete=evidence["audio_complete"],
+            verification_content_doubt=bool(
+                payload.get("content_doubt")
+                or payload.get("baseline_omission")
+                or payload.get("critical_content_loss")
+            ),
             verification_decoded_windows=evidence["decoded_windows"],
             verification_retried_windows=evidence["retried_windows"],
             verification_decode_ms=round(

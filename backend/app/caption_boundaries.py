@@ -24,6 +24,11 @@ LONG_CAPTION_SECONDS = 10.0
 LONG_CAPTION_WORDS = 18
 OVERLONG_CAPTION_SECONDS = 20.0
 OVERLONG_CAPTION_WORDS = 40
+# A draft this large missed its breaks (natural audio): older breaks become
+# eligible again so the backlog drains caption by caption near the target
+# length instead of growing to 2 minutes.
+BACKLOG_DRAFT_WORDS = 50
+BACKLOG_DRAFT_SECONDS = 30.0
 # Deliberately excluded: الا/إلا ("لا إله | إلا الله" would show "there is no
 # god" alone), ولا/فلا, كما, وهو/وهي and bare اذا, which usually continue the
 # sentence.
@@ -38,12 +43,24 @@ def choose_caption_boundaries(
     text: str, pauses: dict[int, float], times: dict[int, float], *,
     typical_pause: float, quran_prefix_count: int | None = None,
     acoustic_seam: int | None = None, start_seconds: float | None = None,
+    weak_pauses: set[int] | frozenset[int] = frozenset(),
 ) -> list[TokenBoundaryReconciliation]:
+    """Rank commit-ready caption boundaries.
+
+    ``weak_pauses`` are pauses known only from gaps between word timestamps.
+    They may cut a long draft (rooms where the VAD never hears silence) but
+    never create a short caption: short Cohere windows on fast du'a were
+    measurably less accurate (dev on-air WER 4.9% -> 5.5%).
+    """
     words = text.split()
     total = len(words)
     if total < 4:
         return []
     seams = {max(2, total - 4), *[index for index in pauses if index >= max(2, total - 28)]}
+    draft_seconds = (max(times.values()) - start_seconds) if start_seconds is not None and times else 0.0
+    backlog = total >= BACKLOG_DRAFT_WORDS or draft_seconds >= BACKLOG_DRAFT_SECONDS
+    if backlog:
+        seams.add(min(total - 2, 16))  # scan the oldest words too
     if quran_prefix_count is not None:
         seams.add(quran_prefix_count)
     candidates: dict[int, TokenBoundaryReconciliation] = {}
@@ -88,7 +105,9 @@ def choose_caption_boundaries(
         overlong = left >= OVERLONG_CAPTION_WORDS or (
             left_seconds is not None and left_seconds >= OVERLONG_CAPTION_SECONDS
         )
-        meaningful = (explicit or left in pauses or starts_new_discourse(candidate.right_text)
+        measured_pause = left in pauses and left not in weak_pauses
+        meaningful = (explicit or measured_pause or (left in pauses and long_draft)
+                      or starts_new_discourse(candidate.right_text)
                       or clause_opener or overlong)
         if not meaningful:
             reject(left, "not_meaningful")
@@ -98,8 +117,8 @@ def choose_caption_boundaries(
         # paragraphs. A complete clause followed by a real breath may close a
         # caption from six words on; without such a pause the 12-word floor
         # still keeps fragments off screen.
-        pause = pauses.get(left, 0.0)
-        clause_with_breath = (
+        pause = pauses.get(left, 0.0) if measured_pause or long_draft else 0.0
+        clause_with_breath = measured_pause and (
             left >= SHORT_CAPTION_MIN_WORDS
             and (left_seconds is None or left_seconds >= SHORT_CAPTION_MIN_SECONDS)
             and pause >= max(0.35, typical_pause)
@@ -112,7 +131,8 @@ def choose_caption_boundaries(
         # A longer draft must retain a useful body, not rediscover an old tiny
         # prefix. Late checkpoints may expose several right-context words at once.
         if (right > (12 if total > 28 else 6) and not ayah
-                and not (left == acoustic_seam and left in pauses)):
+                and not (left == acoustic_seam and left in pauses)
+                and not (backlog and left >= 10)):
             reject(left, f"right_too_long:{right}")
             continue
         # Right-hand words confirm that speech resumed with a new thought,
@@ -159,6 +179,6 @@ def choose_caption_boundaries(
         return -abs(c.split_index - TARGET_CAPTION_WORDS)
 
     eligible.sort(key=lambda c: (
-        round(c.score / 0.06), c.split_index if total > 28 else closeness(c)
+        round(c.score / 0.06), closeness(c) if backlog or total <= 28 else c.split_index
     ), reverse=True)
     return eligible

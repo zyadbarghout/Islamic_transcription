@@ -172,7 +172,9 @@ async def transcribe(
         )
         watchdog = threading.Timer(
             min(45.0, max(8.0, requested_deadline)),
-            lambda: os._exit(70),
+            lambda: (print(f"watchdog: decode of {audio_seconds:.1f} s audio exceeded "
+                           f"{min(45.0, max(8.0, requested_deadline)):.1f} s; exiting", flush=True),
+                     os._exit(70)),
         )
         watchdog.daemon = True
         watchdog.start()

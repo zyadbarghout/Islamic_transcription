@@ -119,6 +119,56 @@ def trim_previous_verification_overlap(
     return trimmed or candidate_text.strip()
 
 
+def comparable_live_text(live_text: str, verifier_text: str) -> str:
+    """The live text as the speaker said it, for comparison only.
+
+    Nemotron repeats phrases at stream seams ("أما بعد ما بعد") and splits
+    words so that a spurious "ما" appears ("زاحم" -> "زاح ما", "أيما" ->
+    "أي ما"). Judged against that, a correct Cohere result looked like it
+    dropped words and a negation, and the caption was held (on real khutbahs
+    these were about half of all "verification incomplete" holds). This drops
+    immediately repeated 1-6 word runs and a "ما" whose join with a neighbour
+    is a word the verifier has. The displayed text is never changed here.
+    """
+
+    words = live_text.split()
+    keys = [normalize_arabic(word) for word in words]
+    kept: list[int] = []
+    index = 0
+    while index < len(words):
+        for size in range(6, 0, -1):
+            previous = [keys[i] for i in kept[-size:]] if len(kept) >= size else None
+            current = keys[index:index + size]
+            # A seam repeat may restart mid-word: "أما بعد ما بعد".
+            if previous and len(current) == size and (
+                previous == current
+                or (size >= 2 and previous[1:] == current[1:] and len(current[0]) >= 2
+                    and previous[0] != current[0] and previous[0].endswith(current[0]))
+            ):
+                index += size
+                break
+        else:
+            kept.append(index)
+            index += 1
+    verifier_keys = normalize_arabic(verifier_text).split()
+    result = []
+    for position, index in enumerate(kept):
+        if keys[index] == "ما":
+            joins = []
+            if position > 0:
+                joins.append(keys[kept[position - 1]] + "ما")
+            if position + 1 < len(kept):
+                joins.append("ما" + keys[kept[position + 1]])
+            if any(
+                SequenceMatcher(None, joined, key, autojunk=False).ratio() >= 0.8
+                for joined in joins
+                for key in verifier_keys
+            ):
+                continue
+        result.append(words[index])
+    return " ".join(result)
+
+
 @dataclass(frozen=True)
 class VerificationDecision:
     invoke: bool
@@ -294,7 +344,38 @@ class AsrSelectionPolicy:
         nemo_sacred_score: float = 0.0,
         cohere_sacred_score: float = 0.0,
     ) -> CandidateDecision:
-        nemo_tokens = normalize_arabic(segment.arabic_text).split()
+        """Pick the verified text; hold material disagreement for review.
+
+        Comparing against the live text with its stutters and split-word
+        "ما" removed lets a correct Cohere result win. That cleaned view may
+        only ever help Cohere: when Cohere still loses, the decision is taken
+        on the raw live text, which is what would be shown. (Deciding on the
+        cleaned view let stuttered live captions pass the disagreement check
+        and reach the audience: dev on-air WER 4.6% -> 5.6%.)
+        """
+
+        scores = dict(
+            risk_score=risk_score,
+            nemo_sacred_score=nemo_sacred_score,
+            cohere_sacred_score=cohere_sacred_score,
+        )
+        cleaned = comparable_live_text(segment.arabic_text, cohere_text)
+        if cleaned != segment.arabic_text:
+            decision = self._choose(cleaned, cohere_text, **scores)
+            if decision.use_cohere:
+                return decision
+        return self._choose(segment.arabic_text, cohere_text, **scores)
+
+    def _choose(
+        self,
+        live_text: str,
+        cohere_text: str,
+        *,
+        risk_score: float,
+        nemo_sacred_score: float,
+        cohere_sacred_score: float,
+    ) -> CandidateDecision:
+        nemo_tokens = normalize_arabic(live_text).split()
         cohere_tokens = normalize_arabic(cohere_text).split()
         if not nemo_tokens or not cohere_tokens:
             return CandidateDecision(False, -10.0, 0.0, False, "empty_candidate")
@@ -343,11 +424,11 @@ class AsrSelectionPolicy:
         # Cohere occasionally answers in Latin transliteration ("Al Marfori
         # Dikruhu ...") for a whole caption. That is never a usable Arabic
         # final, however similar it sounds; keep the live text.
-        wrong_script = bool(_LATIN.search(cohere_text) and not _LATIN.search(segment.arabic_text))
+        wrong_script = bool(_LATIN.search(cohere_text) and not _LATIN.search(live_text))
         if wrong_script:
             reasons.append("cohere_wrong_script")
 
-        nemo_negations, nemo_digits = self._critical_tokens(segment.arabic_text)
+        nemo_negations, nemo_digits = self._critical_tokens(live_text)
         cohere_negations, cohere_digits = self._critical_tokens(cohere_text)
         critical_loss = False
         if not nemo_negations.issubset(cohere_negations):

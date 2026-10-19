@@ -495,6 +495,8 @@ class LivePipeline:
         self._early_translation_tasks: dict[tuple[UUID, int], asyncio.Task] = {}
         # Per session: uncertainty reason -> (start, end) of the audio it came from.
         self._draft_reason_scope: dict[UUID, dict[str, tuple[float, float]]] = {}
+        # Pause indices known only from word timestamps (no measured silence).
+        self._weak_pause_indices: dict[UUID, set[int]] = {}
         self._verification_offline_sessions: set[UUID] = set()
         self._verification_warm_attempted_at: dict[UUID, float] = {}
         self._speculative_translation_stats: dict[str, int] = {"reused": 0, "discarded": 0}
@@ -1524,6 +1526,7 @@ class LivePipeline:
                 quran_prefix_count=len(quran[0].split()) if quran else None,
                 acoustic_seam=acoustic_seam if acoustic_checkpoint else None,
                 start_seconds=projection.start_seconds,
+                weak_pauses=self._weak_pause_indices.get(session_id, set()),
             )
             if ranked:
                 # Only actual indexed quotation spans protect a boundary. A
@@ -2726,6 +2729,7 @@ class LivePipeline:
         self._verification_offline_sessions.discard(session_id)
         self._verification_warm_attempted_at.pop(session_id, None)
         self._draft_reason_scope.pop(session_id, None)
+        self._weak_pause_indices.pop(session_id, None)
         for segment_id in [
             key for key in (*self._attention, *self._attention_paused_seconds, *self._paused_countdowns)
         ]:
@@ -4244,10 +4248,15 @@ class LivePipeline:
         # caption rules could accept. A gap between two decoded words is
         # pause evidence that does not depend on the room.
         gaps = []
+        weak: set[int] = set()
+        # Only where the VAD measured no pause at all in this draft: where it
+        # does, word gaps shifted otherwise good breaks (dev on-air WER rose
+        # 4.9% -> 5.5%).
+        use_word_gaps = not pauses
         for index in range(1, len(timeline)):
             gap = timeline[index].start_seconds - timeline[index - 1].end_seconds
             gaps.append(round(gap, 2))
-            if gap < TOKEN_PAUSE_MIN_SECONDS:
+            if not use_word_gaps or gap < TOKEN_PAUSE_MIN_SECONDS:
                 continue
             caption_index = self._caption_boundary_for_timeline_index(index, mapping)
             if caption_index is None or caption_index <= 0 or caption_index >= len(words):
@@ -4255,6 +4264,8 @@ class LivePipeline:
             if caption_index not in pauses:
                 pauses[caption_index] = gap
                 boundary_times[caption_index] = timeline[index - 1].end_seconds
+                weak.add(caption_index)
+        self._weak_pause_indices[session_id] = weak
         debug_path = os.getenv("CAPTION_BOUNDARY_DEBUG")
         if debug_path:
             with open(debug_path + ".gaps", "a", encoding="utf-8") as handle:
@@ -6167,9 +6178,14 @@ class LivePipeline:
                 cohere_sacred_score=cohere_sacred_score,
             )
             disagreement = selection.hold
-            reasons = list(segment.asr_uncertainty_reasons)
-            if disagreement:
-                reasons.append("asr_engine_disagreement")
+            # Cohere covered the audio but lacked content the live text had.
+            # That is often only live stutter, so Cohere may still win; if it
+            # does not, nothing verified this caption and it stays held.
+            doubtful = bool(cohere.verification_content_doubt and not selection.use_cohere)
+            held_reasons = [
+                *(["asr_engine_disagreement"] if disagreement else []),
+                *(["asr_verification_incomplete"] if doubtful else []),
+            ]
             candidates = [
                 candidate.model_copy(
                     update={
@@ -6212,9 +6228,7 @@ class LivePipeline:
                     cohere.provider if selection.use_cohere else segment.asr_provider
                 ),
                 asr_candidates=candidates,
-                asr_uncertainty_reasons=(
-                    ["asr_engine_disagreement"] if disagreement else []
-                ),
+                asr_uncertainty_reasons=held_reasons,
                 review_reasons=list(
                     dict.fromkeys(
                         [
@@ -6223,13 +6237,13 @@ class LivePipeline:
                                 for reason in self.store.segment(segment.id).review_reasons
                                 if not reason.startswith("asr_")
                             ],
-                            *(["asr_engine_disagreement"] if disagreement else []),
+                            *held_reasons,
                         ]
                     )
                 ),
                 verification_status=(
                     "review_required"
-                    if disagreement
+                    if held_reasons
                     else "replaced"
                     if selection.use_cohere
                     else "confirmed"
@@ -6466,6 +6480,11 @@ class LivePipeline:
         self._verification_warm_attempted_at[session_id] = now
 
         async def warm() -> None:
+            # Only for a session still running: warming registers the session
+            # with Cohere, and an ended one would keep it loaded (or restart it
+            # under the next session).
+            if session_id not in self._verification_offline_sessions:
+                return
             try:
                 await self.adaptive_finalizer.warm_for_session(str(session_id))
             except Exception:

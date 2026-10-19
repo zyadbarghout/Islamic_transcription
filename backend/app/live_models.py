@@ -493,6 +493,9 @@ class EngineHypothesis(BaseModel):
     checkpoint_verification: TranscriptVerificationStatus | None = None
     checkpoint_id: str | None = None
     verification_audio_complete: bool | None = None
+    # The verifier covered the audio but its words lack content the live text
+    # had (possibly only live stutter). Usable only if it wins the comparison.
+    verification_content_doubt: bool = False
     verification_decoded_windows: int = Field(default=0, ge=0)
     verification_retried_windows: int = Field(default=0, ge=0)
     verification_queue_wait_ms: int | None = Field(default=None, ge=0)
