@@ -308,10 +308,13 @@ class AsrSelectionPolicy:
     ) -> bool:
         """Keep verification overlap from stealing the next unit's opening.
 
-        The verifier deliberately receives a small audio overlap.  It may
-        therefore decode a neighboring syllable as a new opening word.  Minor
-        morphological corrections such as ``احمدهم`` -> ``احمده`` remain
-        valid, while unrelated openings such as ``حتى`` -> ``واداه`` do not.
+        The verifier receives a small audio overlap, so it may start with a
+        word from the previous caption, or merge words across the cut
+        (``حتى أتاه`` -> ``وأداه``), or open on an unrelated word. Those stay a
+        conflict. Live-only leading words are different: Nemotron repeating
+        the previous caption's tail, which Cohere correctly leaves out. On
+        natural Mecca audio, rejecting those kept Nemotron's text with 155
+        errors where Cohere's had 51 (dev split: 27 vs 7).
         """
 
         if not nemo_tokens or not cohere_tokens:
@@ -328,11 +331,12 @@ class AsrSelectionPolicy:
             >= 0.82
         ):
             return True
+        tag, i1, i2, j1, j2 = SequenceMatcher(None, nemo_tokens, cohere_tokens, autojunk=False).get_opcodes()[0]
+        if tag == "delete":
+            return True
         # A specialist can recover one short word immediately before the
-        # streaming hypothesis (for example ``قبل أن تُشغلوا`` versus
-        # ``أن تُشغلوا``). This is a useful opening correction, not ownership
-        # theft, provided Nemotron's anchor appears within the first two
-        # recovered words.
+        # streaming hypothesis (``قبل أن تُشغلوا`` versus ``أن تُشغلوا``),
+        # provided Nemotron's anchor appears within the first two words.
         return nemo_tokens[0] in cohere_tokens[1:3]
 
     def choose_candidate(

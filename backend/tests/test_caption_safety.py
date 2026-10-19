@@ -370,3 +370,18 @@ def test_engine_disagreement_is_released_only_when_both_readings_translate_alike
     assert agree("اللهم انصر الإسلام والمسلمين وأذل الشرك والمشركين", "اللهم انصر الاسلام والمسلمين واذل الشرك والمشركين")
     assert not agree("ما كان الله ليعذبهم وأنت فيهم", "كان الله ليعذبهم وأنت فيهم")  # negation differs
     assert not agree("فعسى أن تكرهوا شيئا", "فعصى أن تكرهوا شيئا")  # meaning differs
+
+
+def test_cohere_wins_when_nemotron_repeats_the_previous_captions_tail():
+    from uuid import uuid4
+    from app.asr_selection import AsrSelectionPolicy
+    from app.live_models import LiveSegment
+
+    segment = LiveSegment(
+        session_id=uuid4(), arabic_text="عليه وسلم أما بعد فاتقوا الله عباد الله حق التقوى",
+        asr_provider="nemotron", start_seconds=0, end_seconds=6,
+    )
+    decision = AsrSelectionPolicy().choose_candidate(
+        segment, "أما بعد فاتقوا الله عباد الله حق التقوى", risk_score=0.5,
+    )
+    assert decision.use_cohere and "owned_opening" not in decision.reason
