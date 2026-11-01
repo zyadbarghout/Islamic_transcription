@@ -582,7 +582,7 @@ async def create_voice(
     status_code=204,
     dependencies=[Depends(live_auth.require_admin)],
 )
-def delete_voice(voice_id: str = Path(pattern=VOICE_ID_PATTERN)) -> FastAPIResponse:
+async def delete_voice(voice_id: str = Path(pattern=VOICE_ID_PATTERN)) -> FastAPIResponse:
     if any(
         session.speech_voice_id == voice_id and session.status != "ended"
         for session in live_runtime.store.sessions()
@@ -592,6 +592,7 @@ def delete_voice(voice_id: str = Path(pattern=VOICE_ID_PATTERN)) -> FastAPIRespo
         voice_profiles.delete(voice_id)
     except KeyError as exc:
         raise HTTPException(404, "Voice profile not found") from exc
+    await live_runtime.tts.forget_voice(voice_id)
     live_runtime.store.audit(None, "voice_profile.deleted", "moderator", {"voice_id": voice_id})
     return FastAPIResponse(status_code=204)
 

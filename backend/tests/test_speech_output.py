@@ -66,6 +66,9 @@ class FakeTts:
     async def register_voice(self, voice_id, wav):
         self.voices.append(voice_id)
 
+    async def forget_voice(self, voice_id):
+        self.voices = [voice for voice in self.voices if voice != voice_id]
+
     async def status(self):
         return {"available": True, "server_available": True, "configured": True}
 
@@ -548,3 +551,45 @@ def test_ending_session_finishes_published_speech_then_closes_streams(tmp_path):
     assert tts.calls == [("en", "The last words.", None)]
     assert len(chunks) * speech_output.TICK_SECONDS >= 1.0  # the speech was played out
     assert not active and not tts.sessions
+
+
+class RestartingTts(FakeTts):
+    """The real sidecar keeps cloned voices in memory: a restart forgets them."""
+
+    async def speak(self, text, language, voice_id=None, speed=1.0):
+        if voice_id is not None and voice_id not in self.voices:
+            self.calls.append((language, text, voice_id))
+            raise RuntimeError("404 Unknown voice")
+        async for chunk in super().speak(text, language, voice_id, speed):
+            yield chunk
+
+
+def test_sidecar_restart_reregisters_the_cloned_voice(tmp_path):
+    async def scenario():
+        runtime = make_runtime(tmp_path)
+        tts = RestartingTts()
+        voices = VoiceProfileStore(tmp_path / "voices")
+        from app.voice_profiles import VoiceConsent
+
+        profile = voices.create(VoiceConsent(**{**CONSENT, "consent_accepted": True}), wav_bytes(20))
+        speech = SpeechOutputs(runtime, tts, voices)
+        session = create(runtime.store, spoken_locales=["en"], speech_voice_id=profile.id)
+        speech.reconcile(session)
+        state = speech._sessions[session.id]
+        await asyncio.wait_for(state.ready.wait(), 1)
+        state.locales["en"].scheduler.retry_delay_seconds = 0.01
+        tts.voices.clear()  # the sidecar restarted
+        runtime.broker.publish(session.id, "caption.published",
+                               {"output": output(1, "Said in the imam's voice.")}, audience_visible=True)
+        for _ in range(200):
+            if speech.status(session.id)["locales"]["en"]["spoken_cues"]:
+                break
+            await asyncio.sleep(0.01)
+        status = speech.status(session.id)["locales"]["en"]
+        await speech.stop(session.id)
+        return profile.id, tts.calls, tts.voices, status
+
+    voice_id, calls, registered, status = asyncio.run(scenario())
+    assert calls == [("en", "Said in the imam's voice.", voice_id)] * 2
+    assert registered == [voice_id]
+    assert status["spoken_cues"] == 1

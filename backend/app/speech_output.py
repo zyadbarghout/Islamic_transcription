@@ -546,12 +546,17 @@ class SpeechOutputs:
             locale, self.tts, broadcaster,
             voice_id=state.voice_id if state.voice == "cloned" else None,
             on_incident=incident, on_recovered=recovered,
-            recover=lambda: self.tts.warm_for_session(str(session_id)),
+            recover=lambda: self._recover(state),
             ready=state.ready,
         )
         state.locales[locale] = _LocaleSpeech(scheduler, broadcaster)
         broadcaster.start()
         scheduler.start()
+
+    async def _recover(self, state: _SessionSpeech) -> None:
+        """Restart a stopped sidecar; it keeps cloned voices in memory only."""
+        if await self.tts.warm_for_session(str(state.session_id)) and state.voice == "cloned":
+            await self.tts.register_voice(state.voice_id, self.voices.reference_wav(state.voice_id))
 
     async def _warm(self, state: _SessionSpeech) -> None:
         session_id = str(state.session_id)

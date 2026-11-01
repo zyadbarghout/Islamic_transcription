@@ -1754,6 +1754,14 @@ class LocalTtsClient:
             )
             response.raise_for_status()
 
+    async def forget_voice(self, voice_id: str) -> None:
+        """Drop a deleted profile from a running sidecar; nothing to do if it is stopped."""
+        try:
+            async with httpx.AsyncClient(timeout=2) as client:
+                await client.delete(f"{self.base_url}/v1/voices/{voice_id}")
+        except httpx.HTTPError:
+            pass
+
     async def speak(
         self,
         text: str,
