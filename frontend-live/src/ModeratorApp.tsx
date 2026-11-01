@@ -16,6 +16,7 @@ import {
 import QRCode from "qrcode";
 import { api, connectEvents, type EventConnection } from "./api";
 import { OutputsPanel } from "./OutputsPanel";
+import { VoiceProfilesDrawer } from "./VoiceProfiles";
 import { upsertOutput } from "./captionOutputState";
 import {
   CaptureInUseError,
@@ -69,8 +70,10 @@ import type {
   MediaSourceInfo,
   Readiness,
   ReviewPolicy,
+  SpeechStatus,
   TargetLocale,
   TranslationEngine,
+  VoiceProfile,
 } from "./types";
 
 interface PipelineIssue {
@@ -90,6 +93,8 @@ interface SetupState {
   review_policy: ReviewPolicy;
   auto_publish_delay_seconds: number;
   target_locales: TargetLocale[];
+  spoken_locales: TargetLocale[];
+  speech_voice_id: string;
   phrase_hints: string;
   capture_source: CaptureSource;
   video_url: string;
@@ -133,6 +138,9 @@ const baseSetup: SetupState = {
   review_policy: "fast_safe_auto",
   auto_publish_delay_seconds: 0,
   target_locales: ["en", "de"],
+  // Spoken translation is off unless chosen under Advanced.
+  spoken_locales: [],
+  speech_voice_id: "",
   phrase_hints: "",
   capture_source: "device",
   video_url: "",
@@ -410,6 +418,9 @@ export function ModeratorApp() {
   const [activeView, setActiveView] = useState<StudioView>("studio");
   const [advancedEnabled, setAdvancedEnabled] = useState(false);
   const [audienceDrawerOpen, setAudienceDrawerOpen] = useState(false);
+  const [voiceDrawerOpen, setVoiceDrawerOpen] = useState(false);
+  const [voiceProfiles, setVoiceProfiles] = useState<VoiceProfile[]>([]);
+  const [speechStatus, setSpeechStatus] = useState<SpeechStatus | null>(null);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
   const reviewerChoseTab = useRef(false);
   const [moderatorRevisions, setModeratorRevisions] = useState<
@@ -1232,6 +1243,10 @@ export function ModeratorApp() {
           source_locale: "ar-SA",
           target_locale: setup.target_locales[0],
           target_locales: setup.target_locales,
+          spoken_locales: setup.spoken_locales.filter((locale) =>
+            setup.target_locales.includes(locale),
+          ),
+          speech_voice_id: setup.speech_voice_id || null,
           input_profile: setup.input_profile,
           review_policy: setup.review_policy,
           auto_publish_delay_seconds: setup.auto_publish_delay_seconds,
@@ -1739,6 +1754,48 @@ export function ModeratorApp() {
       setError(caught instanceof Error ? caught.message : "Could not delete session");
     } finally {
       setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!advancedEnabled || !authenticated) return;
+    void api<VoiceProfile[]>("/api/v2/voices")
+      .then(setVoiceProfiles)
+      .catch(() => undefined);
+  }, [advancedEnabled, authenticated]);
+
+  useEffect(() => {
+    if (!session || session.status === "ended" || !advancedEnabled) {
+      setSpeechStatus(null);
+      return;
+    }
+    let cancelled = false;
+    const poll = () =>
+      api<SpeechStatus>(`/api/v2/sessions/${session.id}/speech`)
+        .then((status) => {
+          if (!cancelled) setSpeechStatus(status);
+        })
+        .catch(() => undefined);
+    void poll();
+    const timer = window.setInterval(poll, 2_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [session?.id, session?.status, advancedEnabled]);
+
+  async function updateSpokenLocales(spoken_locales: TargetLocale[]) {
+    if (!session) return;
+    try {
+      const updated = await api<LiveSession>(
+        `/api/v2/sessions/${session.id}/publication`,
+        { method: "PATCH", body: JSON.stringify({ spoken_locales }) },
+      );
+      setSession((current) =>
+        current ? { ...updated, audience_token: current.audience_token } : updated,
+      );
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
     }
   }
 
@@ -2328,6 +2385,59 @@ export function ModeratorApp() {
                         {t("Used for review suggestions only; never inserted into speech.")}
                       </small>
                     </label>
+                    <fieldset className="target-language-field spoken-translation-field span-2">
+                      <legend>{t("Spoken translation")}</legend>
+                      <div>
+                        {setup.target_locales.map((locale) => {
+                          const checked = setup.spoken_locales.includes(locale);
+                          return (
+                            <label key={locale}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setSetup({
+                                    ...setup,
+                                    spoken_locales: checked
+                                      ? setup.spoken_locales.filter((value) => value !== locale)
+                                      : [...setup.spoken_locales, locale],
+                                  })
+                                }
+                              />
+                              <span>{locale === "en" ? t("Speak English") : t("Speak German")}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                      <div className="spoken-voice-row">
+                        <select
+                          aria-label={t("Voice")}
+                          value={setup.speech_voice_id}
+                          onChange={(event) =>
+                            setSetup({ ...setup, speech_voice_id: event.target.value })
+                          }
+                        >
+                          <option value="">{t("Neutral AI voice")}</option>
+                          {voiceProfiles.map((profile) => (
+                            <option key={profile.id} value={profile.id}>
+                              {t("{{name}} (consented)", { name: profile.consent.speaker_name })}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          className="button button--quiet"
+                          onClick={() => setVoiceDrawerOpen(true)}
+                          type="button"
+                        >
+                          {t("Voice profiles")}
+                        </button>
+                      </div>
+                      <small>
+                        {readiness?.tts && !readiness.tts.configured && !readiness.tts.available
+                          ? t("The voice engine is not installed on this computer; captions run without speech.")
+                          : t("Phones can listen to the published translation. Speech follows the captions and never delays them.")}
+                      </small>
+                    </fieldset>
                   </div>
                   <div className="advanced-default-actions">
                     <button
@@ -2796,12 +2906,71 @@ export function ModeratorApp() {
                       <span>{t("Hadith")}<b>{(readiness?.references.local_database?.hadiths ?? 0).toLocaleString(uiLanguage)}</b></span>
                     </div>
                   </div>
+                  <div className="speech-card">
+                    <strong>{t("Spoken translation")}</strong>
+                    <p>
+                      {speechStatus?.voice === "cloned"
+                        ? t("Consented speaker voice")
+                        : t("Neutral AI voice")}
+                      {speechStatus && !speechStatus.tts.available && ` · ${t("voice engine not ready")}`}
+                    </p>
+                    {session.target_locales.map((locale) => {
+                      const spoken = session.spoken_locales?.includes(locale) ?? false;
+                      const live = speechStatus?.locales?.[locale];
+                      return (
+                        <div className="speech-card__row" key={locale}>
+                          <span>{locale === "en" ? t("English") : t("German")}</span>
+                          <small>
+                            {!spoken
+                              ? t("Muted")
+                              : live
+                                ? live.paused
+                                  ? t("Paused · voice engine not responding")
+                                  : t("{{seconds}} s behind · {{tempo}}× · {{listeners}} listening", {
+                                      seconds: live.backlog_seconds.toFixed(1),
+                                      tempo: live.tempo.toFixed(2),
+                                      listeners: live.listeners,
+                                    })
+                                : t("Starting")}
+                          </small>
+                          <button
+                            aria-pressed={spoken}
+                            className="button button--quiet"
+                            disabled={session.status === "ending"}
+                            onClick={() =>
+                              void updateSpokenLocales(
+                                spoken
+                                  ? (session.spoken_locales ?? []).filter((value) => value !== locale)
+                                  : [...(session.spoken_locales ?? []), locale],
+                              )
+                            }
+                            type="button"
+                          >
+                            {spoken ? t("Mute") : t("Speak")}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </section>
             )}
           </>
         )}
       </main>
+
+      {voiceDrawerOpen && (
+        <VoiceProfilesDrawer
+          deviceId={deviceId}
+          onChanged={(profiles) => {
+            setVoiceProfiles(profiles);
+            if (!profiles.some((profile) => profile.id === setup.speech_voice_id)) {
+              setSetup((current) => ({ ...current, speech_voice_id: "" }));
+            }
+          }}
+          onClose={() => setVoiceDrawerOpen(false)}
+        />
+      )}
 
       {audienceDrawerOpen && (
         <StudioDrawer

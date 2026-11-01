@@ -3,6 +3,7 @@ import { connectEvents } from "./api";
 import { outputCues, upsertOutput } from "./captionOutputState";
 import { buildAudienceCues } from "./audienceCues";
 import { LanguageSwitcher, useI18n } from "./i18n";
+import { SpeechListen } from "./SpeechListen";
 import { TypedCaption } from "./SacredText";
 import { Icon } from "./StudioShell";
 import type {
@@ -181,8 +182,11 @@ export function AudienceApp() {
         );
       } else if (event.type === "session.ended") {
         setNotice("This live session has ended.");
+        setSession((current) => (current ? { ...current, status: "ended" } : current));
       } else if (event.type === "session.output_settings_changed") {
         setNotice(event.payload.session?.output_paused ? "Output paused" : "");
+        const changed = event.payload.session;
+        if (changed) setSession((current) => (current ? { ...current, ...changed } : current));
       }
       if (event.payload.segment) {
         setSegments((current) => upsert(current, event.payload.segment!));
@@ -461,6 +465,16 @@ export function AudienceApp() {
       </header>
 
       {notice && <div className="audience-notice" role="status">{t(notice)}</div>}
+
+      {session && sessionId && token && session.spoken_locales?.includes(language) && (
+        <SpeechListen
+          ended={session.status === "ended"}
+          locale={language}
+          sessionId={sessionId}
+          title={session.title}
+          token={token}
+        />
+      )}
 
       <div className="audience-playback-status">
         {playbackQueue.length > 0 && (

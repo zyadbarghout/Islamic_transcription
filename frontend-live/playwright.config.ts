@@ -11,13 +11,22 @@ export default defineConfig({
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
   },
-  webServer: {
-    command:
-      "npm run build && env PYTHONPATH=../backend LIVE_DB_PATH=../data/playwright-live.sqlite VENUE_LAN_URL=http://127.0.0.1:8781 DEEPL_API_KEY= ../.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8781",
-    url: "http://127.0.0.1:8781/api/v2/health/live",
-    timeout: 120_000,
-    reuseExistingServer: false,
-  },
+  webServer: [
+    {
+      // Stand-in for the local TTS sidecar (spoken translation).
+      command: "../.venv/bin/python tests/fake_tts_server.py 50064",
+      url: "http://127.0.0.1:50064/health",
+      timeout: 30_000,
+      reuseExistingServer: false,
+    },
+    {
+      command:
+        "npm run build && env PYTHONPATH=../backend LIVE_DB_PATH=../data/playwright-live.sqlite VENUE_LAN_URL=http://127.0.0.1:8781 DEEPL_API_KEY= TTS_URL=http://127.0.0.1:50064 VOICE_PROFILES_DIR=../data/playwright-voices ../.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8781",
+      url: "http://127.0.0.1:8781/api/v2/health/live",
+      timeout: 120_000,
+      reuseExistingServer: false,
+    },
+  ],
   projects: [
     {
       name: "desktop-chrome",
