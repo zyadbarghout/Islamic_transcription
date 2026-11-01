@@ -10814,7 +10814,21 @@ class LiveRuntime:
         ):
             warnings.append("No translation engine is available")
         memory = await run_in_threadpool(memory_status)
-        if memory is not None:
+        if memory is not None and "gpu_free_gb" in memory:
+            # CUDA machine: the models sit in GPU memory. Cohere needs ~4.5 GB
+            # of it if it is not loaded yet.
+            gpu_needed = 0.5 if cohere_asr.get("server_available") else 4.5
+            if memory["gpu_free_gb"] < gpu_needed:
+                warnings.append(
+                    f"Only {memory['gpu_free_gb']:.1f} GB of graphics memory is free: close games "
+                    "and other GPU apps before the khutbah, or the accuracy check cannot load"
+                )
+            if memory["available_gb"] < 2.0:
+                warnings.append(
+                    f"Only {memory['available_gb']:.1f} GB of memory is free: close other apps "
+                    "before the khutbah, or speech recognition may stall"
+                )
+        elif memory is not None:
             # Room for the Cohere check (~4.5 GB) if it is not loaded yet.
             needed = 1.5 if cohere_asr.get("server_available") else 6.0
             if memory["available_gb"] < needed:
@@ -10824,7 +10838,7 @@ class LiveRuntime:
                 )
             elif memory["swap_used_gb"] >= 2.0:
                 warnings.append(
-                    f"The Mac has {memory['swap_used_gb']:.1f} GB swapped out: close other apps "
+                    f"This computer has {memory['swap_used_gb']:.1f} GB swapped out: close other apps "
                     "or restart it before the khutbah, or speech recognition may stall"
                 )
         usage_method = getattr(self.translations, "deepl_usage", None)
