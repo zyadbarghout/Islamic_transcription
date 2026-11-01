@@ -55,13 +55,6 @@ from .live_service import CaptureConflict, live_runtime, venue_tls_ca_path
 from .live_store import RevisionConflict
 from .media_sources import MediaSourceInfo, MediaSourceRequest, media_sources
 from .live_providers import LocalTtsClient
-from .voice_profiles import (
-    MAX_SAMPLE_BYTES,
-    VOICE_ID_PATTERN,
-    VoiceConsent,
-    VoiceProfile,
-    voice_profiles,
-)
 
 
 router = APIRouter(prefix="/api/v2", tags=["live-v2"])
@@ -383,11 +376,6 @@ def _check_spoken_language_count(locales: list[str]) -> None:
 )
 async def create_session(body: LiveSessionCreate) -> LiveSession:
     _check_spoken_language_count(body.spoken_locales)
-    if body.speech_voice_id is not None:
-        try:
-            voice_profiles.get(body.speech_voice_id)
-        except KeyError as exc:
-            raise HTTPException(422, "The chosen voice profile no longer exists") from exc
     selected_asr, selected_translation = await live_runtime.select_engines(body)
     if "unavailable" in {selected_asr, selected_translation}:
         failures = await live_runtime.selection_failures(body)
@@ -516,46 +504,6 @@ async def speech_status(session_id: UUID) -> dict:
     }
 
 
-class LiveVoiceCaptureRequest(BaseModel):
-    speaker_name: str = ""
-    recorded_by: str = ""
-    consent_text: str = ""
-    consent_accepted: bool = False
-    intended_use: str = ""
-
-
-@router.post(
-    "/sessions/{session_id}/voice-capture",
-    dependencies=[Depends(live_auth.require_admin)],
-)
-async def start_voice_capture(session_id: UUID, body: LiveVoiceCaptureRequest) -> dict:
-    """Clone the speaker's voice from this session's audio, with his consent."""
-    from datetime import date
-
-    from pydantic import ValidationError
-
-    session = _session_or_404(session_id)
-    if session.status in {"ending", "ended"}:
-        raise HTTPException(409, "This session has ended")
-    try:
-        consent = VoiceConsent(**body.model_dump(), recorded_on=date.today())
-    except ValidationError as exc:
-        raise HTTPException(422, exc.errors(include_url=False, include_context=False)) from exc
-    live_runtime.store.audit(session_id, "voice_capture.started", "moderator", {
-        "speaker_name": consent.speaker_name, "recorded_by": consent.recorded_by,
-    })
-    return live_runtime.voice_capture.start(session_id, consent)
-
-
-@router.delete(
-    "/sessions/{session_id}/voice-capture",
-    dependencies=[Depends(live_auth.require_admin)],
-)
-async def cancel_voice_capture(session_id: UUID) -> dict:
-    _session_or_404(session_id)
-    return live_runtime.voice_capture.cancel(session_id)
-
-
 @router.get("/sessions/{session_id}/audio/{locale}.mp3")
 async def speech_audio(
     session_id: UUID,
@@ -576,77 +524,6 @@ async def speech_audio(
         media_type="audio/mpeg",
         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
-
-
-@router.get(
-    "/voices",
-    response_model=list[VoiceProfile],
-    dependencies=[Depends(live_auth.require_admin)],
-)
-def list_voices() -> list[VoiceProfile]:
-    return voice_profiles.list()
-
-
-@router.post(
-    "/voices",
-    response_model=VoiceProfile,
-    status_code=201,
-    dependencies=[Depends(live_auth.require_admin)],
-)
-async def create_voice(
-    file: UploadFile = File(...),
-    speaker_name: str = Form(""),
-    recorded_by: str = Form(""),
-    recorded_on: str = Form(""),
-    consent_text: str = Form(""),
-    consent_accepted: bool = Form(False),
-    intended_use: str = Form(""),
-) -> VoiceProfile:
-    from pydantic import ValidationError
-
-    try:
-        consent = VoiceConsent(
-            speaker_name=speaker_name,
-            recorded_by=recorded_by,
-            recorded_on=recorded_on,
-            consent_text=consent_text,
-            consent_accepted=consent_accepted,
-            intended_use=intended_use,
-        )
-    except ValidationError as exc:
-        raise HTTPException(422, exc.errors(include_url=False, include_context=False)) from exc
-    data = await file.read(MAX_SAMPLE_BYTES + 1)
-    try:
-        profile = voice_profiles.create(consent, data)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    finally:
-        data = b""
-    live_runtime.store.audit(None, "voice_profile.created", "moderator", {
-        "voice_id": profile.id, "speaker_name": consent.speaker_name,
-        "recorded_by": consent.recorded_by, "intended_use": consent.intended_use,
-    })
-    return profile
-
-
-@router.delete(
-    "/voices/{voice_id}",
-    status_code=204,
-    dependencies=[Depends(live_auth.require_admin)],
-)
-async def delete_voice(voice_id: str = Path(pattern=VOICE_ID_PATTERN)) -> FastAPIResponse:
-    if any(
-        session.speech_voice_id == voice_id and session.status != "ended"
-        for session in live_runtime.store.sessions()
-    ):
-        raise HTTPException(409, "End the session that uses this voice before deleting it")
-    try:
-        voice_profiles.delete(voice_id)
-    except KeyError as exc:
-        raise HTTPException(404, "Voice profile not found") from exc
-    await live_runtime.tts.forget_voice(voice_id)
-    live_runtime.store.audit(None, "voice_profile.deleted", "moderator", {"voice_id": voice_id})
-    return FastAPIResponse(status_code=204)
 
 
 @router.post(

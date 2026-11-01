@@ -25,7 +25,6 @@ from app.speech_output import (
     tempo_for_backlog,
     time_stretch,
 )
-from app.voice_profiles import VoiceProfileStore, voice_profiles
 
 
 def tone(seconds: float) -> bytes:
@@ -306,7 +305,7 @@ def test_published_captions_reach_the_stream_and_mute_stops_it(tmp_path):
     async def scenario():
         runtime = make_runtime(tmp_path)
         tts = FakeTts()
-        speech = SpeechOutputs(runtime, tts, VoiceProfileStore(tmp_path / "voices"))
+        speech = SpeechOutputs(runtime, tts)
         session = create(runtime.store, target_locales=["en", "de"], spoken_locales=["en"])
         listener = speech.listen(session, "en")
         assert speech.listen(session, "de") is None
@@ -350,26 +349,14 @@ def wav_bytes(seconds: float, rate: int = 16_000) -> bytes:
     return buffer.getvalue()
 
 
-CONSENT = {
-    "speaker_name": "Imam Yusuf",
-    "recorded_by": "Masjid moderator",
-    "recorded_on": "2026-10-30",
-    "consent_text": "I agree that my recorded voice is used to speak the translation of my khutbahs.",
-    "consent_accepted": "true",
-    "intended_use": "Spoken English and German translation of Friday khutbahs",
-}
-
-
-def test_cloned_voice_is_registered_before_the_first_word(tmp_path):
+def test_learned_voice_replaces_the_neutral_voice_from_the_next_cue(tmp_path):
     async def scenario():
         runtime = make_runtime(tmp_path)
         tts = FakeTts()
-        voices = VoiceProfileStore(tmp_path / "voices")
-        from app.voice_profiles import VoiceConsent
-
-        profile = voices.create(VoiceConsent(**{**CONSENT, "consent_accepted": True}), wav_bytes(20))
-        speech = SpeechOutputs(runtime, tts, voices)
-        session = create(runtime.store, spoken_locales=["en"], speech_voice_id=profile.id)
+        speech = SpeechOutputs(runtime, tts)
+        captures = []
+        runtime.voice_capture = SimpleNamespace(start=captures.append, forget=lambda session_id: None)
+        session = create(runtime.store, spoken_locales=["en"], speech_voice="speaker", voice_consent=True)
         speech.reconcile(session)
         runtime.broker.publish(session.id, "caption.published",
                                {"output": output(1, "In the name of Allah.")}, audience_visible=True)
@@ -377,55 +364,39 @@ def test_cloned_voice_is_registered_before_the_first_word(tmp_path):
             if tts.calls:
                 break
             await asyncio.sleep(0.02)
-        result = (tts.calls, tts.voices, speech.status(session.id)["voice"])
+        await speech.use_live_voice(session.id, wav_bytes(12))
+        runtime.broker.publish(session.id, "caption.published",
+                               {"output": output(2, "Praise be to Allah.")}, audience_visible=True)
+        for _ in range(100):
+            if len(tts.calls) > 1:
+                break
+            await asyncio.sleep(0.02)
+        result = (list(tts.calls), list(tts.voices), speech.status(session.id)["voice"], captures)
         await speech.stop(session.id)
-        return profile.id, result
+        await asyncio.sleep(0)
+        return session.id, result, tts.voices
 
-    voice_id, (calls, registered, voice) = asyncio.run(scenario())
-    assert registered == [voice_id]
-    assert calls == [("en", "In the name of Allah.", voice_id)]
-    assert voice == "cloned"
-
-
-def test_voice_profile_without_consent_is_rejected(tmp_path, monkeypatch):
-    monkeypatch.setattr(voice_profiles, "root", tmp_path / "voices")
-    client = TestClient(app)
-    sample = {"file": ("sample.wav", wav_bytes(20), "audio/wav")}
-
-    missing = client.post("/api/v2/voices", files=sample, data={"speaker_name": "Imam Yusuf"})
-    assert missing.status_code == 422
-    declined = client.post("/api/v2/voices", files=sample, data={**CONSENT, "consent_accepted": "false"})
-    assert declined.status_code == 422
-    too_short = client.post("/api/v2/voices", files={"file": ("s.wav", wav_bytes(2), "audio/wav")}, data=CONSENT)
-    assert too_short.status_code == 422
-    assert not (tmp_path / "voices").exists() or not any((tmp_path / "voices").iterdir())
-
-    created = client.post("/api/v2/voices", files=sample, data=CONSENT)
-    assert created.status_code == 201
-    profile = created.json()
-    folder = tmp_path / "voices" / profile["id"]
-    consent = json.loads((folder / "consent.json").read_text())["consent"]
-    assert consent["speaker_name"] == "Imam Yusuf"
-    assert consent["recorded_by"] == "Masjid moderator"
-    assert consent["recorded_on"] == "2026-10-30"
-    assert consent["consent_accepted"] is True
-    assert consent["intended_use"].startswith("Spoken English")
-    assert (folder / "reference.wav").read_bytes() == wav_bytes(20)
-    assert [item["id"] for item in client.get("/api/v2/voices").json()] == [profile["id"]]
-
-    (folder / "embedding.npy").write_bytes(b"cached by the sidecar")
-    assert client.delete(f"/api/v2/voices/{profile['id']}").status_code == 204
-    assert not folder.exists()
-    assert client.get("/api/v2/voices").json() == []
+    session_id, (calls, registered, voice, captures), after_stop = asyncio.run(scenario())
+    voice_id = f"live-{session_id.hex}"
+    assert captures == [session_id]
+    assert calls == [("en", "In the name of Allah.", None), ("en", "Praise be to Allah.", voice_id)]
+    assert registered == [voice_id] and voice == "speaker"
+    assert after_stop == []  # the learned voice is forgotten with the session
 
 
-def test_voice_profiles_are_moderator_only(tmp_path, monkeypatch):
-    monkeypatch.setattr(voice_profiles, "root", tmp_path / "voices")
-    monkeypatch.setattr(live_auth, "password", "moderator-secret")
-    client = TestClient(app)
-    assert client.get("/api/v2/voices").status_code in {401, 403}
-    assert client.post("/api/v2/voices", files={"file": ("s.wav", wav_bytes(20), "audio/wav")},
-                       data=CONSENT).status_code in {401, 403}
+def test_the_speaker_voice_is_learned_only_with_consent(tmp_path):
+    async def scenario():
+        runtime = make_runtime(tmp_path)
+        speech = SpeechOutputs(runtime, FakeTts())
+        captures = []
+        runtime.voice_capture = SimpleNamespace(start=captures.append, forget=lambda session_id: None)
+        for consent, voice in ((False, "speaker"), (True, "neutral")):
+            session = create(runtime.store, spoken_locales=["en"], speech_voice=voice, voice_consent=consent)
+            speech.reconcile(session)
+            await speech.stop(session.id)
+        return captures
+
+    assert asyncio.run(scenario()) == []
 
 
 @pytest.fixture
@@ -482,16 +453,15 @@ def test_audio_endpoint_uses_the_audience_token_like_the_event_stream(api_runtim
 
 def test_spoken_translation_is_off_by_default_and_limited_to_caption_languages(tmp_path):
     body = LiveSessionCreate(title="Friday Khutbah", speaker="Imam")
-    assert body.spoken_locales == [] and body.speech_voice_id is None
+    assert body.spoken_locales == [] and (body.speech_voice, body.voice_consent) == ("speaker", False)
     with pytest.raises(ValueError):
         LiveSessionCreate(title="Friday Khutbah", speaker="Imam", target_locales=["en"], spoken_locales=["de"])
     with pytest.raises(ValueError):
         SessionPublicationPatch()
     store = LiveStore(tmp_path / "live.sqlite3")
-    voice_id = uuid4().hex
-    session = create(store, target_locales=["en", "de"], spoken_locales=["de", "en"], speech_voice_id=voice_id)
+    session = create(store, target_locales=["en", "de"], spoken_locales=["de", "en"], voice_consent=True)
     restored = LiveStore(tmp_path / "live.sqlite3").session(session.id)
-    assert (restored.spoken_locales, restored.speech_voice_id) == (["de", "en"], voice_id)
+    assert (restored.spoken_locales, restored.speech_voice, restored.voice_consent) == (["de", "en"], "speaker", True)
 
 
 def test_existing_database_gains_speech_columns(tmp_path):
@@ -502,9 +472,10 @@ def test_existing_database_gains_speech_columns(tmp_path):
     session = create(store)
     with sqlite3.connect(path) as db:
         db.execute("ALTER TABLE live_sessions DROP COLUMN spoken_locales_json")
-        db.execute("ALTER TABLE live_sessions DROP COLUMN speech_voice_id")
+        db.execute("ALTER TABLE live_sessions DROP COLUMN speech_voice")
+        db.execute("ALTER TABLE live_sessions DROP COLUMN voice_consent")
     migrated = LiveStore(path).session(session.id)
-    assert (migrated.spoken_locales, migrated.speech_voice_id) == ([], None)
+    assert (migrated.spoken_locales, migrated.speech_voice, migrated.voice_consent) == ([], "speaker", False)
 
 
 def test_moderator_mutes_speech_mid_session_and_phones_are_told(api_runtime):
@@ -524,7 +495,7 @@ def test_moderator_mutes_speech_mid_session_and_phones_are_told(api_runtime):
         changed = socket.receive_json()
     assert changed["type"] == "session.output_settings_changed"
     assert changed["payload"]["session"]["spoken_locales"] == ["de"]
-    assert "speech_voice_id" not in changed["payload"]["session"]
+    assert "voice_consent" not in changed["payload"]["session"]
     snapshot = client.get(f"{base}/outputs?token={token}").json()["session"]
     assert snapshot["spoken_locales"] == ["de"]
     assert client.get(f"{base}/audio/en.mp3?token={token}").status_code == 404
@@ -535,7 +506,7 @@ def test_ending_session_finishes_published_speech_then_closes_streams(tmp_path):
     async def scenario():
         runtime = make_runtime(tmp_path)
         tts = FakeTts()
-        speech = SpeechOutputs(runtime, tts, VoiceProfileStore(tmp_path / "voices"))
+        speech = SpeechOutputs(runtime, tts)
         session = create(runtime.store, spoken_locales=["en"])
         listener = speech.listen(session, "en")
         runtime.broker.publish(session.id, "caption.published",
@@ -564,19 +535,16 @@ class RestartingTts(FakeTts):
             yield chunk
 
 
-def test_sidecar_restart_reregisters_the_cloned_voice(tmp_path):
+def test_sidecar_restart_reregisters_the_learned_voice(tmp_path):
     async def scenario():
         runtime = make_runtime(tmp_path)
         tts = RestartingTts()
-        voices = VoiceProfileStore(tmp_path / "voices")
-        from app.voice_profiles import VoiceConsent
-
-        profile = voices.create(VoiceConsent(**{**CONSENT, "consent_accepted": True}), wav_bytes(20))
-        speech = SpeechOutputs(runtime, tts, voices)
-        session = create(runtime.store, spoken_locales=["en"], speech_voice_id=profile.id)
+        speech = SpeechOutputs(runtime, tts)
+        session = create(runtime.store, spoken_locales=["en"], voice_consent=True)
         speech.reconcile(session)
         state = speech._sessions[session.id]
         await asyncio.wait_for(state.ready.wait(), 1)
+        await speech.use_live_voice(session.id, wav_bytes(12))
         state.locales["en"].scheduler.retry_delay_seconds = 0.01
         tts.voices.clear()  # the sidecar restarted
         runtime.broker.publish(session.id, "caption.published",
@@ -587,7 +555,7 @@ def test_sidecar_restart_reregisters_the_cloned_voice(tmp_path):
             await asyncio.sleep(0.01)
         status = speech.status(session.id)["locales"]["en"]
         await speech.stop(session.id)
-        return profile.id, tts.calls, tts.voices, status
+        return f"live-{session.id.hex}", tts.calls, tts.voices, status
 
     voice_id, calls, registered, status = asyncio.run(scenario())
     assert calls == [("en", "Said in the imam's voice.", voice_id)] * 2

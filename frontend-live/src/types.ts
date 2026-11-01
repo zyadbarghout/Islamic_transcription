@@ -49,7 +49,8 @@ export interface LiveSession {
   audio_sample_cursor: number;
   phrase_hints: string[];
   spoken_locales?: TargetLocale[];
-  speech_voice_id?: string | null;
+  speech_voice?: "speaker" | "neutral";
+  voice_consent?: boolean;
   status: "preflight" | "live" | "ending" | "ended";
   selected_asr: string;
   selected_translation: string;
@@ -307,19 +308,6 @@ export interface LiveEvent {
   };
 }
 
-export interface VoiceProfile {
-  id: string;
-  created_at: string;
-  duration_seconds: number;
-  consent: {
-    speaker_name: string;
-    recorded_by: string;
-    recorded_on: string;
-    consent_text: string;
-    consent_accepted: boolean;
-    intended_use: string;
-  };
-}
 
 export interface SpeechLocaleStatus {
   backlog_seconds: number;
@@ -334,11 +322,10 @@ export interface SpeechLocaleStatus {
 }
 
 export interface VoiceCaptureStatus {
-  state: "idle" | "collecting" | "saving" | "ready" | "failed" | "cancelled";
+  state: "off" | "learning" | "ready";
   collected_seconds: number;
   target_seconds: number;
-  voice_id?: string | null;
-  speaker_name?: string;
+  updates?: number;
   message?: string | null;
 }
 
@@ -347,7 +334,7 @@ export interface SpeechStatus {
   tts: { available: boolean; configured: boolean; model?: string | null; max_languages?: number };
   capture?: VoiceCaptureStatus;
   active: boolean;
-  voice: "cloned" | "neutral" | null;
+  voice: "speaker" | "neutral" | null;
   locales: Partial<Record<TargetLocale, SpeechLocaleStatus>>;
 }
 

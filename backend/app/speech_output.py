@@ -31,7 +31,6 @@ import numpy as np
 
 if TYPE_CHECKING:
     from .live_models import LiveSession
-    from .voice_profiles import VoiceProfileStore
 
 SAMPLE_RATE = 24_000
 BYTES_PER_SECOND = SAMPLE_RATE * 2
@@ -471,7 +470,10 @@ class _LocaleSpeech:
 @dataclass
 class _SessionSpeech:
     session_id: UUID
-    voice_id: str | None
+    voice_id: str | None = None
+    # The learned voice's sample, in memory only, to re-register it if the
+    # sidecar restarts. Erased when speech for the session stops.
+    voice_sample: bytearray = field(default_factory=bytearray)
     subscription: Any = None
     consumer: asyncio.Task | None = None
     warm: asyncio.Task | None = None
@@ -484,12 +486,14 @@ class _SessionSpeech:
 class SpeechOutputs:
     """Starts, mutes and stops spoken translation per session and locale."""
 
-    def __init__(self, runtime: Any, tts: Any, voices: VoiceProfileStore) -> None:
+    def __init__(self, runtime: Any, tts: Any) -> None:
         # The runtime is read lazily: tests swap its store and broker.
         self.runtime = runtime
         self.tts = tts
-        self.voices = voices
         self._sessions: dict[UUID, _SessionSpeech] = {}
+
+    def _voice_capture(self):
+        return getattr(self.runtime, "voice_capture", None)
 
     def active(self, session_id: UUID) -> bool:
         return session_id in self._sessions
@@ -516,8 +520,11 @@ class SpeechOutputs:
                 asyncio.create_task(self.tts.release_session(str(session.id)))
             return
         if state is None:
-            state = _SessionSpeech(session.id, session.speech_voice_id)
+            state = _SessionSpeech(session.id)
             self._sessions[session.id] = state
+            capture = self._voice_capture()
+            if capture is not None and session.speech_voice == "speaker" and session.voice_consent:
+                capture.start(session.id)
             state.subscription = self.runtime.broker.subscribe(session.id, "output")
             state.consumer = asyncio.create_task(self._consume(state))
             state.warm = asyncio.create_task(self._warm(state))
@@ -544,7 +551,7 @@ class SpeechOutputs:
 
         scheduler = SpeechScheduler(
             locale, self.tts, broadcaster,
-            voice_id=state.voice_id if state.voice == "cloned" else None,
+            voice_id=state.voice_id if state.voice == "speaker" else None,
             on_incident=incident, on_recovered=recovered,
             recover=lambda: self._recover(state),
             ready=state.ready,
@@ -554,27 +561,29 @@ class SpeechOutputs:
         scheduler.start()
 
     async def _recover(self, state: _SessionSpeech) -> None:
-        """Restart a stopped sidecar; it keeps cloned voices in memory only."""
-        if await self.tts.warm_for_session(str(state.session_id)) and state.voice == "cloned":
-            await self.tts.register_voice(state.voice_id, self.voices.reference_wav(state.voice_id))
+        """Restart a stopped sidecar; it keeps learned voices in memory only."""
+        if await self.tts.warm_for_session(str(state.session_id)) and state.voice == "speaker":
+            await self.tts.register_voice(state.voice_id, bytes(state.voice_sample))
+
+    async def use_live_voice(self, session_id: UUID, wav: bytes) -> None:
+        """Speak in the voice just learned from the session audio, from the next cue on."""
+        state = self._sessions.get(session_id)
+        if state is None:
+            return
+        voice_id = f"live-{session_id.hex}"
+        await self.tts.register_voice(voice_id, wav)
+        state.voice_sample[:] = bytes(len(state.voice_sample))
+        state.voice_sample[:] = wav
+        state.voice_id = voice_id
+        state.voice = "speaker"
+        for entry in state.locales.values():
+            entry.scheduler.voice_id = voice_id
 
     async def _warm(self, state: _SessionSpeech) -> None:
         session_id = str(state.session_id)
         try:
             ready = await self.tts.warm_for_session(session_id)
-            if ready and state.voice_id:
-                try:
-                    reference = self.voices.reference_wav(state.voice_id)
-                    await self.tts.register_voice(state.voice_id, reference)
-                    state.voice = "cloned"
-                    for entry in state.locales.values():
-                        entry.scheduler.voice_id = state.voice_id
-                except Exception:
-                    self.runtime.broker.publish(state.session_id, "pipeline.degraded", {
-                        "component": "speech_voice", "reason": "speech.voice_unavailable",
-                        "message": "The consented voice sample could not be loaded; speech uses the neutral voice",
-                    })
-            elif not ready:
+            if not ready:
                 self.runtime.broker.publish(state.session_id, "pipeline.degraded", {
                     "component": "speech_engine", "reason": "speech.unavailable",
                     "message": "Spoken translation is not ready: the voice engine did not start; captions continue",
@@ -607,18 +616,6 @@ class SpeechOutputs:
                 if self._sessions.get(state.session_id) is not state:
                     return  # every locale was muted
 
-    async def use_voice(self, session_id: UUID, voice_id: str) -> bool:
-        """Switch a running session to a consented voice from the next cue on."""
-        state = self._sessions.get(session_id)
-        if state is None:
-            return False  # saved on the session; used when speech starts
-        await self.tts.register_voice(voice_id, self.voices.reference_wav(voice_id))
-        state.voice_id = voice_id
-        state.voice = "cloned"
-        for entry in state.locales.values():
-            entry.scheduler.voice_id = voice_id
-        return True
-
     def listen(self, session: LiveSession, locale: str) -> AudioListener | None:
         self.reconcile(session)
         state = self._sessions.get(session.id)
@@ -638,6 +635,13 @@ class SpeechOutputs:
         }
 
     def _close(self, state: _SessionSpeech) -> None:
+        capture = self._voice_capture()
+        if capture is not None:
+            capture.forget(state.session_id)
+        if state.voice_id is not None:
+            asyncio.create_task(self.tts.forget_voice(state.voice_id))
+        state.voice_sample[:] = bytes(len(state.voice_sample))
+        state.voice_sample.clear()
         for task in (state.consumer, state.warm, state.drain):
             if task is not None and task is not asyncio.current_task():
                 task.cancel()

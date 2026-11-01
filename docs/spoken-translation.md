@@ -1,13 +1,13 @@
 # Spoken translation
 
 Listeners can hear the English or German translation instead of reading it.
-Each published caption is spoken by a local Qwen3-TTS model in the imam's
-cloned voice (only with his recorded consent) or a neutral voice. It is
-streamed to phones as a continuous audio stream on the audience page.
+Each published caption is spoken by a local Qwen3-TTS model in the voice of
+the person speaking, learned live once his consent is confirmed, or in a
+neutral voice. It is streamed to phones as a continuous audio stream on the
+audience page.
 
-Status: the TTS sidecar, its installer and the phase-0 measurements are done
-(this file). The scheduler, audio stream, studio settings and audience Listen
-button follow the plan in steps 2–8.
+Settings: Advanced → Spoken translation in the studio (language, voice,
+consent). Phones tap Listen on the audience page.
 
 ## What listeners hear, and when
 
@@ -37,24 +37,33 @@ session with spoken translation begins.
 
 ## Voices and consent
 
-- **Neutral voice:** `assets/tts/neutral-voice.flac` is a synthetic male
-  voice the model generated, not a real person. Cloning from it keeps one
-  consistent voice; without a reference the Base model changes voice between
-  captions.
-- **Imam's voice:** a voice profile is a 20–30 s recording of the imam
-  speaking normally (Arabic is fine: cloning uses the speaker embedding, not
-  the words) plus a consent record (who, recorded by, date, the consent text,
-  intended use). Profiles live in `data/voices/<id>/`. Deleting one removes
-  the recording and the cached voice. Without consent there is no profile.
-- A good sample: a quiet room, no music or echo, the microphone used for
-  khutbahs, normal speaking pace.
+- **Speaker's own voice, learned live (default):** in session setup, tick
+  that the speaker agreed. Spoken translation then learns the voice of
+  whoever is speaking in the session's audio, from the video or the
+  microphone; nothing is recorded or uploaded beforehand. It starts in the
+  neutral voice and switches after about 12 s of clear speech. It refreshes
+  from the latest 30 s every 90 s of speech, so a new speaker at the
+  microphone is picked up. The learned sample lives in memory only and is
+  erased when speech for the session stops or the session ends. The consent
+  confirmation is kept in the session's audit log.
+- **Neutral voice:** without consent, or when chosen, speech uses
+  `assets/tts/neutral-voice.flac`, a synthetic male voice the model
+  generated (not a real person). Without a fixed reference the Base model
+  would change voice between captions.
+- For local, non-commercial use only.
+
+## One language at a time on a Mac
+
+In the first live test on the M1 Pro, German fell 21→29 s behind with English
+and German spoken together next to Nemotron and Cohere. A Mac speaks one
+language at a time; a CUDA PC may speak both (`TTS_MAX_LANGUAGES` overrides).
 
 ## Measured (M1 Pro, details in docs/evaluation.md)
 
 | | |
 |---|---|
 | Speed | 0.60 s of synthesis per second of speech (cloned voice, 6-bit) |
-| Both languages | ~81% busy during a sermon, so it keeps up |
+| Both languages | estimated ~81% busy, but fell behind in the live test, so one language on a Mac |
 | First audio | ~0.22 s |
 | Memory | 1.3 GB for the sidecar |
 

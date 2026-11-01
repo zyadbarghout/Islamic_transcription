@@ -1,28 +1,14 @@
-"""Cloning the speaker's voice from live session audio, with consent."""
+"""Learning the speaker's voice live from the session audio."""
 
 import asyncio
 import io
 import wave
-from datetime import date
 from uuid import uuid4
 
 import numpy as np
-import pytest
-from fastapi.testclient import TestClient
 
 from app.live_providers import LocalTtsClient
-from app.main import app
-from app.voice_capture import TARGET_SECONDS, VoiceCapture
-from app.voice_profiles import VoiceConsent
-
-CONSENT = VoiceConsent(
-    speaker_name="Imam Ahmad",
-    recorded_by="Youssef",
-    recorded_on=date.today(),
-    consent_text="I agree that my voice is used to speak the translation of my khutbahs.",
-    consent_accepted=True,
-    intended_use="Spoken translation of Friday khutbahs",
-)
+from app.voice_capture import FIRST_SECONDS, REFRESH_SECONDS, WINDOW_SECONDS, VoiceCapture
 
 
 def chunk(seconds: float, level: float, rng: np.random.Generator) -> bytes:
@@ -30,45 +16,51 @@ def chunk(seconds: float, level: float, rng: np.random.Generator) -> bytes:
     return np.clip(samples, -32767, 32767).astype("<i2").tobytes()
 
 
-def test_only_speech_is_collected_and_becomes_a_profile():
-    saved = {}
+def wav_seconds(wav: bytes) -> float:
+    with wave.open(io.BytesIO(wav), "rb") as sample:
+        return sample.getnframes() / sample.getframerate()
 
-    async def finish(session_id, consent, wav):
-        saved["wav"], saved["consent"] = wav, consent
-        return "a" * 32
+
+def test_the_voice_is_learned_after_a_few_seconds_of_speech_then_refreshed():
+    learned = []
+
+    async def learn(session_id, wav):
+        learned.append(wav_seconds(wav))
 
     async def scenario():
         rng = np.random.default_rng(0)
-        capture = VoiceCapture(finish)
+        capture = VoiceCapture(learn)
         session_id = uuid4()
-        capture.feed(session_id, chunk(1.0, 3000, rng))  # before consent: ignored
-        assert capture.status(session_id)["state"] == "idle"
-        capture.start(session_id, CONSENT)
-        for _ in range(int(TARGET_SECONDS)):
+        capture.feed(session_id, chunk(1.0, 3000, rng))  # not started: ignored
+        assert capture.status(session_id)["state"] == "off"
+        capture.start(session_id)
+        for _ in range(int(FIRST_SECONDS) + 1):
             capture.feed(session_id, chunk(1.0, 40, rng))  # room noise between sentences
             capture.feed(session_id, chunk(1.0, 3000, rng))  # speech
-        assert capture.status(session_id)["state"] in {"saving", "ready"}
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        return capture.status(session_id)
+            await asyncio.sleep(0)
+        first = capture.status(session_id)
+        for _ in range(int(REFRESH_SECONDS) + 1):
+            capture.feed(session_id, chunk(1.0, 3000, rng))
+            await asyncio.sleep(0)
+        return first, capture.status(session_id)
 
-    status = asyncio.run(scenario())
-    assert status["state"] == "ready" and status["voice_id"] == "a" * 32
-    with wave.open(io.BytesIO(saved["wav"]), "rb") as sample:
-        seconds = sample.getnframes() / sample.getframerate()
-    # About TARGET_SECONDS of speech; the quiet seconds were left out.
-    assert TARGET_SECONDS <= seconds < TARGET_SECONDS + 2
-    assert saved["consent"].speaker_name == "Imam Ahmad"
+    first, later = asyncio.run(scenario())
+    assert first["state"] == "ready" and first["updates"] == 1
+    assert later["updates"] == 2
+    # The first voice came from ~12 s of speech (noise left out); the refresh
+    # from the latest 30 s window.
+    assert FIRST_SECONDS <= learned[0] < FIRST_SECONDS + 2
+    assert abs(learned[1] - WINDOW_SECONDS) < 0.1
 
 
-def test_cancel_erases_the_collected_audio():
+def test_forgetting_erases_the_window():
     capture = VoiceCapture()
     session_id = uuid4()
-    capture.start(session_id, CONSENT)
+    capture.start(session_id)
     capture.feed(session_id, chunk(3.0, 3000, np.random.default_rng(1)))
     assert capture.status(session_id)["collected_seconds"] > 2
-    assert capture.cancel(session_id)["state"] == "cancelled"
-    assert capture.status(session_id)["collected_seconds"] == 0.0
+    capture.forget(session_id)
+    assert capture.status(session_id)["state"] == "off"
     capture.feed(session_id, chunk(3.0, 3000, np.random.default_rng(2)))
     assert capture.status(session_id)["collected_seconds"] == 0.0
 
@@ -81,14 +73,3 @@ def test_a_mac_speaks_one_language_at_a_time(monkeypatch):
     assert LocalTtsClient.max_languages() == 2
     monkeypatch.setenv("TTS_MAX_LANGUAGES", "1")
     assert LocalTtsClient.max_languages() == 1
-
-
-def test_live_capture_requires_the_speakers_consent():
-    client = TestClient(app)
-    response = client.post(f"/api/v2/sessions/{uuid4()}/voice-capture", json={"consent_accepted": True})
-    assert response.status_code in {401, 403, 404, 422}
-
-
-def test_consent_must_be_accepted():
-    with pytest.raises(ValueError):
-        VoiceConsent(**{**CONSENT.model_dump(), "consent_accepted": False})

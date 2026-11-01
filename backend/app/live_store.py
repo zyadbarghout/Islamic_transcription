@@ -212,7 +212,9 @@ class LiveStore:
                 "output_paused": "INTEGER NOT NULL DEFAULT 0",
                 "output_token_version": "INTEGER NOT NULL DEFAULT 0",
                 "spoken_locales_json": "TEXT NOT NULL DEFAULT '[]'",
-                "speech_voice_id": "TEXT",
+                "speech_voice_id": "TEXT",  # unused since voices are learned live
+                "speech_voice": "TEXT NOT NULL DEFAULT 'speaker'",
+                "voice_consent": "INTEGER NOT NULL DEFAULT 0",
             }.items():
                 if name not in session_columns:
                     db.execute(f"ALTER TABLE live_sessions ADD COLUMN {name} {definition}")
@@ -430,8 +432,8 @@ class LiveStore:
                     input_profile, review_policy, auto_publish_delay_seconds, caption_delivery,
                     audio_sample_cursor, phrase_hints_json, status,
                     selected_asr, selected_translation, created_at, started_at, ended_at,
-                    spoken_locales_json, speech_voice_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    spoken_locales_json, speech_voice, voice_consent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(session.id),
@@ -456,7 +458,8 @@ class LiveStore:
                     None,
                     None,
                     json.dumps(session.spoken_locales),
-                    session.speech_voice_id,
+                    session.speech_voice,
+                    int(session.voice_consent),
                 ),
             )
         self.audit(session.id, "session.created", "moderator", body.model_dump())
@@ -486,12 +489,6 @@ class LiveStore:
             db.execute("UPDATE live_sessions SET spoken_locales_json=? WHERE id=?",
                        (json.dumps(list(dict.fromkeys(locales))), str(session_id)))
         self.audit(session_id, "session.spoken_locales_changed", "moderator", {"spoken_locales": locales})
-        return self.session(session_id)
-
-    def set_speech_voice(self, session_id: UUID, voice_id: str | None) -> LiveSession:
-        with self._lock, self._write() as db:
-            db.execute("UPDATE live_sessions SET speech_voice_id=? WHERE id=?", (voice_id, str(session_id)))
-        self.audit(session_id, "session.speech_voice_changed", "moderator", {"voice_id": voice_id})
         return self.session(session_id)
 
     def revoke_output_tokens(self, session_id: UUID) -> LiveSession:
@@ -1267,7 +1264,8 @@ class LiveStore:
             spoken_locales=json.loads(row["spoken_locales_json"] or "[]")
             if "spoken_locales_json" in row.keys()
             else [],
-            speech_voice_id=row["speech_voice_id"] if "speech_voice_id" in row.keys() else None,
+            speech_voice=row["speech_voice"] if "speech_voice" in row.keys() else "speaker",
+            voice_consent=bool(row["voice_consent"]) if "voice_consent" in row.keys() else False,
             status=row["status"],
             selected_asr=row["selected_asr"],
             selected_translation=row["selected_translation"],

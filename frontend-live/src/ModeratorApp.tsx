@@ -16,8 +16,6 @@ import {
 import QRCode from "qrcode";
 import { api, connectEvents, type EventConnection } from "./api";
 import { OutputsPanel } from "./OutputsPanel";
-import { VoiceProfilesDrawer } from "./VoiceProfiles";
-import { LiveVoiceCapture } from "./LiveVoiceCapture";
 import { upsertOutput } from "./captionOutputState";
 import {
   CaptureInUseError,
@@ -74,7 +72,6 @@ import type {
   SpeechStatus,
   TargetLocale,
   TranslationEngine,
-  VoiceProfile,
 } from "./types";
 
 interface PipelineIssue {
@@ -95,7 +92,8 @@ interface SetupState {
   auto_publish_delay_seconds: number;
   target_locales: TargetLocale[];
   spoken_locales: TargetLocale[];
-  speech_voice_id: string;
+  speech_voice: "speaker" | "neutral";
+  voice_consent: boolean;
   phrase_hints: string;
   capture_source: CaptureSource;
   video_url: string;
@@ -141,7 +139,9 @@ const baseSetup: SetupState = {
   target_locales: ["en", "de"],
   // Spoken translation is off unless chosen under Advanced.
   spoken_locales: [],
-  speech_voice_id: "",
+  // The voice is learned live from whoever speaks, once consent is confirmed.
+  speech_voice: "speaker",
+  voice_consent: false,
   phrase_hints: "",
   capture_source: "device",
   video_url: "",
@@ -419,8 +419,6 @@ export function ModeratorApp() {
   const [activeView, setActiveView] = useState<StudioView>("studio");
   const [advancedEnabled, setAdvancedEnabled] = useState(false);
   const [audienceDrawerOpen, setAudienceDrawerOpen] = useState(false);
-  const [voiceDrawerOpen, setVoiceDrawerOpen] = useState(false);
-  const [voiceProfiles, setVoiceProfiles] = useState<VoiceProfile[]>([]);
   const [speechStatus, setSpeechStatus] = useState<SpeechStatus | null>(null);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
   const reviewerChoseTab = useRef(false);
@@ -1247,7 +1245,8 @@ export function ModeratorApp() {
           spoken_locales: setup.spoken_locales.filter((locale) =>
             setup.target_locales.includes(locale),
           ),
-          speech_voice_id: setup.speech_voice_id || null,
+          speech_voice: setup.speech_voice,
+          voice_consent: setup.speech_voice === "speaker" && setup.voice_consent,
           input_profile: setup.input_profile,
           review_policy: setup.review_policy,
           auto_publish_delay_seconds: setup.auto_publish_delay_seconds,
@@ -1757,13 +1756,6 @@ export function ModeratorApp() {
       setBusy(false);
     }
   }
-
-  useEffect(() => {
-    if (!advancedEnabled || !authenticated) return;
-    void api<VoiceProfile[]>("/api/v2/voices")
-      .then(setVoiceProfiles)
-      .catch(() => undefined);
-  }, [advancedEnabled, authenticated]);
 
   useEffect(() => {
     if (!session || session.status === "ended" || !advancedEnabled) {
@@ -2415,26 +2407,27 @@ export function ModeratorApp() {
                       <div className="spoken-voice-row">
                         <select
                           aria-label={t("Voice")}
-                          value={setup.speech_voice_id}
+                          value={setup.speech_voice}
                           onChange={(event) =>
-                            setSetup({ ...setup, speech_voice_id: event.target.value })
+                            setSetup({ ...setup, speech_voice: event.target.value as SetupState["speech_voice"] })
                           }
                         >
-                          <option value="">{t("Neutral AI voice")}</option>
-                          {voiceProfiles.map((profile) => (
-                            <option key={profile.id} value={profile.id}>
-                              {t("{{name}} (consented)", { name: profile.consent.speaker_name })}
-                            </option>
-                          ))}
+                          <option value="speaker">{t("Speaker's own voice, learned live")}</option>
+                          <option value="neutral">{t("Neutral AI voice")}</option>
                         </select>
-                        <button
-                          className="button button--quiet"
-                          onClick={() => setVoiceDrawerOpen(true)}
-                          type="button"
-                        >
-                          {t("Voice profiles")}
-                        </button>
                       </div>
+                      {setup.speech_voice === "speaker" && (
+                        <label className="spoken-voice-consent">
+                          <input
+                            type="checkbox"
+                            checked={setup.voice_consent}
+                            onChange={(event) => setSetup({ ...setup, voice_consent: event.target.checked })}
+                          />
+                          <span>
+                            {t("The speaker agreed that his voice is learned from this session's audio to speak the translation (local, non-commercial use).")}
+                          </span>
+                        </label>
+                      )}
                       <small>
                         {readiness?.tts && !readiness.tts.configured && !readiness.tts.available
                           ? t("The voice engine is not installed on this computer; captions run without speech.")
@@ -2914,17 +2907,17 @@ export function ModeratorApp() {
                   <div className="speech-card">
                     <strong>{t("Spoken translation")}</strong>
                     <p>
-                      {speechStatus?.voice === "cloned"
-                        ? t("Consented speaker voice")
-                        : t("Neutral AI voice")}
+                      {speechStatus?.voice === "speaker"
+                        ? t("Speaking in the speaker's voice")
+                        : speechStatus?.capture?.state === "learning"
+                          ? t("Neutral AI voice · learning the speaker's voice: {{seconds}} of {{target}} s", {
+                              seconds: Math.floor(speechStatus.capture.collected_seconds),
+                              target: Math.round(speechStatus.capture.target_seconds),
+                            })
+                          : t("Neutral AI voice")}
                       {speechStatus && !speechStatus.tts.available && ` · ${t("voice engine not ready")}`}
                     </p>
-                    <LiveVoiceCapture
-                      sessionId={session.id}
-                      status={speechStatus?.capture}
-                      disabled={session.status === "ending"}
-                      onError={(message) => setError(message)}
-                    />
+                    {speechStatus?.capture?.message && <p role="alert">{speechStatus.capture.message}</p>}
                     {session.target_locales.map((locale) => {
                       const spoken = session.spoken_locales?.includes(locale) ?? false;
                       const live = speechStatus?.locales?.[locale];
@@ -2971,19 +2964,6 @@ export function ModeratorApp() {
           </>
         )}
       </main>
-
-      {voiceDrawerOpen && (
-        <VoiceProfilesDrawer
-          deviceId={deviceId}
-          onChanged={(profiles) => {
-            setVoiceProfiles(profiles);
-            if (!profiles.some((profile) => profile.id === setup.speech_voice_id)) {
-              setSetup((current) => ({ ...current, speech_voice_id: "" }));
-            }
-          }}
-          onClose={() => setVoiceDrawerOpen(false)}
-        />
-      )}
 
       {audienceDrawerOpen && (
         <StudioDrawer

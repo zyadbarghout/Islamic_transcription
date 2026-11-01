@@ -21,7 +21,7 @@ export default defineConfig({
     },
     {
       command:
-        "npm run build && env PYTHONPATH=../backend LIVE_DB_PATH=../data/playwright-live.sqlite VENUE_LAN_URL=http://127.0.0.1:8781 DEEPL_API_KEY= TTS_URL=http://127.0.0.1:50064 TTS_MAX_LANGUAGES=2 VOICE_PROFILES_DIR=../data/playwright-voices ../.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8781",
+        "npm run build && env PYTHONPATH=../backend LIVE_DB_PATH=../data/playwright-live.sqlite VENUE_LAN_URL=http://127.0.0.1:8781 DEEPL_API_KEY= TTS_URL=http://127.0.0.1:50064 TTS_MAX_LANGUAGES=2 ../.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8781",
       url: "http://127.0.0.1:8781/api/v2/health/live",
       timeout: 120_000,
       reuseExistingServer: false,

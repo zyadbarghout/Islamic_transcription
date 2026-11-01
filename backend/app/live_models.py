@@ -85,6 +85,9 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+SpeechVoice = Literal["speaker", "neutral"]
+
+
 class LiveSessionCreate(BaseModel):
     title: str = Field(min_length=2, max_length=160)
     speaker: str = Field(min_length=2, max_length=120)
@@ -105,8 +108,11 @@ class LiveSessionCreate(BaseModel):
     # Spoken translation is off unless chosen: the published captions of
     # these locales are read aloud by the local TTS voice.
     spoken_locales: list[TargetLocale] = Field(default_factory=list, max_length=2)
-    # A consented voice profile; None is the neutral built-in voice.
-    speech_voice_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    # "speaker": speech learns the voice of whoever is speaking in this
+    # session's audio (video or microphone), but only once voice_consent is
+    # confirmed; until then, and for "neutral", the built-in neutral voice.
+    speech_voice: SpeechVoice = "speaker"
+    voice_consent: bool = False
 
     @model_validator(mode="after")
     def normalize_target_locales(self):
@@ -152,7 +158,8 @@ class LiveSession(BaseModel):
     audio_sample_cursor: int = Field(default=0, ge=0)
     phrase_hints: list[str] = Field(default_factory=list)
     spoken_locales: list[TargetLocale] = Field(default_factory=list)
-    speech_voice_id: str | None = None
+    speech_voice: SpeechVoice = "speaker"
+    voice_consent: bool = False
     status: SessionStatus = "preflight"
     selected_asr: str = "unavailable"
     selected_translation: str = "unavailable"
