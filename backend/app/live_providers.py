@@ -1603,6 +1603,194 @@ class CohereArabicClient:
             self._schedule_recovery()
 
 
+class LocalTtsClient:
+    """Local Qwen3-TTS sidecar that speaks published translations.
+
+    Started on demand for sessions with spoken translation and stopped a few
+    minutes after the last one ends, so its memory comes back after the
+    khutbah. Speech is optional: when the sidecar fails, the circuit opens,
+    speech pauses and captions continue.
+    """
+
+    sample_rate = 24_000
+
+    def __init__(self) -> None:
+        self.base_url = local_sidecar_url(
+            os.getenv("TTS_URL", "http://127.0.0.1:50063"),
+            name="TTS_URL",
+        )
+        self.root = Path(__file__).resolve().parents[2]
+        self.install_marker = self.root / "data" / "installs" / "tts.json"
+        self.launcher = self.root / "scripts" / "start_tts_server.sh"
+        self.circuit_cooldown_seconds = max(
+            2.0, float(os.getenv("TTS_CIRCUIT_SECONDS", "15"))
+        )
+        self._circuit_open_until = 0.0
+        self.last_error: str | None = None
+        self._health: dict = {}
+        self._process: asyncio.subprocess.Process | None = None
+        self._sessions: set[str] = set()
+        self._idle_unload_task: asyncio.Task | None = None
+        self._lifecycle_lock = asyncio.Lock()
+        self._active_requests = 0
+
+    def configured(self) -> bool:
+        return self.install_marker.exists() and self.launcher.exists()
+
+    async def status(self) -> dict:
+        circuit_open = time.monotonic() < self._circuit_open_until
+        server_available = False
+        ready = False
+        try:
+            async with httpx.AsyncClient(timeout=0.5) as client:
+                response = await client.get(f"{self.base_url}/health")
+            if response.status_code < 500:
+                server_available = True
+                self._health = response.json()
+                ready = bool(self._health.get("ready"))
+        except httpx.TimeoutException:
+            # A sidecar busy synthesizing may answer health late: busy, not down.
+            server_available = self._active_requests > 0
+            ready = server_available and bool(self._health.get("ready"))
+        except Exception:
+            pass
+        return {
+            "available": ready and not circuit_open,
+            "server_available": server_available,
+            "configured": self.configured(),
+            "provider": self._health.get("provider", "qwen3-tts"),
+            "model": self._health.get("model"),
+            "sample_rate": int(self._health.get("sample_rate", self.sample_rate)),
+            "url": self.base_url,
+            "circuit_open": circuit_open,
+            "last_error": self.last_error,
+            "speech_sessions": len(self._sessions),
+        }
+
+    async def warm_for_session(self, session_id: str) -> bool:
+        """Start the sidecar for a session with spoken translation."""
+        self._sessions.add(session_id)
+        if self._idle_unload_task is not None:
+            self._idle_unload_task.cancel()
+            self._idle_unload_task = None
+        if (await self.status()).get("available"):
+            return True
+        if not self.configured():
+            return False
+        async with self._lifecycle_lock:
+            if self._process is None or self._process.returncode is not None:
+                log_path = self.root / "data" / "logs" / "tts.log"
+                try:
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log = open(log_path, "ab")
+                except OSError:
+                    log = None
+                try:
+                    self._process = await asyncio.create_subprocess_exec(
+                        str(self.launcher),
+                        stdout=log or asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.STDOUT if log else asyncio.subprocess.DEVNULL,
+                    )
+                except OSError:
+                    self._process = None
+                    return False
+                finally:
+                    if log is not None:
+                        log.close()
+        deadline = asyncio.get_running_loop().time() + max(
+            5.0, float(os.getenv("TTS_WARMUP_TIMEOUT_SECONDS", "90"))
+        )
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.5)
+            status = await self.status()
+            if status.get("server_available") and self._health.get("ready"):
+                self._circuit_open_until = 0.0
+                return True
+            if self._process is not None and self._process.returncode is not None:
+                return False
+        return False
+
+    async def release_session(self, session_id: str) -> None:
+        self._sessions.discard(session_id)
+        if self._sessions or self._idle_unload_task is not None:
+            return
+        self._idle_unload_task = asyncio.create_task(self._stop_after_idle())
+
+    async def _stop_after_idle(self) -> None:
+        try:
+            await asyncio.sleep(max(1.0, float(os.getenv("TTS_IDLE_UNLOAD_SECONDS", "300"))))
+            if not self._sessions:
+                await self.stop()
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._idle_unload_task is asyncio.current_task():
+                self._idle_unload_task = None
+
+    async def stop(self) -> None:
+        async with self._lifecycle_lock:
+            process = self._process
+            self._process = None
+            if process is None or process.returncode is not None:
+                return
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=4)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+
+    async def register_voice(self, voice_id: str, wav: bytes) -> None:
+        """Give the sidecar a consented reference sample; it caches the embedding."""
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(
+                f"{self.base_url}/v1/voices",
+                data={"voice_id": voice_id},
+                files={"file": ("reference.wav", wav, "audio/wav")},
+            )
+            response.raise_for_status()
+
+    async def speak(
+        self,
+        text: str,
+        language: str,
+        voice_id: str | None = None,
+        speed: float = 1.0,
+    ):
+        """Yield raw PCM16 mono 24 kHz chunks as the sidecar synthesizes them."""
+        if time.monotonic() < self._circuit_open_until:
+            raise RuntimeError("Spoken translation circuit is open")
+        self._active_requests += 1
+        try:
+            timeout = httpx.Timeout(10.0, read=max(10.0, len(text) / 5))
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream(
+                    "POST",
+                    f"{self.base_url}/v1/speech",
+                    json={"text": text, "language": language, "voice_id": voice_id, "speed": speed},
+                ) as response:
+                    response.raise_for_status()
+                    carry = b""
+                    async for chunk in response.aiter_bytes():
+                        data = carry + chunk
+                        whole = len(data) - len(data) % 2
+                        carry = data[whole:]
+                        if whole:
+                            yield data[:whole]
+            self._circuit_open_until = 0.0
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {' '.join(str(exc).split())[:120]}"
+            self._circuit_open_until = time.monotonic() + self.circuit_cooldown_seconds
+            raise
+        finally:
+            self._active_requests -= 1
+
+    def retry_after_seconds(self) -> float:
+        return max(0.5, self._circuit_open_until - time.monotonic())
+
+
 class SpeechmaticsBatchClient:
     """Use the proven v1 Speechmatics adapter as a v2 cloud finalizer."""
 

@@ -5,8 +5,10 @@ description = "Venue-edge Arabic transcription, Islamic reference review, and li
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "argon2-cffi==25.1.0",
+  "audiotsm==0.1.2",
   "fastapi==0.115.12",
   "httpx==0.28.1",
+  "lameenc==1.9.0",
   "onnxruntime==1.28.0",
   "pydantic==2.11.4",
   "python-dotenv==1.2.2",
