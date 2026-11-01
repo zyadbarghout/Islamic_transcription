@@ -18,11 +18,12 @@ import httpx
 
 def live_stack_memory_gb() -> float:
     output = subprocess.check_output(
-        ["ps", "-axo", "rss=,command="],
+        # -e/-o work with both macOS ps and Linux procps (the PC under WSL2).
+        ["ps", "-eo", "rss=,args="],
         text=True,
     )
     rss_kb = 0
-    markers = ("argmax-cli", "llama-server", "cohere", "uvicorn app.main")
+    markers = ("argmax-cli", "llama-server", "cohere", "nemotron_cuda_server", "uvicorn app.main")
     for line in output.splitlines():
         if not any(marker in line for marker in markers):
             continue

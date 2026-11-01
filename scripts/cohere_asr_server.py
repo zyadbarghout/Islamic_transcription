@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback-only MLX server for Cohere Transcribe Arabic.
+"""Loopback-only server for Cohere Transcribe Arabic (MLX on a Mac, CUDA elsewhere).
 
 The service accepts only in-memory 16 kHz PCM WAV uploads and never writes
 audio to disk. It intentionally exposes the small OpenAI-compatible subset
@@ -12,6 +12,7 @@ import asyncio
 import io
 import os
 import resource
+import sys
 import threading
 import time
 import wave
@@ -22,8 +23,16 @@ import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from starlette.formparsers import MultiPartParser
 from starlette.responses import JSONResponse
-from mlx_audio.stt import load
 from scripts.cohere_verification import transcribe_with_evidence
+
+# MLX on Apple silicon; transformers on CUDA everywhere else (the Windows PC
+# runs this under WSL2). Both expose the same model methods to the verifier.
+BACKEND = os.getenv("COHERE_ASR_BACKEND") or ("mlx" if sys.platform == "darwin" else "cuda")
+if BACKEND == "mlx":
+    from mlx_audio.stt import load
+else:
+    from scripts.cohere_cuda_runtime import load
+PROVIDER = "cohere-arabic-mlx" if BACKEND == "mlx" else "cohere-arabic-cuda"
 
 
 MODEL_ID = os.getenv(
@@ -45,8 +54,9 @@ HARD_TIMEOUT_SECONDS = max(
 
 
 def peak_rss_gb() -> float:
-    # macOS reports ru_maxrss in bytes.
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**3
+    # macOS reports ru_maxrss in bytes, Linux in kilobytes.
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / 1024**3 if sys.platform == "darwin" else peak / 1024**2
 
 
 def decode_pcm_wav(payload: bytes) -> tuple[np.ndarray, int]:
@@ -64,7 +74,7 @@ def decode_pcm_wav(payload: bytes) -> tuple[np.ndarray, int]:
 
 
 def warm_up(loaded: Any) -> None:
-    """Compile the MLX graphs once before the server accepts requests.
+    """Run one decode before the server accepts requests (MLX compile, CUDA kernels).
 
     The first real decode after a load took ~6 s (RTF 0.46) instead of ~0.5 s.
     In a live session that cold decode missed the comparison window and could
@@ -121,7 +131,7 @@ async def bounded_audio_upload(request: Request, call_next):
 async def health() -> dict[str, Any]:
     return {
         "ready": model is not None,
-        "provider": "cohere-arabic-mlx",
+        "provider": PROVIDER,
         "model": MODEL_ID,
         "peak_rss_gb": peak_rss_gb(),
         "last_profile": last_profile,
@@ -159,11 +169,11 @@ async def transcribe(
     audio_seconds = len(audio) / sample_rate
     started = time.perf_counter()
     async with inference_lock:
-        # Keep MLX work on this service's event-loop thread. Requests are
-        # serialized because concurrent Metal decodes increase latency and RAM.
-        # MLX generation is synchronous and cannot be cancelled by a client
+        # Keep model work on this service's event-loop thread. Requests are
+        # serialized because concurrent decodes increase latency and memory.
+        # Generation is synchronous and cannot be cancelled by a client
         # disconnect. A hard watchdog exits only this sidecar if generation
-        # wedges; launchd immediately starts a clean process, preventing one
+        # wedges; the supervisor (launchd, or the backend's launcher) starts a clean process, preventing one
         # abandoned request from blocking health checks and all future finals.
         requested_deadline = (
             deadline_seconds
