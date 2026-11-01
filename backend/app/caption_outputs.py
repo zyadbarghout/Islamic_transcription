@@ -209,12 +209,21 @@ class CaptionOutputs:
         next_due: datetime | None = None
         with self.store._lock, self.store._write() as db:
             segments = self.store.segments(session_id)
+            # The segment queue skips a caption held for review after a few
+            # seconds and publishes the ones behind it. Once a later caption
+            # is published, an earlier unpublished one must not hold this
+            # language's outputs either: it froze spoken translation (and the
+            # overlay) for the rest of a session after one held caption.
+            last_published = max(
+                (index for index, segment in enumerate(segments) if segment.published), default=-1
+            )
             for locale in session.target_locales:
                 blocked = False
-                for segment in segments:
+                for index, segment in enumerate(segments):
+                    passed = index < last_published
                     row = db.execute("SELECT * FROM caption_outputs WHERE segment_id=? AND locale=?", (str(segment.id), locale)).fetchone()
                     if row is None:
-                        if not segment.published:
+                        if not segment.published and not passed:
                             blocked = True
                         continue
                     candidate = CaptionOutput.model_validate_json(row["candidate_json"])
@@ -229,7 +238,7 @@ class CaptionOutputs:
                         ))
                     )
                     if not ready or (blocked and previous is None):
-                        if previous is None:
+                        if previous is None and not passed:
                             blocked = True
                         continue
                     if due > now:
