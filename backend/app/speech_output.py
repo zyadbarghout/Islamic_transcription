@@ -607,6 +607,18 @@ class SpeechOutputs:
                 if self._sessions.get(state.session_id) is not state:
                     return  # every locale was muted
 
+    async def use_voice(self, session_id: UUID, voice_id: str) -> bool:
+        """Switch a running session to a consented voice from the next cue on."""
+        state = self._sessions.get(session_id)
+        if state is None:
+            return False  # saved on the session; used when speech starts
+        await self.tts.register_voice(voice_id, self.voices.reference_wav(voice_id))
+        state.voice_id = voice_id
+        state.voice = "cloned"
+        for entry in state.locales.values():
+            entry.scheduler.voice_id = voice_id
+        return True
+
     def listen(self, session: LiveSession, locale: str) -> AudioListener | None:
         self.reconcile(session)
         state = self._sessions.get(session.id)

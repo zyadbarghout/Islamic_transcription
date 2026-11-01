@@ -54,6 +54,7 @@ from .live_models import (
 from .live_service import CaptureConflict, live_runtime, venue_tls_ca_path
 from .live_store import RevisionConflict
 from .media_sources import MediaSourceInfo, MediaSourceRequest, media_sources
+from .live_providers import LocalTtsClient
 from .voice_profiles import (
     MAX_SAMPLE_BYTES,
     VOICE_ID_PATTERN,
@@ -366,6 +367,14 @@ def list_sessions() -> list[LiveSession]:
     return live_runtime.store.sessions()
 
 
+def _check_spoken_language_count(locales: list[str]) -> None:
+    limit = LocalTtsClient.max_languages()
+    if len(locales) > limit:
+        raise HTTPException(
+            422, "This computer can speak one translation language at a time; choose English or German",
+        )
+
+
 @router.post(
     "/sessions",
     response_model=LiveSession,
@@ -373,6 +382,7 @@ def list_sessions() -> list[LiveSession]:
     dependencies=[Depends(live_auth.require_admin)],
 )
 async def create_session(body: LiveSessionCreate) -> LiveSession:
+    _check_spoken_language_count(body.spoken_locales)
     if body.speech_voice_id is not None:
         try:
             voice_profiles.get(body.speech_voice_id)
@@ -473,6 +483,7 @@ async def update_publication_settings(
         if body.spoken_locales is not None:
             if any(locale not in session.target_locales for locale in body.spoken_locales):
                 raise HTTPException(422, "Spoken languages must be caption languages")
+            _check_spoken_language_count(body.spoken_locales)
             session = live_runtime.store.set_spoken_locales(session_id, body.spoken_locales)
             live_runtime.speech.reconcile(session)
             live_runtime.broker.publish(
@@ -500,8 +511,49 @@ async def speech_status(session_id: UUID) -> dict:
     return {
         "spoken_locales": session.spoken_locales,
         "tts": await live_runtime.tts.status(),
+        "capture": live_runtime.voice_capture.status(session_id),
         **live_runtime.speech.status(session_id),
     }
+
+
+class LiveVoiceCaptureRequest(BaseModel):
+    speaker_name: str = ""
+    recorded_by: str = ""
+    consent_text: str = ""
+    consent_accepted: bool = False
+    intended_use: str = ""
+
+
+@router.post(
+    "/sessions/{session_id}/voice-capture",
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def start_voice_capture(session_id: UUID, body: LiveVoiceCaptureRequest) -> dict:
+    """Clone the speaker's voice from this session's audio, with his consent."""
+    from datetime import date
+
+    from pydantic import ValidationError
+
+    session = _session_or_404(session_id)
+    if session.status in {"ending", "ended"}:
+        raise HTTPException(409, "This session has ended")
+    try:
+        consent = VoiceConsent(**body.model_dump(), recorded_on=date.today())
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors(include_url=False, include_context=False)) from exc
+    live_runtime.store.audit(session_id, "voice_capture.started", "moderator", {
+        "speaker_name": consent.speaker_name, "recorded_by": consent.recorded_by,
+    })
+    return live_runtime.voice_capture.start(session_id, consent)
+
+
+@router.delete(
+    "/sessions/{session_id}/voice-capture",
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def cancel_voice_capture(session_id: UUID) -> dict:
+    _session_or_404(session_id)
+    return live_runtime.voice_capture.cancel(session_id)
 
 
 @router.get("/sessions/{session_id}/audio/{locale}.mp3")

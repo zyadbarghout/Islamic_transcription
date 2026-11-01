@@ -333,9 +333,19 @@ export interface SpeechLocaleStatus {
   dropped_chunks: number;
 }
 
+export interface VoiceCaptureStatus {
+  state: "idle" | "collecting" | "saving" | "ready" | "failed" | "cancelled";
+  collected_seconds: number;
+  target_seconds: number;
+  voice_id?: string | null;
+  speaker_name?: string;
+  message?: string | null;
+}
+
 export interface SpeechStatus {
   spoken_locales: TargetLocale[];
-  tts: { available: boolean; configured: boolean; model?: string | null };
+  tts: { available: boolean; configured: boolean; model?: string | null; max_languages?: number };
+  capture?: VoiceCaptureStatus;
   active: boolean;
   voice: "cloned" | "neutral" | null;
   locales: Partial<Record<TargetLocale, SpeechLocaleStatus>>;
@@ -343,7 +353,13 @@ export interface SpeechStatus {
 
 export interface Readiness {
   ready: boolean;
-  tts?: { available: boolean; configured: boolean; server_available?: boolean; model?: string | null };
+  tts?: {
+    available: boolean;
+    configured: boolean;
+    server_available?: boolean;
+    model?: string | null;
+    max_languages?: number;
+  };
   local_asr: {
     available: boolean;
     configured?: boolean;

@@ -1614,6 +1614,19 @@ class LocalTtsClient:
 
     sample_rate = 24_000
 
+    @staticmethod
+    def max_languages() -> int:
+        """Languages this machine can speak at once without falling behind.
+
+        On the M1 Pro (MLX), German fell 21 -> 29 s behind the captions in the
+        first live test with English and German together next to Nemotron and
+        Cohere, so a Mac speaks one language. A CUDA PC may speak both.
+        """
+        configured = os.getenv("TTS_MAX_LANGUAGES", "").strip()
+        if configured.isdigit():
+            return max(1, min(2, int(configured)))
+        return 1 if sys.platform == "darwin" else 2
+
     def __init__(self) -> None:
         self.base_url = local_sidecar_url(
             os.getenv("TTS_URL", "http://127.0.0.1:50063"),
@@ -1665,6 +1678,7 @@ class LocalTtsClient:
             "circuit_open": circuit_open,
             "last_error": self.last_error,
             "speech_sessions": len(self._sessions),
+            "max_languages": self.max_languages(),
         }
 
     async def warm_for_session(self, session_id: str) -> bool:

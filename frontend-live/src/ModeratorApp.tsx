@@ -17,6 +17,7 @@ import QRCode from "qrcode";
 import { api, connectEvents, type EventConnection } from "./api";
 import { OutputsPanel } from "./OutputsPanel";
 import { VoiceProfilesDrawer } from "./VoiceProfiles";
+import { LiveVoiceCapture } from "./LiveVoiceCapture";
 import { upsertOutput } from "./captionOutputState";
 import {
   CaptureInUseError,
@@ -2400,7 +2401,9 @@ export function ModeratorApp() {
                                     ...setup,
                                     spoken_locales: checked
                                       ? setup.spoken_locales.filter((value) => value !== locale)
-                                      : [...setup.spoken_locales, locale],
+                                      : (readiness?.tts?.max_languages ?? 2) < 2
+                                        ? [locale]
+                                        : [...setup.spoken_locales, locale],
                                   })
                                 }
                               />
@@ -2436,6 +2439,8 @@ export function ModeratorApp() {
                         {readiness?.tts && !readiness.tts.configured && !readiness.tts.available
                           ? t("The voice engine is not installed on this computer; captions run without speech.")
                           : t("Phones can listen to the published translation. Speech follows the captions and never delays them.")}
+                        {(readiness?.tts?.max_languages ?? 2) < 2 &&
+                          ` ${t("This computer speaks one language at a time.")}`}
                       </small>
                     </fieldset>
                   </div>
@@ -2914,6 +2919,12 @@ export function ModeratorApp() {
                         : t("Neutral AI voice")}
                       {speechStatus && !speechStatus.tts.available && ` · ${t("voice engine not ready")}`}
                     </p>
+                    <LiveVoiceCapture
+                      sessionId={session.id}
+                      status={speechStatus?.capture}
+                      disabled={session.status === "ending"}
+                      onError={(message) => setError(message)}
+                    />
                     {session.target_locales.map((locale) => {
                       const spoken = session.spoken_locales?.includes(locale) ?? false;
                       const live = speechStatus?.locales?.[locale];
@@ -2941,7 +2952,9 @@ export function ModeratorApp() {
                               void updateSpokenLocales(
                                 spoken
                                   ? (session.spoken_locales ?? []).filter((value) => value !== locale)
-                                  : [...(session.spoken_locales ?? []), locale],
+                                  : (speechStatus?.tts.max_languages ?? 2) < 2
+                                    ? [locale]
+                                    : [...(session.spoken_locales ?? []), locale],
                               )
                             }
                             type="button"

@@ -28,7 +28,8 @@ from .caption_outputs import CaptionOutputs, source_key
 from .caption_boundaries import choose_caption_boundaries
 from .system_memory import memory_status
 from .speech_output import SpeechOutputs
-from .voice_profiles import voice_profiles
+from .voice_capture import VoiceCapture
+from .voice_profiles import VoiceConsent, voice_profiles
 from sacrebleu.metrics import CHRF
 from .review_corrections import rebase_candidates
 from .live_broker import LiveEventBroker
@@ -9391,6 +9392,9 @@ class LiveAudioStream:
             retained_pcm,
             origin_seconds=(packet.start_sample - gap_before_samples) / 16_000,
         )
+        capture = getattr(self.pipeline, "voice_capture", None)
+        if capture is not None:
+            capture.feed(self.session.id, bytes(packet.pcm))
         self.ring.append(packet)
         self._ring_bytes += len(packet.pcm)
         self._queued_bytes += len(packet.pcm)
@@ -10287,6 +10291,9 @@ class LiveRuntime:
             adaptive_finalizer=self.cohere_asr,
         )
         self.pipeline.acoustic_checkpoint_request = self.request_acoustic_checkpoint
+        # Clone the speaker's voice from the live audio once he has consented.
+        self.voice_capture = VoiceCapture(self._voice_sample_ready)
+        self.pipeline.voice_capture = self.voice_capture
         self._active_audio: dict[UUID, ActiveAudioLease] = {}
         self._audio_lock = asyncio.Lock()
         self._capture_generation = 0
@@ -11086,7 +11093,20 @@ class LiveRuntime:
         # responsive and, if needed, opens the next capture generation.
         self._schedule_audio_close(session_id, current.stream)
 
+    async def _voice_sample_ready(self, session_id: UUID, consent: VoiceConsent, wav: bytes) -> str:
+        """Save a live-captured consented sample and speak in that voice."""
+        profile = voice_profiles.create(consent, wav)
+        self.store.audit(session_id, "voice_profile.created", "moderator", {
+            "voice_id": profile.id, "speaker_name": consent.speaker_name,
+            "recorded_by": consent.recorded_by, "intended_use": consent.intended_use,
+            "source": "live session",
+        })
+        self.store.set_speech_voice(session_id, profile.id)
+        await self.speech.use_voice(session_id, profile.id)
+        return profile.id
+
     async def stop_session_audio(self, session_id: UUID) -> None:
+        self.voice_capture.forget(session_id)
         async with self._audio_lock:
             current = self._active_audio.pop(session_id, None)
             if current and current.expiry_task is not None:

@@ -5685,6 +5685,15 @@ input[type="radio"] {
 .speech-card p { margin: 0; color: var(--muted); font-size: 9px; }
 .speech-card__row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 11px; }
 .speech-card__row small { color: var(--muted); font-size: 10px; }
+.live-voice-capture { display: grid; gap: 6px; }
+.live-voice-capture.speech-card__row { grid-template-columns: minmax(0, 1fr) auto; }
+.live-voice-capture [role="alert"] { color: var(--danger, #b42318); }
+.live-voice-capture__form { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+.live-voice-capture__form label { display: grid; gap: 3px; font-size: 11px; }
+.live-voice-capture__form .checkbox { display: flex; align-items: center; gap: 6px; }
+.live-voice-capture__consent { font-size: 10px; line-height: 1.4; }
+.live-voice-capture__form small { color: var(--muted); font-size: 10px; }
+.live-voice-capture__actions { display: flex; gap: 8px; }
 .voice-profiles { display: grid; gap: 18px; }
 .voice-profile-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .voice-profile-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }

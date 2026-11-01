@@ -5,9 +5,9 @@ import { useI18n } from "./i18n";
 import { StudioDrawer } from "./StudioShell";
 import type { VoiceProfile } from "./types";
 
-const DEFAULT_CONSENT =
+export const DEFAULT_CONSENT =
   "I agree that a recording of my voice is used to create an AI voice that speaks the English and German translation of my khutbahs to listeners at this venue. I can withdraw this consent at any time and the recording will be deleted.";
-const DEFAULT_USE = "Spoken English and German translation of this speaker's khutbahs at this venue";
+export const DEFAULT_USE = "Spoken English and German translation of this speaker's khutbahs at this venue";
 
 function today(): string {
   return new Date().toISOString().slice(0, 10);

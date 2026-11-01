@@ -488,6 +488,12 @@ class LiveStore:
         self.audit(session_id, "session.spoken_locales_changed", "moderator", {"spoken_locales": locales})
         return self.session(session_id)
 
+    def set_speech_voice(self, session_id: UUID, voice_id: str | None) -> LiveSession:
+        with self._lock, self._write() as db:
+            db.execute("UPDATE live_sessions SET speech_voice_id=? WHERE id=?", (voice_id, str(session_id)))
+        self.audit(session_id, "session.speech_voice_changed", "moderator", {"voice_id": voice_id})
+        return self.session(session_id)
+
     def revoke_output_tokens(self, session_id: UUID) -> LiveSession:
         with self._lock, self._write() as db:
             db.execute("UPDATE live_sessions SET output_token_version=output_token_version+1 WHERE id=?", (str(session_id),))
