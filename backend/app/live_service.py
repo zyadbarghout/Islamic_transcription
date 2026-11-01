@@ -5523,6 +5523,8 @@ class LivePipeline:
         chosen = finalizer if selection.use_cohere else nemo
         changed = normalize_arabic(chosen.text) != selected_normalized
         disagreement = selection.hold
+        # An obvious correction means Cohere's missing words were only a stutter.
+        keep_incomplete = not selection.reason.endswith("+obvious_correction")
         current = self.store.segment(segment.id)
         updated = self.store.update_segment(
             segment.id,
@@ -5547,7 +5549,7 @@ class LivePipeline:
                                     "asr_audio_gap",
                                     "audio_gap",
                                     "asr_sanitizer_removed_content",
-                                    "asr_verification_incomplete",
+                                    *(["asr_verification_incomplete"] if keep_incomplete else []),
                                 }
                             ],
                             *(
@@ -5570,7 +5572,7 @@ class LivePipeline:
                             in {
                                 "asr_audio_gap",
                                 "asr_sanitizer_removed_content",
-                                "asr_verification_incomplete",
+                                *(["asr_verification_incomplete"] if keep_incomplete else []),
                             }
                         ],
                         *(

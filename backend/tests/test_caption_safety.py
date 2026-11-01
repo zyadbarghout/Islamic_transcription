@@ -419,6 +419,12 @@ def test_obvious_corrections_are_applied_and_meaningful_changes_stay_for_review(
     assert obvious_correction("أما بعد ما بعد فأوصيكم أيها الناس", "أما بعد فأوصيكم أيها الناس")[0]
     assert obvious_correction("عباد الله عباد الله اتقوا الله", "عباد الله اتقوا الله")[0]
     assert obvious_correction("إن الله غفور رحيم رحيم", "إن الله غفور رحيم")[0]
+    # A stutter that restarts clipped: the aligner cuts "البل عليه في".
+    assert obvious_correction("شدد عليه في البل عليه في البلاء", "شدد عليه في البلاء")[0]
+    # Du'a lines are said two or three times on purpose (sermon 33's reference
+    # has this one three times): an exact repeat of 3+ words stays held.
+    assert not obvious_correction(
+        "اللهم أعز الإسلام والمسلمين اللهم أعز الإسلام والمسلمين", "اللهم أعز الإسلام والمسلمين")[0]
     # These change what is said, so a person decides.
     assert not obvious_correction("فاتقوا الله يا عباد الله", "فاتقوا الله يا عباد")[0]
     assert not obvious_correction("لا إله إلا الله", "إله إلا الله")[0]

@@ -4,7 +4,7 @@ import json
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -162,16 +162,39 @@ def trim_previous_verification_overlap(
 MAX_OBVIOUS_EDITS = 4
 
 
+def _same_word(a: str, b: str) -> bool:
+    """Equal, near-identical spelling, or a clipped restart of the same word."""
+    if a == b:
+        return True
+    if min(len(a), len(b)) >= 2 and (a.startswith(b) or b.startswith(a)):
+        return True
+    return SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.8
+
+
 def _repeats_neighbour(run: list[str], live: list[str], start: int, end: int) -> bool:
-    """A dropped run repeats the words beside it, allowing a clipped first word
-    ("ما بعد" after "اما بعد": the stutter restarts mid-word)."""
+    """A dropped run repeats the words around where it was cut out.
+
+    Stutters restart anywhere: "اما بعد ما بعد" (repeat with a clipped first
+    word), "عليه في البل عليه في البلاء" (the aligner cuts "البل عليه في", a
+    rotation of the repeated "عليه في البل"), or "وأن يظل … وأن يضل" (one
+    letter misheard). The run, rotated, must match the same number of words
+    of the remaining text spanning the cut.
+    """
     size = len(run)
-    for neighbour in (live[max(0, start - size):start], live[end:end + size]):
-        if len(neighbour) != size:
+    remaining = live[:start] + live[end:]
+    for shift in range(size + 1):
+        window = remaining[start - shift: start - shift + size] if start - shift >= 0 else []
+        if len(window) != size:
             continue
-        if neighbour == run:
-            return True
-        if neighbour[1:] == run[1:] and len(run[0]) >= 2 and neighbour[0].endswith(run[0]):
+        turn = (size - shift) % size
+        rotated = run[turn:] + run[:turn]
+        if not all(_same_word(x, y) for x, y in zip(rotated, window)):
+            continue
+        # Exact repeats of three or more words are usually deliberate: du'a
+        # lines are said two or three times ("اللهم أعز الإسلام والمسلمين" x3
+        # in sermon 33), and dropping one loses real words. Stutters are
+        # short or restart clipped/misheard.
+        if size <= 2 or rotated != window:
             return True
     return False
 
@@ -184,8 +207,9 @@ def obvious_correction(live_text: str, verifier_text: str) -> tuple[bool, str]:
     to one word. Those are safe to apply without a human, so the caption is
     published instead of blocking the queue. Every edit must be one of:
 
-    - dropping a run of up to six words that repeats the words right before
-      or after it (a stutter, possibly restarting mid-word);
+    - dropping a stutter: a run that repeats the words around it, either at
+      most two words long or restarting clipped/misheard (exact repeats of
+      three or more words are often deliberate du'a lines and stay held);
     - replacing words with near-identical spellings (ratio >= 0.8 each);
     - joining or splitting words without changing their letters.
 
@@ -199,14 +223,11 @@ def obvious_correction(live_text: str, verifier_text: str) -> tuple[bool, str]:
         return False, "latin script"
     if set(_DIGITS.findall(live_text)) != set(_DIGITS.findall(verifier_text)):
         return False, "number differs"
-    # Stutters and split words the selector already discounts.
-    cleaned = comparable_live_text(live_text, verifier_text)
-    stutter_removed = normalize_arabic(cleaned) != normalize_arabic(live_text)
-    live = normalize_arabic(cleaned).split()
+    live = normalize_arabic(live_text).split()
     verifier = normalize_arabic(verifier_text).split()
     if not live or not verifier:
         return False, "empty"
-    edits = int(stutter_removed)
+    edits = 0
     stutter = [False] * len(live)
     for tag, i1, i2, j1, j2 in SequenceMatcher(None, live, verifier, autojunk=False).get_opcodes():
         if tag == "equal":
@@ -488,8 +509,35 @@ class AsrSelectionPolicy:
         if cleaned != segment.arabic_text:
             decision = self._choose(cleaned, cohere_text, **scores)
             if decision.use_cohere:
-                return decision
-        return self._choose(segment.arabic_text, cohere_text, **scores)
+                return self._resolve_obvious(segment.arabic_text, cohere_text, decision, **scores)
+        decision = self._choose(segment.arabic_text, cohere_text, **scores)
+        return self._resolve_obvious(segment.arabic_text, cohere_text, decision, **scores)
+
+    @staticmethod
+    def _resolve_obvious(
+        live_text: str,
+        cohere_text: str,
+        decision: CandidateDecision,
+        *,
+        risk_score: float,
+        nemo_sacred_score: float,
+        cohere_sacred_score: float,
+    ) -> CandidateDecision:
+        """Apply a correction a reviewer would click without thinking.
+
+        Every path that holds a caption asks this selector, so the rule lives
+        here: a held caption whose only differences are obvious edits (see
+        obvious_correction) takes Cohere's wording, unless that weakens a
+        sacred-text match.
+        """
+        if not decision.hold:
+            return decision
+        if cohere_sacred_score < nemo_sacred_score:
+            return decision
+        obvious, why = obvious_correction(live_text, cohere_text)
+        if not obvious:
+            return decision
+        return replace(decision, use_cohere=True, hold=False, reason=f"{decision.reason}+obvious_correction")
 
     def _choose(
         self,
