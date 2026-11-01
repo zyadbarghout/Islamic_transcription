@@ -1,0 +1,178 @@
+"""Qwen3-TTS engines for spoken translation: MLX on a Mac, CUDA on a PC.
+
+Both expose the same small surface to scripts/tts_server.py:
+
+- ``register_voice(voice_id, wav_path)`` caches a speaker from a reference
+  recording. Cloning uses the speaker-embedding ("x-vector") mode, which needs
+  no transcript. That suits an Arabic reference with English/German output.
+- ``stream(text, language, voice_id)`` yields float32 mono chunks at
+  ``sample_rate`` (24 kHz). MLX streams within a sentence; the CUDA package
+  returns whole clips, so it is fed one sentence at a time.
+
+``voice_id=None`` is the neutral voice. The Base model has no built-in
+speaker: unconditioned, it picks a new timbre per caption (median pitch
+90-209 Hz across six captions). So the neutral voice is cloned from
+``assets/tts/neutral-voice.flac``, a synthetic voice the model itself made
+(no real person), which held 96-117 Hz across twelve captions.
+``TTS_NEUTRAL_REFERENCE`` overrides it.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import threading
+from pathlib import Path
+from typing import Iterator
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLE_RATE = 24_000
+NEUTRAL_REFERENCE = ROOT / "assets" / "tts" / "neutral-voice.flac"
+# Phase 0 on the M1 Pro (docs/evaluation.md): the 0.6B Base model quantized to
+# 6 bits locally by install_tts.sh keeps up with English and German together
+# (0.60 s per audio second with cloning, 1.3 GB). bf16 needs 0.76.
+MAC_MODEL_DIR = ROOT / "models" / "qwen3-tts-0.6b-base-6bit"
+
+
+def default_model() -> str:
+    import sys
+
+    if os.getenv("TTS_MODEL"):
+        return os.environ["TTS_MODEL"]
+    if sys.platform == "darwin":
+        return str(MAC_MODEL_DIR) if MAC_MODEL_DIR.is_dir() else "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16"
+    return "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+
+
+def neutral_reference() -> Path | None:
+    configured = os.getenv("TTS_NEUTRAL_REFERENCE")
+    path = Path(configured) if configured else NEUTRAL_REFERENCE
+    return path if path.is_file() else None
+LANGUAGES = {"en": "english", "de": "german"}
+SENTENCE_END = re.compile(r"(?<=[.!?;:])\s+")
+
+
+def sentences(text: str) -> list[str]:
+    parts = [part.strip() for part in SENTENCE_END.split(text.strip()) if part.strip()]
+    return parts or ([text.strip()] if text.strip() else [])
+
+
+def load_reference(path: str | Path) -> np.ndarray:
+    import soundfile
+
+    audio, rate = soundfile.read(str(path), dtype="float32", always_2d=True)
+    audio = audio.mean(axis=1)
+    if rate != SAMPLE_RATE:
+        # Linear resampling is enough for a speaker embedding.
+        positions = np.linspace(0, len(audio) - 1, int(len(audio) * SAMPLE_RATE / rate))
+        audio = np.interp(positions, np.arange(len(audio)), audio).astype(np.float32)
+    return audio
+
+
+class MlxEngine:
+    backend = "mlx"
+
+    def __init__(self, model_id: str) -> None:
+        import mlx.core as mx
+        from mlx_audio.tts.utils import load_model
+
+        self.mx = mx
+        self.model_id = model_id
+        self.model = load_model(model_id)
+        self.sample_rate = int(getattr(self.model, "sample_rate", SAMPLE_RATE))
+        self.languages = [code for code, name in LANGUAGES.items()
+                          if name in getattr(self.model, "supported_languages", [name])]
+        self.voices: dict[str, object] = {}
+        self.lock = threading.Lock()
+        speakers = getattr(self.model.config, "spk_id", None) or {}
+        wanted = os.getenv("TTS_NEUTRAL_SPEAKER", "").lower()
+        self.neutral_speaker = wanted if wanted and wanted in speakers else None
+        reference = neutral_reference()
+        if self.neutral_speaker is None and reference is not None:
+            self.register_voice("__neutral__", reference)
+
+    def register_voice(self, voice_id: str, wav_path: str | Path) -> None:
+        reference = self.mx.array(load_reference(wav_path))
+        with self.lock:
+            embedding = self.model.extract_speaker_embedding(reference)
+            self.mx.eval(embedding)
+        self.voices[voice_id] = (reference, embedding)
+
+    def stream(self, text: str, language: str, voice_id: str | None) -> Iterator[np.ndarray]:
+        kwargs: dict = {
+            "lang_code": LANGUAGES.get(language, "auto"),
+            "stream": True,
+            # Seconds of audio per streamed chunk: shorter starts sooner, longer
+            # costs less decoder overlap (see docs/spoken-translation.md).
+            "streaming_interval": float(os.getenv("TTS_STREAM_INTERVAL", "0.32")),
+        }
+        voice = self.voices.get(voice_id or "") or (None if self.neutral_speaker else self.voices.get("__neutral__"))
+        if voice is not None:
+            reference, embedding = voice
+            kwargs["ref_audio"] = reference
+        elif self.neutral_speaker:
+            kwargs["voice"] = self.neutral_speaker
+        with self.lock:
+            original = self.model.extract_speaker_embedding
+            if voice is not None:
+                # The embedding was computed at registration; reuse it.
+                self.model.extract_speaker_embedding = lambda *_args, **_kwargs: embedding
+            try:
+                for result in self.model.generate(text=text, **kwargs):
+                    yield np.asarray(result.audio, dtype=np.float32)
+            finally:
+                self.model.extract_speaker_embedding = original
+
+
+class CudaEngine:
+    backend = "cuda"
+
+    def __init__(self, model_id: str) -> None:
+        import torch
+        from qwen_tts import Qwen3TTSModel
+
+        self.model_id = model_id
+        dtype = getattr(torch, os.getenv("TTS_DTYPE", "bfloat16"))
+        self.model = Qwen3TTSModel.from_pretrained(model_id, device_map="cuda:0", dtype=dtype)
+        self.sample_rate = SAMPLE_RATE
+        supported = [name.lower() for name in getattr(self.model, "get_supported_languages", lambda: [])()]
+        self.languages = [code for code, name in LANGUAGES.items() if not supported or name in supported]
+        self.voices: dict[str, object] = {}
+        self.lock = threading.Lock()
+        reference = neutral_reference()
+        if reference is not None:
+            self.register_voice("__neutral__", reference)
+
+    def register_voice(self, voice_id: str, wav_path: str | Path) -> None:
+        reference = load_reference(wav_path)
+        with self.lock:
+            prompt = self.model.create_voice_clone_prompt(
+                ref_audio=(reference, SAMPLE_RATE), ref_text=None, x_vector_only_mode=True,
+            )
+        self.voices[voice_id] = prompt
+
+    def stream(self, text: str, language: str, voice_id: str | None) -> Iterator[np.ndarray]:
+        prompt = self.voices.get(voice_id or "") or self.voices.get("__neutral__")
+        if prompt is None:
+            raise RuntimeError("No voice: assets/tts/neutral-voice.flac is missing and no voice is registered")
+        for sentence in sentences(text):
+            with self.lock:
+                wavs, rate = self.model.generate_voice_clone(
+                    text=sentence, language=LANGUAGES.get(language, "auto").title(),
+                    voice_clone_prompt=prompt,
+                )
+            audio = np.asarray(wavs[0], dtype=np.float32)
+            if rate != SAMPLE_RATE:
+                positions = np.linspace(0, len(audio) - 1, int(len(audio) * SAMPLE_RATE / rate))
+                audio = np.interp(positions, np.arange(len(audio)), audio).astype(np.float32)
+            yield audio
+
+
+def load_tts(model_id: str | None = None, backend: str | None = None):
+    import sys
+
+    model_id = model_id or default_model()
+    backend = backend or os.getenv("TTS_BACKEND") or ("mlx" if sys.platform == "darwin" else "cuda")
+    return MlxEngine(model_id) if backend == "mlx" else CudaEngine(model_id)
