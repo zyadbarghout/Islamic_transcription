@@ -10,6 +10,7 @@ import inspect
 import json
 import os
 import re
+import sys
 import time
 import tempfile
 import unicodedata
@@ -61,7 +62,12 @@ TranslationReadyCallback = Callable[
 CLOUD_TRANSLATION_RETRY_SECONDS = 60.0
 
 
+# The Cohere sidecar runs on MLX on a Mac and on CUDA elsewhere (WSL2 PC).
+COHERE_PROVIDER = "cohere-arabic-mlx" if sys.platform == "darwin" else "cohere-arabic-cuda"
+
+
 @dataclass(frozen=True)
+
 class TranslationBatchResult:
     translations: dict[TargetLocale, str]
     providers: dict[TargetLocale, str]
@@ -1132,7 +1138,8 @@ class LocalWhisperKitClient:
 
 
 class LocalNemotronClient:
-    """Native FluidAudio Nemotron streaming adapter for Apple silicon."""
+    """Nemotron streaming adapter: the FluidAudio sidecar on Apple silicon or
+    scripts/nemotron_cuda_server.py on an NVIDIA GPU (same protocol)."""
 
     def __init__(self) -> None:
         self.base_url = local_sidecar_url(
@@ -1283,7 +1290,7 @@ class CohereArabicClient:
                 "configured": False,
                 "model": self.model,
                 "device_check": self._device_check(),
-                "provider": "cohere-arabic-mlx",
+                "provider": COHERE_PROVIDER,
                 "url": None,
             }
         circuit_open = time.monotonic() < self._circuit_open_until
@@ -1317,7 +1324,7 @@ class CohereArabicClient:
             "configured": configured,
             "model": self.model,
             "device_check": device_check,
-            "provider": "cohere-arabic-mlx",
+            "provider": COHERE_PROVIDER,
             "url": self.base_url,
             "circuit_open": circuit_open,
             "request_busy": request_busy,

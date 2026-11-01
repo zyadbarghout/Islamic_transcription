@@ -13,6 +13,29 @@ dotenv_value() {
     "$ROOT/.env" "$1"
 }
 
+if [ "$(uname -s)" = "Linux" ]; then
+  # NVIDIA GPU (the Windows PC under WSL2): scripts/nemotron_cuda_server.py
+  # speaks the same protocol as the Swift sidecar.
+  PYTHON="$ROOT/models/nemotron-cuda-runtime/bin/python"
+  if [ ! -x "$PYTHON" ]; then
+    echo "Nemotron CUDA runtime is missing. Run scripts/install_nemotron_cuda.sh." >&2
+    exit 1
+  fi
+  for name in NEMOTRON_NEMO_MODEL NEMOTRON_ATT_CONTEXT NEMOTRON_DTYPE NEMOTRON_LANGUAGE NEMOTRON_CHUNK_MS \
+      NEMOTRON_MANAGER_POOL_SIZE HF_HOME; do
+    eval "current=\${$name:-}"
+    if [ -z "$current" ]; then
+      value=$(dotenv_value "$name")
+      if [ -n "$value" ]; then
+        export "$name=$value"
+      fi
+    fi
+  done
+  cd "$ROOT"
+  exec "$PYTHON" -m uvicorn scripts.nemotron_cuda_server:app \
+    --host 127.0.0.1 --port "${NEMOTRON_PORT:-50062}" --no-access-log --ws-max-size 2097152
+fi
+
 if [ ! -x "$BIN" ]; then
   echo "Nemotron edge is not built. Run scripts/install_edge_runtime.sh." >&2
   exit 1
