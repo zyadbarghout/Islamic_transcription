@@ -2563,3 +2563,136 @@ test("pointing at a caption pauses its countdown until the pointer leaves", asyn
   await expect.poll(stage, { timeout: 8_000 }).toBe("published");
   await request.post(`/api/v2/sessions/${session.id}/end`);
 });
+
+test("phones listen to spoken translation that follows the language picker", async ({
+  page,
+  request,
+}) => {
+  await endActiveSessions(request);
+  const createdResponse = await request.post("/api/v2/sessions", {
+    data: {
+      title: "Spoken translation",
+      speaker: "Imam Test",
+      mode: "local_only",
+      source_locale: "ar-SA",
+      target_locale: "en",
+      target_locales: ["en", "de"],
+      spoken_locales: ["en", "de"],
+      input_profile: "microphone",
+      review_policy: "review_all",
+      phrase_hints: [],
+    },
+  });
+  expect(createdResponse.ok()).toBeTruthy();
+  const session = (await createdResponse.json()) as {
+    id: string;
+    audience_token: string;
+    spoken_locales: string[];
+  };
+  expect(session.spoken_locales).toEqual(["en", "de"]);
+
+  const audienceUrl = `/audience?session=${session.id}&token=${encodeURIComponent(session.audience_token)}`;
+  await page.addInitScript(() => window.localStorage.setItem("iltp-caption-language", "en"));
+  await page.goto(audienceUrl);
+  const listen = page.getByRole("button", { name: "Listen in English" });
+  await expect(listen).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("AI translation voice")).toBeVisible();
+
+  const english = page.waitForResponse((response) => response.url().includes("/audio/en.mp3"));
+  await listen.click();
+  const englishResponse = await english;
+  expect(englishResponse.status()).toBe(200);
+  expect(englishResponse.headers()["content-type"]).toBe("audio/mpeg");
+  expect(englishResponse.headers()["cache-control"]).toBe("no-store");
+  const audio = page.locator(".audience-listen audio");
+  await expect
+    .poll(() => audio.evaluate((element: HTMLAudioElement) => element.readyState), { timeout: 10_000 })
+    .toBeGreaterThanOrEqual(2);
+  await expect(page.getByRole("button", { name: "Stop listening" })).toHaveAttribute("aria-pressed", "true");
+
+  // Published captions are spoken by the (fake) local voice engine.
+  const injected = (await (
+    await request.post(`/api/v2/sessions/${session.id}/segments`, {
+      data: { text: "السلام عليكم ورحمة الله" },
+    })
+  ).json()) as { id: string };
+  await expect
+    .poll(async () => {
+      const segment = (await (await request.get(`/api/v2/segments/${injected.id}`)).json()) as { stage: string };
+      return segment.stage;
+    }, { timeout: 15_000 })
+    .toBe("review_required");
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const current = (await (await request.get(`/api/v2/segments/${injected.id}`)).json()) as { revision: number };
+    const translated = await request.patch(`/api/v2/segments/${injected.id}`, {
+      data: {
+        expected_revision: current.revision,
+        translations: {
+          en: "Peace and the mercy of Allah be upon you.",
+          de: "Friede und Allahs Barmherzigkeit seien mit euch.",
+        },
+      },
+    });
+    if (translated.status() !== 409) break;
+  }
+  const reviewed = (await (await request.get(`/api/v2/segments/${injected.id}`)).json()) as { revision: number };
+  expect(
+    (await request.post(`/api/v2/segments/${injected.id}/publish`, {
+      data: { expected_revision: reviewed.revision },
+    })).ok(),
+  ).toBeTruthy();
+  await expect
+    .poll(async () => {
+      const calls = (await (await request.get("http://127.0.0.1:50064/calls")).json()) as Array<{
+        text: string;
+        language: string;
+      }>;
+      return calls.map((call) => `${call.language}:${call.text}`).sort();
+    }, { timeout: 15_000 })
+    .toEqual([
+      "de:Friede und Allahs Barmherzigkeit seien mit euch.",
+      "en:Peace and the mercy of Allah be upon you.",
+    ]);
+
+  // The stream follows the caption language picker.
+  const german = page.waitForResponse((response) => response.url().includes("/audio/de.mp3"));
+  await page.getByRole("button", { name: "German", exact: true }).click();
+  expect((await german).headers()["content-type"]).toBe("audio/mpeg");
+  await expect
+    .poll(() => audio.evaluate((element: HTMLAudioElement) => element.currentSrc))
+    .toContain("/audio/de.mp3");
+
+  // Muting German mid-session removes Listen for German listeners.
+  const muted = await request.patch(`/api/v2/sessions/${session.id}/publication`, {
+    data: { spoken_locales: ["en"] },
+  });
+  expect(muted.ok()).toBeTruthy();
+  await expect(page.locator(".audience-listen")).toHaveCount(0);
+  await page.getByRole("button", { name: "English", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Listen in English" })).toBeVisible();
+  await request.post(`/api/v2/sessions/${session.id}/end`);
+});
+
+test("listen is offered only when spoken translation is on", async ({ page, request }) => {
+  await endActiveSessions(request);
+  const created = await request.post("/api/v2/sessions", {
+    data: {
+      title: "Captions only",
+      speaker: "Imam Test",
+      mode: "local_only",
+      source_locale: "ar-SA",
+      target_locale: "en",
+      target_locales: ["en"],
+      input_profile: "microphone",
+      review_policy: "review_all",
+      phrase_hints: [],
+    },
+  });
+  expect(created.ok()).toBeTruthy();
+  const session = (await created.json()) as { id: string; audience_token: string };
+  await page.goto(`/audience?session=${session.id}&token=${encodeURIComponent(session.audience_token)}`);
+  await expect(page.getByText("Captions will begin shortly")).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(".audience-listen")).toHaveCount(0);
+  expect((await request.get(`/api/v2/sessions/${session.id}/audio/en.mp3?token=${encodeURIComponent(session.audience_token)}`)).status()).toBe(404);
+  await request.post(`/api/v2/sessions/${session.id}/end`);
+});

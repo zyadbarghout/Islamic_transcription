@@ -2812,7 +2812,8 @@ html[dir="rtl"] .compact-queue button.is-selected { box-shadow: inset -3px 0 var
   gap: 12px;
 }
 .recovery-card,
-.diagnostics-card {
+.diagnostics-card,
+.speech-card {
   min-width: 0;
   padding: 16px;
   border: 1px solid var(--line);
@@ -2821,7 +2822,8 @@ html[dir="rtl"] .compact-queue button.is-selected { box-shadow: inset -3px 0 var
 }
 .recovery-card { display: grid; gap: 10px; }
 .recovery-card strong,
-.diagnostics-card > strong { font-size: 12px; }
+.diagnostics-card > strong,
+.speech-card > strong { font-size: 12px; }
 .recovery-card p { margin: 3px 0 0; color: var(--muted); font-size: 9px; }
 .diagnostics-card .engine-grid { grid-template-columns: 1fr 1fr; }
 .diagnostics-card .engine-grid span { overflow-wrap: anywhere; }
@@ -5651,3 +5653,51 @@ input[type="radio"] {
   .output-actions > * { flex: 1 1 100%; }
   .obs-caption { font-size: min(var(--overlay-size, 46px), 6vw); }
 }
+
+/* Spoken translation */
+.audience-listen {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, .08);
+}
+.audience-listen__button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 8px 16px;
+  border: 1px solid rgba(255, 255, 255, .18);
+  border-radius: 999px;
+  color: #e9eee9;
+  background: rgba(255, 255, 255, .08);
+  font-size: 13px;
+  font-weight: 700;
+}
+.audience-listen__button[aria-pressed="true"] { color: #092118; background: var(--mint); border-color: transparent; }
+.audience-listen__button svg { width: 18px; height: 18px; }
+.audience-listen small { color: #b8c3bd; font-size: 11px; }
+.spoken-translation-field .spoken-voice-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; margin-top: 10px; }
+.speech-card { display: grid; gap: 8px; align-content: start; }
+.speech-card p { margin: 0; color: var(--muted); font-size: 9px; }
+.speech-card__row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 11px; }
+.speech-card__row small { color: var(--muted); font-size: 10px; }
+.voice-profiles { display: grid; gap: 18px; }
+.voice-profile-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.voice-profile-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.voice-profile-list li div { display: grid; gap: 2px; min-width: 0; }
+.voice-profile-list small { color: var(--muted); }
+.voice-profile-form { display: grid; gap: 10px; }
+.voice-profile-form p { margin: 0; color: var(--muted); font-size: 12px; }
+.voice-profile-form label { display: grid; gap: 4px; }
+.voice-profile-form textarea { min-height: 96px; }
+.voice-profile-form .voice-consent-check { display: flex; align-items: flex-start; gap: 8px; }
+.voice-sample-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.voice-sample-upload input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.voice-sample-upload { position: relative; }
+.spoken-translation-field .spoken-voice-row select { min-height: 44px; font-size: 10px; font-weight: 700; }
+.spoken-translation-field > small { font-size: 9px; }
+.voice-profiles .empty-copy { min-height: 0; padding: 14px 0; place-items: start; }

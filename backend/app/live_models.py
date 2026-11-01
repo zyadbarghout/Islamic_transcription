@@ -102,6 +102,11 @@ class LiveSessionCreate(BaseModel):
     # waits for its check; engines without a check show captions at once.
     caption_delivery: CaptionDelivery | None = None
     phrase_hints: list[str] = Field(default_factory=list, max_length=100)
+    # Spoken translation is off unless chosen: the published captions of
+    # these locales are read aloud by the local TTS voice.
+    spoken_locales: list[TargetLocale] = Field(default_factory=list, max_length=2)
+    # A consented voice profile; None is the neutral built-in voice.
+    speech_voice_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
     @model_validator(mode="after")
     def normalize_target_locales(self):
@@ -110,6 +115,9 @@ class LiveSessionCreate(BaseModel):
         targets = self.target_locales or [self.target_locale]
         self.target_locales = list(dict.fromkeys(targets))
         self.target_locale = self.target_locales[0]
+        self.spoken_locales = list(dict.fromkeys(self.spoken_locales))
+        if any(locale not in self.target_locales for locale in self.spoken_locales):
+            raise ValueError("Spoken languages must be caption languages")
         return self
 
     @field_validator("phrase_hints")
@@ -143,6 +151,8 @@ class LiveSession(BaseModel):
     # reconnect/restart preserve one monotonic media timeline.
     audio_sample_cursor: int = Field(default=0, ge=0)
     phrase_hints: list[str] = Field(default_factory=list)
+    spoken_locales: list[TargetLocale] = Field(default_factory=list)
+    speech_voice_id: str | None = None
     status: SessionStatus = "preflight"
     selected_asr: str = "unavailable"
     selected_translation: str = "unavailable"
@@ -555,7 +565,15 @@ class SegmentRestoreRequest(BaseModel):
 
 
 class SessionPublicationPatch(BaseModel):
-    auto_publish_delay_seconds: float = Field(ge=0, le=60)
+    auto_publish_delay_seconds: float | None = Field(default=None, ge=0, le=60)
+    # Mute or unmute spoken translation per language during the session.
+    spoken_locales: list[TargetLocale] | None = Field(default=None, max_length=2)
+
+    @model_validator(mode="after")
+    def require_a_change(self):
+        if self.auto_publish_delay_seconds is None and self.spoken_locales is None:
+            raise ValueError("Nothing to change")
+        return self
 
 
 class TranslationRetryRequest(BaseModel):
@@ -588,6 +606,7 @@ class Readiness(BaseModel):
     translation_engines: dict[str, dict[str, Any]] = Field(default_factory=dict)
     references: dict[str, Any]
     relay: dict[str, Any]
+    tts: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
 
 
