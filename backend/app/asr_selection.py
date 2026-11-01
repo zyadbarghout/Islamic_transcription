@@ -159,6 +159,83 @@ def trim_previous_verification_overlap(
     return trimmed or candidate_text.strip()
 
 
+MAX_OBVIOUS_EDITS = 4
+
+
+def _repeats_neighbour(run: list[str], live: list[str], start: int, end: int) -> bool:
+    """A dropped run repeats the words beside it, allowing a clipped first word
+    ("ما بعد" after "اما بعد": the stutter restarts mid-word)."""
+    size = len(run)
+    for neighbour in (live[max(0, start - size):start], live[end:end + size]):
+        if len(neighbour) != size:
+            continue
+        if neighbour == run:
+            return True
+        if neighbour[1:] == run[1:] and len(run[0]) >= 2 and neighbour[0].endswith(run[0]):
+            return True
+    return False
+
+
+def obvious_correction(live_text: str, verifier_text: str) -> tuple[bool, str]:
+    """Is the verifier's wording an obvious correction of the live text?
+
+    Reviewers kept clicking the same fixes on held captions: dropping
+    Nemotron's repeated words ("أما بعد ما بعد"), and spelling-level changes
+    to one word. Those are safe to apply without a human, so the caption is
+    published instead of blocking the queue. Every edit must be one of:
+
+    - dropping a run of up to six words that repeats the words right before
+      or after it (a stutter, possibly restarting mid-word);
+    - replacing words with near-identical spellings (ratio >= 0.8 each);
+    - joining or splitting words without changing their letters.
+
+    Anything else (removing or adding other words, a changed negation or
+    number outside a dropped stutter, Latin script, more than
+    MAX_OBVIOUS_EDITS edits) is not obvious and stays for review.
+    Returns (obvious, short reason).
+    """
+
+    if _LATIN.search(verifier_text):
+        return False, "latin script"
+    if set(_DIGITS.findall(live_text)) != set(_DIGITS.findall(verifier_text)):
+        return False, "number differs"
+    # Stutters and split words the selector already discounts.
+    cleaned = comparable_live_text(live_text, verifier_text)
+    stutter_removed = normalize_arabic(cleaned) != normalize_arabic(live_text)
+    live = normalize_arabic(cleaned).split()
+    verifier = normalize_arabic(verifier_text).split()
+    if not live or not verifier:
+        return False, "empty"
+    edits = int(stutter_removed)
+    stutter = [False] * len(live)
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, live, verifier, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        edits += 1
+        if edits > MAX_OBVIOUS_EDITS:
+            return False, "too many edits"
+        if tag == "delete":
+            run = live[i1:i2]
+            if len(run) <= 6 and _repeats_neighbour(run, live, i1, i2):
+                stutter[i1:i2] = [True] * len(run)
+                continue
+            return False, f"drops {' '.join(run)}"
+        if tag == "replace":
+            before, after = live[i1:i2], verifier[j1:j2]
+            if "".join(before) == "".join(after):
+                continue
+            if len(before) == len(after) and all(
+                SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.8 for a, b in zip(before, after)
+            ):
+                continue
+            return False, f"changes {' '.join(before)} to {' '.join(after)}"
+        return False, f"adds {' '.join(verifier[j1:j2])}"
+    kept = {token for token, dropped in zip(live, stutter) if not dropped}
+    if (kept & _NEGATIONS) != (set(verifier) & _NEGATIONS):
+        return False, "negation differs"
+    return edits > 0, "obvious" if edits else "identical"
+
+
 def comparable_live_text(live_text: str, verifier_text: str) -> str:
     """The live text as the speaker said it, for comparison only.
 

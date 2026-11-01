@@ -23,7 +23,12 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from fastapi.concurrency import run_in_threadpool
 
 from .audio_coverage import AudioCoverageLedger
-from .asr_selection import AsrSelectionPolicy, trim_previous_verification_overlap, trim_unowned_edges
+from .asr_selection import (
+    AsrSelectionPolicy,
+    obvious_correction,
+    trim_previous_verification_overlap,
+    trim_unowned_edges,
+)
 from .caption_outputs import CaptionOutputs, source_key
 from .caption_boundaries import choose_caption_boundaries
 from .system_memory import memory_status
@@ -6196,7 +6201,19 @@ class LivePipeline:
                 nemo_sacred_score=sacred_reference_score,
                 cohere_sacred_score=cohere_sacred_score,
             )
-            if cohere.verification_content_doubt:
+            # Differences a reviewer would fix in one click without thinking
+            # (a stutter dropped, a spelling) are applied instead of holding.
+            obvious, obvious_reason = obvious_correction(segment.arabic_text, cohere_text)
+            auto_resolved = False
+            if (
+                obvious
+                and (selection.hold or cohere.verification_content_doubt)
+                and not sacred_near_match
+                and not sacred_references
+            ):
+                selection = replace(selection, use_cohere=True, hold=False)
+                auto_resolved = True
+            elif cohere.verification_content_doubt:
                 # Cohere's text lacks words the live text has. Publishing it
                 # anyway (when it won the comparison) added deletions: on the
                 # held-out split on-air WER went 5.0% -> 6.0% at the same
@@ -6219,7 +6236,7 @@ class LivePipeline:
             # Cohere covered the audio but lacked content the live text had.
             # That is often only live stutter, so Cohere may still win; if it
             # does not, nothing verified this caption and it stays held.
-            doubtful = bool(cohere.verification_content_doubt)
+            doubtful = bool(cohere.verification_content_doubt) and not auto_resolved
             held_reasons = [
                 *(["asr_engine_disagreement"] if disagreement else []),
                 *(["asr_verification_incomplete"] if doubtful else []),
@@ -6303,6 +6320,7 @@ class LivePipeline:
                     "cohere_retried_windows": cohere.verification_retried_windows,
                     "asr_candidate_advantage_milli": round(selection.advantage * 1000),
                     "asr_disagreement_released_by_translation": int(released_by_translation),
+                    "asr_hold_auto_resolved": int(auto_resolved),
                 },
             )
             self.store.audit(
@@ -6323,6 +6341,7 @@ class LivePipeline:
                         else segment.asr_provider
                     ),
                     "selection_reason": selection.reason,
+                    "obvious_correction": obvious_reason if auto_resolved else None,
                 },
             )
             self._publish_verification(

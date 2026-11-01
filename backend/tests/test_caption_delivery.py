@@ -494,7 +494,7 @@ def test_verified_mode_shows_fast_captions_while_cohere_is_offline(tmp_path, mon
     asyncio.run(run())
 
 
-def test_a_doubtful_check_holds_the_caption_with_the_live_wording(tmp_path, monkeypatch):
+def test_a_doubtful_check_is_applied_when_obvious_and_held_when_content_is_missing(tmp_path, monkeypatch):
     from app.live_service import LivePipeline
     from app.live_providers import TranslationBatchResult
 
@@ -519,13 +519,32 @@ def test_a_doubtful_check_holds_the_caption_with_the_live_wording(tmp_path, monk
         return result
 
     (tmp_path / "ومن ").mkdir(); (tmp_path / "فقال").mkdir()
-    # Even when Cohere's text would win the comparison, a check that lacks
-    # content the live text has is not published: it added deletions on the
-    # held-out split. The live wording is kept for the moderator.
+    # Cohere only drops Nemotron's stutter ("أما بعد ما بعد"): the fix a
+    # reviewer would click anyway is applied and the caption published.
     won = asyncio.run(run("ومن تبعهم بإحسان إلى يوم الدين أما بعد فأوصيكم أيها الناس"))
-    assert not won.published and "asr_verification_incomplete" in won.review_reasons
-    assert won.arabic_text.endswith("أما بعد ما بعد فأوصيكم أيها الناس")
+    assert won.published and "asr_verification_incomplete" not in won.review_reasons
+    assert won.arabic_text.endswith("أما بعد فأوصيكم أيها الناس")
+    # Cohere lacks real words ("إلى يوم الدين"): that added deletions on the
+    # held-out split, so the live wording is kept for the moderator.
+    missing = asyncio.run(run("ومن تبعهم بإحسان أما بعد فأوصيكم أيها الناس"))
+    assert not missing.published and "asr_verification_incomplete" in missing.review_reasons
+    assert missing.arabic_text.endswith("أما بعد ما بعد فأوصيكم أيها الناس")
     # Cohere opens on an unrelated word, so the live text is kept; with the
     # check in doubt, nothing verified it.
     lost = asyncio.run(run("فقالوا تبعهم بإحسان إلى يوم الدين أما بعد فأوصيكم أيها الناس"))
     assert not lost.published and "asr_verification_incomplete" in lost.review_reasons
+
+
+def test_a_caption_skipped_for_review_does_not_freeze_later_outputs(tmp_path):
+    # The segment queue publishes later captions once a held one is skipped;
+    # the per-language outputs (speech, overlay) must follow, not stay stuck
+    # behind the held caption for the rest of the session.
+    store, session, broker, outputs = setup_store(tmp_path, caption_delivery="verified")
+    held = caption(store, session, verification_status="review_required")
+    later = caption(store, session)
+    outputs.offer(later, "en", "Later caption", status="verified", manual=True)
+    assert outputs.published(session.id) == []  # the held caption still comes first
+    store.update_segment(later.id, published=True)
+    outputs.flush(session.id)
+    assert [o.text for o in outputs.published(session.id)] == ["Later caption"]
+    assert not store.segment(held.id).published

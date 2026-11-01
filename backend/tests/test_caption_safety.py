@@ -410,3 +410,20 @@ def test_cohere_does_not_win_by_moving_nemotrons_opening_to_the_end():
         segment, "ويشفع لعصاة استوجبوا النار فينجيهم الله قد دخلوا الجنة أن ترفع درجاتهم فيها", risk_score=0.5,
     )
     assert not decision.use_cohere
+
+
+def test_obvious_corrections_are_applied_and_meaningful_changes_stay_for_review():
+    from app.asr_selection import obvious_correction
+
+    # A reviewer would click these without thinking: stutters and repeats.
+    assert obvious_correction("أما بعد ما بعد فأوصيكم أيها الناس", "أما بعد فأوصيكم أيها الناس")[0]
+    assert obvious_correction("عباد الله عباد الله اتقوا الله", "عباد الله اتقوا الله")[0]
+    assert obvious_correction("إن الله غفور رحيم رحيم", "إن الله غفور رحيم")[0]
+    # These change what is said, so a person decides.
+    assert not obvious_correction("فاتقوا الله يا عباد الله", "فاتقوا الله يا عباد")[0]
+    assert not obvious_correction("لا إله إلا الله", "إله إلا الله")[0]
+    assert not obvious_correction("وما توفيقي إلا بالله", "وتوفيقي إلا بالله")[0]
+    assert not obvious_correction("قال رسول الله صلى الله عليه وسلم", "قال النبي صلى الله عليه وسلم")[0]
+    assert not obvious_correction("فإن الذكرى تنفع المؤمنين", "فإن الذكرى تنفع المؤمنين والمؤمنات")[0]
+    assert not obvious_correction("صلى ركعتين", "صلى 3 ركعات")[0]
+    assert not obvious_correction("الحمد لله", "Alhamdulillah")[0]
