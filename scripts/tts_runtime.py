@@ -54,6 +54,20 @@ LANGUAGES = {"en": "english", "de": "german"}
 SENTENCE_END = re.compile(r"(?<=[.!?;:])\s+")
 
 
+# The voice's measured speaking rate (words per second, phase 0) and the codec
+# frame rate. Qwen3-TTS sometimes fails to stop after a sentence, most often
+# with a voice cloned from live audio: in the first live test one German
+# caption kept generating for minutes and speech fell 100 s behind.
+WORDS_PER_SECOND = {"en": 2.97, "de": 2.55}
+CODEC_FRAMES_PER_SECOND = 12.5
+
+
+def max_speech_seconds(text: str, language: str) -> float:
+    """Generous upper bound for how long speaking ``text`` can take."""
+    expected = len(text.split()) / WORDS_PER_SECOND.get(language, 2.5)
+    return expected * 1.8 + 1.5
+
+
 def sentences(text: str) -> list[str]:
     parts = [part.strip() for part in SENTENCE_END.split(text.strip()) if part.strip()]
     return parts or ([text.strip()] if text.strip() else [])
@@ -104,6 +118,7 @@ class MlxEngine:
         kwargs: dict = {
             "lang_code": LANGUAGES.get(language, "auto"),
             "stream": True,
+            "max_tokens": max(25, int(max_speech_seconds(text, language) * CODEC_FRAMES_PER_SECOND)),
             # Seconds of audio per streamed chunk: shorter starts sooner, longer
             # costs less decoder overlap (see docs/spoken-translation.md).
             "streaming_interval": float(os.getenv("TTS_STREAM_INTERVAL", "0.32")),
@@ -158,11 +173,18 @@ class CudaEngine:
         if prompt is None:
             raise RuntimeError("No voice: assets/tts/neutral-voice.flac is missing and no voice is registered")
         for sentence in sentences(text):
+            limit = max(25, int(max_speech_seconds(sentence, language) * CODEC_FRAMES_PER_SECOND))
             with self.lock:
-                wavs, rate = self.model.generate_voice_clone(
-                    text=sentence, language=LANGUAGES.get(language, "auto").title(),
-                    voice_clone_prompt=prompt,
-                )
+                try:
+                    wavs, rate = self.model.generate_voice_clone(
+                        text=sentence, language=LANGUAGES.get(language, "auto").title(),
+                        voice_clone_prompt=prompt, max_new_tokens=limit,
+                    )
+                except TypeError:  # a qwen-tts without max_new_tokens
+                    wavs, rate = self.model.generate_voice_clone(
+                        text=sentence, language=LANGUAGES.get(language, "auto").title(),
+                        voice_clone_prompt=prompt,
+                    )
             audio = np.asarray(wavs[0], dtype=np.float32)
             if rate != SAMPLE_RATE:
                 positions = np.linspace(0, len(audio) - 1, int(len(audio) * SAMPLE_RATE / rate))

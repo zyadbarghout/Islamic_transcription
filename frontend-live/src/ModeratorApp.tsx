@@ -2937,6 +2937,18 @@ export function ModeratorApp() {
                                     })
                                 : t("Starting")}
                           </small>
+                          {spoken && live && live.backlog_seconds > 3 && (
+                            <button
+                              className="button button--quiet"
+                              onClick={() =>
+                                void api(`/api/v2/sessions/${session.id}/speech/${locale}/skip`, { method: "POST" })
+                                  .catch((caught) => setError(caught instanceof Error ? caught.message : String(caught)))
+                              }
+                              type="button"
+                            >
+                              {t("Skip to live")}
+                            </button>
+                          )}
                           <button
                             aria-pressed={spoken}
                             className="button button--quiet"

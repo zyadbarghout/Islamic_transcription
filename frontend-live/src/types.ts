@@ -317,6 +317,9 @@ export interface SpeechLocaleStatus {
   queued_cues: number;
   spoken_cues: number;
   median_first_audio_ms: number | null;
+  overlong_cues?: number;
+  skips?: number;
+  skipped_seconds?: number;
   listeners: number;
   dropped_chunks: number;
 }

@@ -168,9 +168,9 @@ def test_withdrawn_caption_is_not_spoken():
 def test_tempo_rises_with_backlog_up_to_the_cap():
     assert tempo_for_backlog(0) == 1.0
     assert tempo_for_backlog(4.0) == 1.0
-    assert 1.0 < tempo_for_backlog(8.0) < 1.25
-    assert tempo_for_backlog(12.0) == 1.25
-    assert tempo_for_backlog(60.0) == 1.25
+    assert tempo_for_backlog(17.0) == 1.5
+    assert tempo_for_backlog(30.0) == 2.0
+    assert tempo_for_backlog(60.0) == 2.0  # never faster than double speed
 
 
 def test_time_stretch_shortens_speech_without_cutting_its_end():
@@ -182,7 +182,12 @@ def test_time_stretch_shortens_speech_without_cutting_its_end():
     assert np.abs(tail).max() > 2000  # the last word is still there
 
 
-def test_backlog_speeds_speech_up_flags_lag_and_never_drops_a_cue():
+def test_backlog_speeds_speech_up_and_flags_lag_below_the_skip_point(monkeypatch):
+    # Nobody plays the broadcaster here, so all audio stays queued: lift the
+    # synthesis lead and the skip point to watch the tempo alone.
+    monkeypatch.setattr(speech_output, "LEAD_SECONDS", 1e9)
+    monkeypatch.setattr(speech_output, "SKIP_TO_LIVE_SECONDS", 1e9)
+
     async def scenario():
         tts = FakeTts()
         incidents = []
@@ -209,11 +214,47 @@ def test_backlog_speeds_speech_up_flags_lag_and_never_drops_a_cue():
         f"Caption {index}" + " is a long translated sentence." * 3 for index in range(10)
     ]
     assert tempos[0] > 1.0  # nine more cues were already waiting
-    assert max(tempos) == 1.25 and min(tempos) >= 1.0
+    assert max(tempos) <= 2.0 and min(tempos) >= 1.0
     assert queued < unstretched * 0.9
     assert incidents and incidents[0][0] == "speech.lagging"
     assert "English speech is" in incidents[0][1]
     assert scheduler.status()["spoken_cues"] == 10
+
+
+def test_far_behind_speech_skips_ahead_to_the_newest_caption(monkeypatch):
+    monkeypatch.setattr(speech_output, "LEAD_SECONDS", 1e9)
+
+    async def scenario():
+        tts = FakeTts()
+        incidents = []
+        scheduler, ready = held_scheduler(
+            tts, on_incident=lambda reason, message: incidents.append((reason, message)),
+        )
+        texts = [f"Caption {index}" + " is a long translated sentence." * 4 for index in range(12)]
+        for index, text in enumerate(texts, 1):
+            scheduler.offer(output(index, text))
+        ready.set()
+        await run_until_idle(scheduler)
+        scheduler.stop()
+        return tts.calls, incidents, scheduler.status()
+
+    calls, incidents, status = asyncio.run(scenario())
+    assert [text for _, text, _ in calls] == [f"Caption 11" + " is a long translated sentence." * 4]
+    skipped = [message for reason, message in incidents if reason == "speech.skipped"]
+    assert skipped and "skipped" in skipped[0]
+    assert status["skips"] == 1 and status["skipped_seconds"] > 45
+
+
+def test_moderator_can_skip_queued_speech_to_live():
+    async def scenario():
+        scheduler, ready = held_scheduler(FakeTts())
+        scheduler.broadcaster.enqueue(bytes(speech_output.BYTES_PER_SECOND * 10))
+        scheduler.offer(output(1, "A caption still waiting to be spoken."))
+        skipped = scheduler.skip_to_live()
+        return skipped, scheduler.broadcaster.queued_seconds(), scheduler.cues
+
+    skipped, queued, cues = asyncio.run(scenario())
+    assert skipped >= 10 and queued == 0 and cues == []
 
 
 def test_voice_engine_failure_pauses_speech_then_speaks_the_whole_cue():

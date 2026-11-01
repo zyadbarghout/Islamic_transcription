@@ -504,6 +504,21 @@ async def speech_status(session_id: UUID) -> dict:
     }
 
 
+@router.post(
+    "/sessions/{session_id}/speech/{locale}/skip",
+    dependencies=[Depends(live_auth.require_admin)],
+)
+async def skip_speech_to_live(session_id: UUID, locale: str = Path(pattern="^(en|de)$")) -> dict:
+    """Drop queued speech so phones hear the current caption."""
+    _session_or_404(session_id)
+    skipped = live_runtime.speech.skip_to_live(session_id, locale)
+    if skipped is None:
+        raise HTTPException(404, "Spoken translation is off for this language")
+    live_runtime.store.audit(session_id, "speech.skipped_to_live", "moderator",
+                             {"locale": locale, "skipped_seconds": round(skipped, 1)})
+    return {"skipped_seconds": round(skipped, 1)}
+
+
 @router.get("/sessions/{session_id}/audio/{locale}.mp3")
 async def speech_audio(
     session_id: UUID,

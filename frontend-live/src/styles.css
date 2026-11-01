@@ -5685,7 +5685,7 @@ input[type="radio"] {
 .speech-card [role="alert"] { color: var(--danger, #b42318); }
 .speech-card { display: grid; gap: 8px; align-content: start; }
 .speech-card p { margin: 0; color: var(--muted); font-size: 9px; }
-.speech-card__row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 11px; }
+.speech-card__row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto auto; align-items: center; gap: 8px; font-size: 11px; }
 .speech-card__row small { color: var(--muted); font-size: 10px; }
 .spoken-translation-field .spoken-voice-row select { min-height: 44px; font-size: 10px; font-weight: 700; }
 .spoken-translation-field > small { font-size: 9px; }

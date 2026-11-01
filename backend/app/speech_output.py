@@ -5,10 +5,13 @@ audience reads it (`verified`, `reviewed` or `unverified`; `provisional` waits
 for its update). Speech can't be taken back, so a cue already spoken stays
 spoken; a higher revision replaces a cue still waiting.
 
-Pacing never drops a cue. The backlog is the audio queued but not yet played
-plus the estimated length of the cues still waiting. Above 4 s each cue is
-time-stretched (WSOLA, up to 1.25x) and its edge silence trimmed; above 20 s
-the moderator gets a `speech.lagging` incident.
+Pacing: the backlog is the audio queued but not yet played plus the estimated
+length of the cues still waiting. Above 4 s each cue is time-stretched (WSOLA,
+rising to at most 2x at 30 s behind) and its edge silence trimmed; above 20 s
+the moderator gets a `speech.lagging` incident. A cue is synthesized only when
+less than 4 s of audio is queued, so it gets the tempo of its moment. Above
+45 s even 2x cannot catch up: the queued speech is skipped and the newest
+caption spoken (`speech.skipped`); the moderator can also skip to live.
 
 Every phone gets the same audio: TTS runs once per caption per language and
 the broadcaster fans the MP3 frames out. Slow phones lose frames; nothing
@@ -41,9 +44,16 @@ TICK_SECONDS = TICK_SAMPLES / SAMPLE_RATE
 LIVE_EDGE_SECONDS = 1.0
 LISTENER_QUEUE_CHUNKS = 64  # about 3 s of audio per phone
 
+# Catching up: from 4 s behind, speech speeds up gradually to at most 2x (still
+# understandable) at 30 s behind. Beyond SKIP_TO_LIVE_SECONDS even 2x cannot
+# catch up, so the queued speech is dropped and the newest caption is spoken.
 STRETCH_BACKLOG_SECONDS = 4.0
-FULL_TEMPO_BACKLOG_SECONDS = 12.0
-MAX_TEMPO = 1.25
+FULL_TEMPO_BACKLOG_SECONDS = 30.0
+MAX_TEMPO = 2.0
+SKIP_TO_LIVE_SECONDS = 45.0
+# Synthesize the next caption only when less than this much audio is queued,
+# so its tempo matches the backlog when it is actually heard.
+LEAD_SECONDS = 4.0
 LAGGING_SECONDS = 20.0
 LAG_RECOVERED_SECONDS = 10.0
 CUE_GAP_SECONDS = 0.3
@@ -52,6 +62,15 @@ END_DRAIN_SECONDS = 60.0
 
 SPOKEN_STATUSES = {"verified", "reviewed", "unverified"}
 LOCALE_NAMES = {"en": "English", "de": "German"}
+# The voice's measured words per second (docs/evaluation.md, phase 0).
+WORDS_PER_SECOND = {"en": 2.97, "de": 2.55}
+
+
+def max_cue_seconds(text: str, locale: str) -> float:
+    """Longest a cue may sound. Qwen3-TTS sometimes fails to stop: in the first
+    live test one German caption generated for minutes and speech fell 100 s
+    behind. The sidecar caps generation too; this keeps the stream safe if not."""
+    return len(text.split()) / WORDS_PER_SECOND.get(locale, 2.5) * 1.8 + 1.5
 
 
 class SpeechEngine(Protocol):
@@ -200,6 +219,10 @@ class AudioBroadcaster:
     def enqueue(self, pcm: bytes) -> None:
         self._pending.extend(pcm[: len(pcm) - len(pcm) % 2])
 
+    def clear(self) -> None:
+        """Drop speech not yet played (skip ahead to live)."""
+        self._pending.clear()
+
     def queued_seconds(self) -> float:
         return len(self._pending) / BYTES_PER_SECOND
 
@@ -306,6 +329,9 @@ class SpeechScheduler:
         self.failing = False
         self.speaking = False
         self.spoken_cues = 0
+        self.overlong_cues = 0  # cut at their length budget (TTS failed to stop)
+        self.skips = 0
+        self.skipped_seconds = 0.0
         self.cue_log: deque[dict] = deque(maxlen=200)
         self._task: asyncio.Task | None = None
 
@@ -333,6 +359,18 @@ class SpeechScheduler:
     def discard(self, segment_ids: set[str]) -> None:
         """A moderator withdrew these captions; never speak them."""
         self.cues = [cue for cue in self.cues if cue.segment_id not in segment_ids]
+
+    def skip_to_live(self, *, keep_newest: bool = False) -> float:
+        """Drop queued speech so listeners hear the present; returns seconds skipped."""
+        newest = self.cues[-1:] if keep_newest else []
+        skipped = self.broadcaster.queued_seconds() + sum(
+            estimate_speech_seconds(cue.text) for cue in self.cues[: len(self.cues) - len(newest)]
+        )
+        self.cues = list(newest)
+        self.broadcaster.clear()
+        self.skips += 1
+        self.skipped_seconds += skipped
+        return skipped
 
     def backlog_seconds(self) -> float:
         return self.broadcaster.queued_seconds() + sum(
@@ -372,6 +410,17 @@ class SpeechScheduler:
                 continue
             if self.ready is not None and not self.ready.is_set():
                 await self.ready.wait()  # the voice is set before the first word
+            while self.broadcaster.queued_seconds() > LEAD_SECONDS and self.cues:
+                await asyncio.sleep(0.2)
+            if not self.cues:
+                continue
+            if self.backlog_seconds() > SKIP_TO_LIVE_SECONDS:
+                skipped = self.skip_to_live(keep_newest=True)
+                self.on_incident(
+                    "speech.skipped",
+                    f"{LOCALE_NAMES.get(self.locale, self.locale)} speech skipped {skipped:.0f} s ahead to "
+                    "the latest caption: even at double speed it could not catch up",
+                )
             cue = self.cues.pop(0)
             self._spoken[cue.segment_id] = cue.revision
             self.speaking = True
@@ -388,6 +437,7 @@ class SpeechScheduler:
             self.tempo = tempo_for_backlog(backlog)
             started = time.monotonic()
             first_audio: float | None = None
+            budget = int(max_cue_seconds(cue.text, self.locale) * BYTES_PER_SECOND)
             try:
                 stream = self.tts.speak(cue.text, self.locale, self.voice_id, 1.0)
                 if self.tempo <= 1.0:
@@ -396,18 +446,31 @@ class SpeechScheduler:
                     async for chunk in stream:
                         if first_audio is None:
                             first_audio = time.monotonic()
+                        chunk = chunk[: max(0, budget)]
+                        budget -= len(chunk)
                         self.broadcaster.enqueue(chunk)
+                        if budget <= 0:
+                            self.overlong_cues += 1
+                            break
                 else:
                     # Already behind: synthesize the whole cue, trim its edges
                     # and stretch it while the queued audio plays.
                     pcm = bytearray()
                     async for chunk in stream:
-                        pcm.extend(chunk)
+                        pcm.extend(chunk[: max(0, budget - len(pcm))])
+                        if len(pcm) >= budget:
+                            self.overlong_cues += 1
+                            break
                     first_audio = time.monotonic()
                     stretched = await asyncio.to_thread(
                         time_stretch, trim_silence(bytes(pcm)), self.tempo
                     )
                     self.broadcaster.enqueue(stretched)
+                # A cue cut at its budget leaves the request open; end it so
+                # the sidecar stops generating.
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -453,6 +516,9 @@ class SpeechScheduler:
             "paused": self.failing,
             "queued_cues": len(self.cues),
             "spoken_cues": self.spoken_cues,
+            "overlong_cues": self.overlong_cues,
+            "skips": self.skips,
+            "skipped_seconds": round(self.skipped_seconds, 1),
             "median_first_audio_ms": round(statistics.median(first_audio)) if first_audio else None,
             "listeners": self.broadcaster.listener_count,
             "dropped_chunks": self.broadcaster.dropped_chunks,
@@ -615,6 +681,13 @@ class SpeechOutputs:
                     return
                 if self._sessions.get(state.session_id) is not state:
                     return  # every locale was muted
+
+    def skip_to_live(self, session_id: UUID, locale: str) -> float | None:
+        state = self._sessions.get(session_id)
+        entry = state.locales.get(locale) if state is not None else None
+        if entry is None:
+            return None
+        return entry.scheduler.skip_to_live()
 
     def listen(self, session: LiveSession, locale: str) -> AudioListener | None:
         self.reconcile(session)
