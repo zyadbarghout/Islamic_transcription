@@ -27,6 +27,8 @@ from .asr_selection import AsrSelectionPolicy, trim_previous_verification_overla
 from .caption_outputs import CaptionOutputs, source_key
 from .caption_boundaries import choose_caption_boundaries
 from .system_memory import memory_status
+from .speech_output import SpeechOutputs
+from .voice_profiles import voice_profiles
 from sacrebleu.metrics import CHRF
 from .review_corrections import rebase_candidates
 from .live_broker import LiveEventBroker
@@ -47,6 +49,7 @@ from .live_providers import (
     CohereArabicClient,
     IncompleteVerification,
     LocalNemotronClient,
+    LocalTtsClient,
     LocalWhisperKitClient,
     SpeechProviderFactory,
     SpeechmaticsBatchClient,
@@ -10259,6 +10262,8 @@ class LiveRuntime:
         self.local_asr = LocalWhisperKitClient()
         self.cohere_asr = CohereArabicClient()
         self.speechmatics_asr = SpeechmaticsBatchClient()
+        self.tts = LocalTtsClient()
+        self.speech = SpeechOutputs(self, self.tts, voice_profiles)
         self.translations = TranslationProviderSet()
         self.suggestions = ReviewSuggestionService(
             self.translations,
@@ -10419,6 +10424,8 @@ class LiveRuntime:
                 )
 
     async def prepare_session(self, session: LiveSession) -> None:
+        # Spoken translation warms its own sidecar; captions never wait for it.
+        self.speech.reconcile(session)
         if session.asr_engine in {"adaptive", "whisperkit", "cohere_arabic"}:
             whisper_status = await self.local_asr.status()
             cohere_status = await self.cohere_asr.status()
@@ -10582,6 +10589,14 @@ class LiveRuntime:
                     if translation.get("available")
                     else "degraded"
                 ),
+                # Informational: speech never blocks going live.
+                "speech": (
+                    "off"
+                    if not session.spoken_locales
+                    else "ready"
+                    if (await self.tts.status()).get("available")
+                    else "warming"
+                ),
             },
         }
 
@@ -10593,6 +10608,8 @@ class LiveRuntime:
             await asyncio.gather(warm_task, return_exceptions=True)
         if session.asr_engine in {"adaptive", "cohere_arabic"}:
             await self.cohere_asr.release_session(str(session.id))
+        # Speak what was already published, then close the audio streams.
+        await self.speech.finish(session.id)
         if not any(
             active.status != "ended"
             and active.id != session.id
@@ -10606,6 +10623,8 @@ class LiveRuntime:
             await self.stop_session_audio(session.id)
             self.pipeline.clear_session_transient(session.id)
         await self.cohere_asr.stop()
+        await self.speech.stop_all()
+        await self.tts.stop()
         await self.local_asr.stop_recovery()
 
     async def begin_ending(self, session_id: UUID) -> LiveSession:
@@ -10639,6 +10658,7 @@ class LiveRuntime:
                 raise RuntimeError("End the session before deleting it")
             if session_id in self._active_audio:
                 raise RuntimeError("Audio capture is still active")
+            await self.speech.stop(session_id)
             active_model_tasks = [
                 task
                 for task in self.pipeline._enrichment_tasks
@@ -10774,14 +10794,22 @@ class LiveRuntime:
         return list(dict.fromkeys(failures))
 
     async def readiness(self) -> dict[str, Any]:
-        nemotron_asr, local_asr, cohere_asr, speechmatics_asr, local_translation, translation_engines = await asyncio.gather(
+        nemotron_asr, local_asr, cohere_asr, speechmatics_asr, local_translation, translation_engines, tts = await asyncio.gather(
             self.nemotron_asr.status(),
             self.local_asr.status(),
             self.cohere_asr.status(),
             self.speechmatics_asr.status(),
             self.translations.local_status(),
             self.translations.engine_statuses(),
+            self.tts.status(),
         )
+        speaking_sessions = [
+            session for session in self.store.sessions()
+            if session.status not in {"ending", "ended"} and session.spoken_locales
+        ]
+        # Memory the voice engine still needs if a session wants speech and
+        # it is not loaded yet: ~2 GB on the Mac, ~1.5 GB of GPU memory.
+        tts_pending = bool(speaking_sessions) and not tts.get("server_available")
         reference_status = await run_in_threadpool(references.status)
         vad = SileroVad()
         local_asr["vad"] = {
@@ -10818,6 +10846,7 @@ class LiveRuntime:
             # CUDA machine: the models sit in GPU memory. Cohere needs ~4.5 GB
             # of it if it is not loaded yet.
             gpu_needed = 0.5 if cohere_asr.get("server_available") else 4.5
+            gpu_needed += 1.5 if tts_pending else 0.0
             if memory["gpu_free_gb"] < gpu_needed:
                 warnings.append(
                     f"Only {memory['gpu_free_gb']:.1f} GB of graphics memory is free: close games "
@@ -10831,6 +10860,7 @@ class LiveRuntime:
         elif memory is not None:
             # Room for the Cohere check (~4.5 GB) if it is not loaded yet.
             needed = 1.5 if cohere_asr.get("server_available") else 6.0
+            needed += 2.0 if tts_pending else 0.0
             if memory["available_gb"] < needed:
                 warnings.append(
                     f"Only {memory['available_gb']:.1f} GB of memory is free: close other apps "
@@ -10852,6 +10882,12 @@ class LiveRuntime:
                     f"DeepL has {remaining:,} characters left this month (about {sermons} "
                     "sermons); the local translator takes over when it runs out"
                 )
+        if speaking_sessions and not tts.get("available"):
+            warnings.append(
+                "Spoken translation is not ready; captions continue without speech"
+                if tts.get("configured")
+                else "Spoken translation is on but the voice engine is not installed; captions continue without speech"
+            )
         relay_status = await self.relay.status()
         if not relay_status["configured"] and not relay_status["lan_url"]:
             warnings.append(
@@ -10888,6 +10924,7 @@ class LiveRuntime:
             "translation_engines": translation_engines,
             "references": reference_status,
             "relay": relay_status,
+            "tts": tts,
             "warnings": warnings,
         }
 
