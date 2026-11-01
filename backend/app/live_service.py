@@ -10809,7 +10809,8 @@ class LiveRuntime:
             if session.status not in {"ending", "ended"} and session.spoken_locales
         ]
         # Memory the voice engine still needs if a session wants speech and
-        # it is not loaded yet: ~2 GB on the Mac, ~1.5 GB of GPU memory.
+        # it is not loaded yet: 1.3 GB on the Mac (6-bit Qwen3-TTS 0.6B,
+        # measured on the M1 Pro), ~1.5 GB of GPU memory on the PC.
         tts_pending = bool(speaking_sessions) and not tts.get("server_available")
         reference_status = await run_in_threadpool(references.status)
         vad = SileroVad()
@@ -10861,7 +10862,7 @@ class LiveRuntime:
         elif memory is not None:
             # Room for the Cohere check (~4.5 GB) if it is not loaded yet.
             needed = 1.5 if cohere_asr.get("server_available") else 6.0
-            needed += 2.0 if tts_pending else 0.0
+            needed += 1.3 if tts_pending else 0.0
             if memory["available_gb"] < needed:
                 warnings.append(
                     f"Only {memory['available_gb']:.1f} GB of memory is free: close other apps "
