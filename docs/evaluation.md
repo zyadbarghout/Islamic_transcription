@@ -153,6 +153,34 @@ reproduced them: "وارض اللهم" heard as "وضل اللهم" (a prayer fo
 became "may Allah turn away from them") and "إن الله ليحمي" heard as "لا يحمي"
 (a negation flip in a hadith).
 
+### Spoken translation TTS, phase 0, 2026-11-01
+
+Qwen3-TTS 0.6B Base (MLX) on the M1 Pro, with Nemotron and Hy-MT resident.
+Six khutbah-style captions each in English and German (`scripts/bench_tts.py`):
+
+| Weights | s per audio s | First audio | Peak memory |
+| --- | ---: | ---: | ---: |
+| bf16 (download) | 0.76 | 0.28 s | 2.0 GB |
+| 8-bit (quantized locally) | 0.57 | 0.21 s | 2.0 GB |
+| **6-bit (quantized locally)** | 0.54, **0.60 with cloning** | 0.22 s | **1.3 GB** |
+| 4-bit (quantized locally) | 0.50 | 0.20 s | 1.2 GB |
+
+Budget for both languages: on the dev and held-out runs the imam speaks 1.28
+Arabic words per second of sermon time. At about 1.4 English and 1.5 German
+words per Arabic word, and the voice's measured 2.97 / 2.55 words per second,
+each sermon second needs 0.60 s of English plus 0.75 s of German speech. At
+0.60 s per audio second, synthesis is busy about 81% of sermon time (70% at
+the scheduler's 1.15x tempo). bf16 would need 103%. **Default: 6-bit**
+(keeps up, smallest memory next to Cohere). 4-bit is kept in reserve if the
+live soak shows contention with Cohere. Not yet measured: running alongside
+Cohere's decodes, and German/English quality, which the user judges by ear.
+
+The Base model has no built-in speaker. Unconditioned, its timbre changed
+per caption (median pitch 90-209 Hz over six captions). Cloned from a fixed
+synthetic reference (`assets/tts/neutral-voice.flac`, made by the model, no
+real person), it held 96-117 Hz over twelve captions. That reference is the
+neutral voice.
+
 ## Mecca sermon suite
 
 The `sat-mecca-sermons-v1` suite exercises the same streaming ASR, semantic

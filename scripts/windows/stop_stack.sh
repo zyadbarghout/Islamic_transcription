@@ -18,6 +18,7 @@ for name in lan-proxy edge-api nemotron hy-mt; do
   fi
 done
 pkill -f "scripts.cohere_asr_server" 2>/dev/null && echo "Stopped cohere"
+pkill -f "scripts.tts_server" 2>/dev/null && echo "Stopped TTS"
 pkill -f "scripts.nemotron_cuda_server" 2>/dev/null
 pkill -f "llama-server .*--port 8081" 2>/dev/null
 exit 0

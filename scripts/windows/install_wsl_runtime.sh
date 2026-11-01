@@ -5,6 +5,7 @@ set -eu
 # (NVIDIA GPU). The Linux counterpart of scripts/install_edge_runtime.sh.
 #
 #   scripts/windows/install_wsl_runtime.sh [--accept-hy-mt-license] [--hy-mt-cuda]
+#   INSTALL_TTS=true scripts/windows/install_wsl_runtime.sh   # also spoken translation
 #
 # Safe to re-run: finished steps are skipped. See docs/windows.md.
 
@@ -138,6 +139,11 @@ if ! hf auth whoami >/dev/null 2>&1; then
   exit 3
 fi
 "$ROOT/scripts/install_cohere_asr.sh"
+
+if [ "${INSTALL_TTS:-false}" = true ]; then
+  step "Spoken translation (Qwen3-TTS, CUDA)"
+  "$ROOT/scripts/install_tts.sh"
+fi
 
 step "Done"
 echo "Start everything with: scripts/windows/start_stack.sh"
