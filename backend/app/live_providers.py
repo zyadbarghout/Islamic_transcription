@@ -1200,6 +1200,60 @@ class LocalNemotronClient:
             "manager_pool_size": int(payload.get("manager_pool_size") or 1),
         }
 
+    # One sidecar restart per minute at most, shared by every live stream.
+    SIDECAR_RESTART_INTERVAL_SECONDS = 60.0
+    _last_sidecar_restart_at = 0.0
+    _sidecar_restart_lock: asyncio.Lock | None = None
+
+    async def restart_sidecar(self, *, ready_timeout: float = 120.0) -> bool:
+        """Restart a wedged sidecar and wait until it is healthy again.
+
+        A decoder stuck inside Core ML (seen under heavy memory pressure)
+        never returns its manager, so every new stream times out at start.
+        The process stays alive, so launchd never restarts it, and captions
+        stopped for the rest of the session. Restarting the process frees
+        both decoders; the live stream then replays its retained audio.
+        """
+        if LocalNemotronClient._sidecar_restart_lock is None:
+            LocalNemotronClient._sidecar_restart_lock = asyncio.Lock()
+        async with LocalNemotronClient._sidecar_restart_lock:
+            now = time.monotonic()
+            if now - LocalNemotronClient._last_sidecar_restart_at < self.SIDECAR_RESTART_INTERVAL_SECONDS:
+                return False
+            LocalNemotronClient._last_sidecar_restart_at = now
+            root = Path(__file__).resolve().parents[2]
+            try:
+                if sys.platform == "darwin":
+                    process = await asyncio.create_subprocess_exec(
+                        "launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.iltp.nemotron",
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(process.wait(), timeout=10)
+                else:
+                    # The PC (WSL2) runs it from scripts/windows/start_stack.sh.
+                    killer = await asyncio.create_subprocess_exec(
+                        "pkill", "-f", "scripts.nemotron_cuda_server",
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(killer.wait(), timeout=10)
+                    await asyncio.sleep(1.0)
+                    log_path = root / "data" / "logs" / "nemotron.log"
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(log_path, "ab") as log:
+                        await asyncio.create_subprocess_exec(
+                            str(root / "scripts" / "start_nemotron_server.sh"),
+                            stdout=log, stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+                        )
+            except (OSError, TimeoutError):
+                return False
+            deadline = time.monotonic() + ready_timeout
+            await asyncio.sleep(2.0)  # let the old process exit first
+            while time.monotonic() < deadline:
+                if (await self.status()).get("available"):
+                    return True
+                await asyncio.sleep(1.0)
+            return False
+
     async def open_pcm_stream(self) -> WhisperKitPCMStream:
         if not self._streaming_available:
             raise RuntimeError("Nemotron PCM streaming is unavailable")

@@ -9527,3 +9527,65 @@ def test_pointing_at_a_held_caption_keeps_the_feed_waiting_for_the_reviewer(tmp_
         pipeline.clear_session_transient(session.id)
 
     asyncio.run(exercise())
+
+
+def test_a_wedged_nemotron_sidecar_is_restarted_and_the_audio_replayed(tmp_path):
+    # Seen live under memory pressure: Nemotron's decoders stay stuck, every
+    # new stream fails, the WhisperKit backup is not installed, and captions
+    # stopped for the rest of the session. The stream must restart the
+    # sidecar itself and replay the audio it retained.
+    store = LiveStore(tmp_path / "wedged.sqlite3")
+    session = create_session(store)
+    broker = LiveEventBroker(store)
+    replayed: list[int] = []
+    restarts: list[bool] = []
+
+    class WedgedEngine:
+        async def push(self, _pcm, _seq=None):
+            raise RuntimeError("Nemotron stream did not start in time")
+
+        async def close(self):
+            return None
+
+    class HealthyEngine:
+        async def push(self, _pcm, seq=None):
+            replayed.append(seq)
+
+        async def close(self):
+            return None
+
+    class NemotronClient:
+        healthy = False
+
+        async def restart_sidecar(self):
+            restarts.append(True)
+            NemotronClient.healthy = True
+            return True
+
+    class Factory:
+        nemotron_client = NemotronClient()
+        backup_attempts = 0
+
+        async def create(self, session, _callbacks, **_kwargs):
+            if session.asr_engine == "whisperkit" or _kwargs.get("prefer_whisperkit"):
+                Factory.backup_attempts += 1
+                raise RuntimeError("WhisperKit is not installed")
+            return HealthyEngine() if NemotronClient.healthy else WedgedEngine()
+
+    pipeline = LivePipeline(store, broker, FakeTranslations(), FakeRelay())
+
+    async def exercise():
+        stream = LiveAudioStream(session, pipeline, broker, Factory())
+        await stream.start()
+        for seq in range(6):
+            await stream.push(seq, bytes([seq, 0]) * 1600)
+        for _ in range(200):
+            if replayed[-1:] == [5]:
+                break
+            await asyncio.sleep(0.05)
+        await stream.close()
+
+    asyncio.run(exercise())
+    assert restarts == [True]
+    assert Factory.backup_attempts <= 1  # an unavailable backup is not retried in a loop
+    assert sorted(set(replayed)) == [0, 1, 2, 3, 4, 5]

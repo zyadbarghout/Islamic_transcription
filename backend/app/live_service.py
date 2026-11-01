@@ -9223,6 +9223,10 @@ class LiveAudioStream:
         self._recovery_attempts = 0
         self._last_engine_restart_at = 0.0
         self._recovery_using_backup = False
+        # The WhisperKit backup is not installed everywhere (never on the PC);
+        # after it fails once, keep recovering Nemotron instead of looping on it.
+        self._backup_unavailable = False
+        self._sidecar_restart_task: asyncio.Task | None = None
         self._primary_probe_task: asyncio.Task | None = None
         self._primary_retry_after = 0.0
         self._prefer_primary_once = False
@@ -9644,6 +9648,7 @@ class LiveAudioStream:
                 raise
             except Exception as exc:
                 await self._degraded(f"speech_engine:{type(exc).__name__}")
+                self._restart_wedged_sidecar_if_needed()
                 if not await self._restart_and_replay():
                     await asyncio.sleep(min(3.0, 0.5 * self._recovery_attempts))
             finally:
@@ -9697,7 +9702,7 @@ class LiveAudioStream:
             self._prefer_primary_once = False
             use_backup = (
                 False
-                if primary_retry
+                if primary_retry or self._backup_unavailable
                 else self._recovery_using_backup or self._recovery_attempts >= 3
             )
             # A Cohere-assisted backup keeps its Cohere finalizer; only the
@@ -9809,8 +9814,39 @@ class LiveAudioStream:
             return True
         except Exception as exc:
             self.engine = None
+            if use_backup:
+                self._backup_unavailable = True
+                self._recovery_using_backup = False
             await self._degraded(f"speech_engine:restart:{type(exc).__name__}")
+            self._restart_wedged_sidecar_if_needed()
             return False
+
+    def _restart_wedged_sidecar_if_needed(self) -> None:
+        """Restart the Nemotron process after repeated failed recoveries.
+
+        Recovering the stream cannot help when the sidecar itself is wedged
+        (both decoders stuck): every new stream times out. The restart runs in
+        the background; audio keeps being retained (120 s ring) and replayed
+        once the sidecar answers again.
+        """
+        client = getattr(self.factory, "nemotron_client", None)
+        if (
+            self._recovery_attempts < 3
+            or self._retired
+            or client is None
+            or not hasattr(client, "restart_sidecar")
+            or (self._sidecar_restart_task is not None and not self._sidecar_restart_task.done())
+        ):
+            return
+
+        async def restart() -> None:
+            await self._degraded("speech_engine:restarting_nemotron")
+            if await client.restart_sidecar():
+                self._recovery_attempts = 0
+                self._recovery_requested = True
+                self._wake_recovery_worker()
+
+        self._sidecar_restart_task = asyncio.create_task(restart())
 
     def _schedule_primary_probe_if_needed(self) -> None:
         """Probe Nemotron after a stable backup interval without blocking audio."""
