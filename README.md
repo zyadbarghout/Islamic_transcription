@@ -145,6 +145,10 @@ its audio. Private-network URLs and playlists are rejected.
 
 ## Native M1 Pro setup
 
+A Windows PC with an NVIDIA GPU runs the same system under WSL2 (NeMo and
+transformers on CUDA instead of Core ML and MLX): see
+[docs/windows.md](docs/windows.md).
+
 Do not run inference in Docker on the venue Mac. Install the Core ML/Metal
 runtime natively:
 

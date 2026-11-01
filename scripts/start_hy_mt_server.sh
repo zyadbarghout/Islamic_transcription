@@ -18,10 +18,14 @@ CONFIG_ACCEPTANCE=$(dotenv_value HY_MT_LICENSE_ACCEPTANCE_PATH)
 CONFIG_MODEL=$(dotenv_value HY_MT_MODEL_SOURCE)
 CONFIG_PORT=$(dotenv_value HY_MT_PORT)
 CONFIG_ACCEPTED=$(dotenv_value HY_MT_LICENSE_ACCEPTED)
+CONFIG_GPU_LAYERS=$(dotenv_value HY_MT_GPU_LAYERS)
 ACCEPTANCE=${HY_MT_LICENSE_ACCEPTANCE_PATH:-${CONFIG_ACCEPTANCE:-"$ROOT/data/licenses/hy-mt2.accepted.json"}}
 MODEL=${HY_MT_MODEL_SOURCE:-${CONFIG_MODEL:-tencent/Hy-MT2-1.8B-GGUF:Q4_K_M}}
 PORT=${HY_MT_PORT:-${CONFIG_PORT:-8081}}
 LICENSE_ACCEPTED=${HY_MT_LICENSE_ACCEPTED:-${CONFIG_ACCEPTED:-false}}
+# All layers on the GPU (Metal) on the Mac. On the 8 GB CUDA PC the speech
+# models need the GPU, so .env there sets 0 and Hy-MT runs on the CPU.
+GPU_LAYERS=${HY_MT_GPU_LAYERS:-${CONFIG_GPU_LAYERS:-99}}
 case "$ACCEPTANCE" in
   /*) ;;
   *) ACCEPTANCE="$ROOT/${ACCEPTANCE#./}" ;;
@@ -49,4 +53,4 @@ exec llama-server \
   --ctx-size 4096 \
   --parallel 2 \
   --log-disable \
-  --n-gpu-layers 99
+  --n-gpu-layers "$GPU_LAYERS"

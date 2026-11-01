@@ -10,16 +10,21 @@ SERVER_CERT="$CERT_DIR/venue-server.crt"
 ADDRESS_MARKER="$CERT_DIR/venue-server-address.txt"
 OPENSSL_BIN=${OPENSSL_BIN:-/usr/bin/openssl}
 
-DEFAULT_INTERFACE=$(/sbin/route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')
-LAN_ADDRESS=""
-if [ -n "$DEFAULT_INTERFACE" ]; then
-  LAN_ADDRESS=$(/usr/sbin/ipconfig getifaddr "$DEFAULT_INTERFACE" 2>/dev/null || true)
-fi
-if [ -z "$LAN_ADDRESS" ]; then
-  for INTERFACE_NAME in en0 en1 en2 en3 en4 en5; do
-    LAN_ADDRESS=$(/usr/sbin/ipconfig getifaddr "$INTERFACE_NAME" 2>/dev/null || true)
-    [ -n "$LAN_ADDRESS" ] && break
-  done
+LAN_ADDRESS=${VENUE_LAN_ADDRESS:-}
+if [ -z "$LAN_ADDRESS" ] && [ "$(uname -s)" = "Linux" ]; then
+  # WSL2 in mirrored networking mode sees the Windows PC's LAN address here.
+  LAN_ADDRESS=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}')
+elif [ -z "$LAN_ADDRESS" ]; then
+  DEFAULT_INTERFACE=$(/sbin/route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')
+  if [ -n "$DEFAULT_INTERFACE" ]; then
+    LAN_ADDRESS=$(/usr/sbin/ipconfig getifaddr "$DEFAULT_INTERFACE" 2>/dev/null || true)
+  fi
+  if [ -z "$LAN_ADDRESS" ]; then
+    for INTERFACE_NAME in en0 en1 en2 en3 en4 en5; do
+      LAN_ADDRESS=$(/usr/sbin/ipconfig getifaddr "$INTERFACE_NAME" 2>/dev/null || true)
+      [ -n "$LAN_ADDRESS" ] && break
+    done
+  fi
 fi
 if [ -z "$LAN_ADDRESS" ]; then
   echo "Could not detect an active IPv4 LAN or hotspot address." >&2
