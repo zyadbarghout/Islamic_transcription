@@ -500,8 +500,10 @@ class SpeechOutputs:
             session = self.runtime.store.session(session.id)
         except KeyError:
             return
+        if session.status == "ending":
+            return  # finish() speaks what was published, then closes
         wanted = (
-            [] if session.status in {"ending", "ended"}
+            [] if session.status == "ended"
             else [locale for locale in session.spoken_locales if locale in session.target_locales]
         )
         state = self._sessions.get(session.id)

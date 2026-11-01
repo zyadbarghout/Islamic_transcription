@@ -526,3 +526,25 @@ def test_moderator_mutes_speech_mid_session_and_phones_are_told(api_runtime):
     assert snapshot["spoken_locales"] == ["de"]
     assert client.get(f"{base}/audio/en.mp3?token={token}").status_code == 404
     assert client.get(f"{base}/speech").json()["spoken_locales"] == ["de"]
+
+
+def test_ending_session_finishes_published_speech_then_closes_streams(tmp_path):
+    async def scenario():
+        runtime = make_runtime(tmp_path)
+        tts = FakeTts()
+        speech = SpeechOutputs(runtime, tts, VoiceProfileStore(tmp_path / "voices"))
+        session = create(runtime.store, spoken_locales=["en"])
+        listener = speech.listen(session, "en")
+        runtime.broker.publish(session.id, "caption.published",
+                               {"output": output(1, "The last words.")}, audience_visible=True)
+        await asyncio.sleep(0)
+        ending = runtime.store.set_session_status(session.id, "ending")
+        speech.reconcile(ending)  # must not cut the last caption off
+        await speech.finish(session.id)
+        chunks = [chunk async for chunk in listener.chunks()]
+        return tts, chunks, speech.active(session.id)
+
+    tts, chunks, active = asyncio.run(asyncio.wait_for(scenario(), 10))
+    assert tts.calls == [("en", "The last words.", None)]
+    assert len(chunks) * speech_output.TICK_SECONDS >= 1.0  # the speech was played out
+    assert not active and not tts.sessions

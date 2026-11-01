@@ -1728,6 +1728,10 @@ class LocalTtsClient:
                 self._idle_unload_task = None
 
     async def stop(self) -> None:
+        idle = self._idle_unload_task
+        if idle is not None and idle is not asyncio.current_task():
+            idle.cancel()
+            self._idle_unload_task = None
         async with self._lifecycle_lock:
             process = self._process
             self._process = None

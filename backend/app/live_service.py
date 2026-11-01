@@ -10370,6 +10370,7 @@ class LiveRuntime:
             self.cohere_asr.status(),
         )
         for session in active_sessions:
+            self.speech.reconcile(session)
             last_activity = self.store.last_activity(session.id) or session.started_at
             stale = bool(
                 last_activity is not None
