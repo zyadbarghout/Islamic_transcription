@@ -161,6 +161,24 @@ def test_phones_are_told_when_each_caption_will_be_heard():
     assert all(seconds > 0 for _, _, seconds in announced)
 
 
+def test_a_caption_that_waited_is_spoken_faster_even_alone():
+    # Seen live: captions arriving one by one each waited behind the previous
+    # one; the backlog never counted that wait, so all were spoken at 1x and
+    # listeners fell 32 s behind.
+    async def scenario():
+        tts = FakeTts()
+        scheduler, ready = held_scheduler(tts)
+        scheduler.offer(output(1, "A caption published twenty seconds ago."))
+        scheduler.cues[0].offered_at -= 20.0
+        assert scheduler.backlog_seconds() < 4.0  # the old measure saw no lag
+        ready.set()
+        await run_until_idle(scheduler)
+        scheduler.stop()
+        return scheduler.cue_log[-1]["tempo"]
+
+    assert asyncio.run(scenario()) > 1.5
+
+
 def test_provisional_caption_waits_for_its_verified_update():
     async def scenario():
         tts = FakeTts()

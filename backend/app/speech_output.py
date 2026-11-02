@@ -333,6 +333,8 @@ class SpeechScheduler:
         self._spoken_order: tuple[int, float] | None = None
         self._wake = asyncio.Event()
         self.tempo = 1.0
+        # Seconds of synthesis per second of speech, measured on recent cues.
+        self.realtime_factor = 0.7
         self.lagging = False
         self.failing = False
         self.speaking = False
@@ -390,11 +392,29 @@ class SpeechScheduler:
             estimate_speech_seconds(cue.text) for cue in self.cues
         )
 
+    def behind_seconds(self, cue: SpeechCue | None = None) -> float:
+        """How far behind the captions listeners are.
+
+        The backlog alone missed it: a caption waiting behind a long one is
+        out of the queue by the time its speed is chosen, so captions arriving
+        one by one crept to 32 s behind while every cue was spoken at 1x. The
+        oldest waiting caption's age plus the audio still queued ahead of it
+        is how late listeners hear it.
+        """
+
+        oldest = cue or (self.cues[0] if self.cues else None)
+        late = (
+            time.monotonic() - oldest.offered_at + self.broadcaster.queued_seconds()
+            if oldest is not None
+            else 0.0
+        )
+        return max(self.backlog_seconds(), late)
+
     def idle(self) -> bool:
         return not self.cues and not self.speaking
 
     def _check_lag(self) -> None:
-        backlog = self.backlog_seconds()
+        backlog = self.behind_seconds()
         if not self.lagging and backlog > LAGGING_SECONDS:
             self.lagging = True
             self.on_incident(
@@ -423,11 +443,17 @@ class SpeechScheduler:
                 continue
             if self.ready is not None and not self.ready.is_set():
                 await self.ready.wait()  # the voice is set before the first word
-            while self.broadcaster.queued_seconds() > LEAD_SECONDS and self.cues:
+            # When behind, a cue is synthesized whole before it is sped up:
+            # start it early enough that listeners never wait in silence.
+            while self.cues and self.broadcaster.queued_seconds() > (
+                max(LEAD_SECONDS, estimate_speech_seconds(self.cues[0].text) * self.realtime_factor + 1.0)
+                if self.behind_seconds() > STRETCH_BACKLOG_SECONDS
+                else LEAD_SECONDS
+            ):
                 await asyncio.sleep(0.2)
             if not self.cues:
                 continue
-            if self.backlog_seconds() > SKIP_TO_LIVE_SECONDS:
+            if self.behind_seconds() > SKIP_TO_LIVE_SECONDS:
                 skipped = self.skip_to_live(keep_newest=True)
                 self.on_incident(
                     "speech.skipped",
@@ -447,9 +473,10 @@ class SpeechScheduler:
     async def _speak(self, cue: SpeechCue) -> None:
         delay = self.retry_delay_seconds
         while True:
-            backlog = self.backlog_seconds()
+            backlog = self.behind_seconds(cue)
             self.tempo = tempo_for_backlog(backlog)
             started = time.monotonic()
+            synthesized = 0
             first_audio: float | None = None
             budget = int(max_cue_seconds(cue.text, self.locale) * BYTES_PER_SECOND)
             try:
@@ -467,6 +494,7 @@ class SpeechScheduler:
                             )
                         chunk = chunk[: max(0, budget)]
                         budget -= len(chunk)
+                        synthesized += len(chunk)
                         self.broadcaster.enqueue(chunk)
                         if budget <= 0:
                             self.overlong_cues += 1
@@ -481,6 +509,7 @@ class SpeechScheduler:
                             self.overlong_cues += 1
                             break
                     first_audio = time.monotonic()
+                    synthesized = len(pcm)
                     stretched = await asyncio.to_thread(
                         time_stretch, trim_silence(bytes(pcm)), self.tempo
                     )
@@ -516,6 +545,9 @@ class SpeechScheduler:
                     except Exception:
                         pass
                 continue
+            if synthesized:
+                measured = (time.monotonic() - started) / (synthesized / BYTES_PER_SECOND)
+                self.realtime_factor = min(2.0, max(0.2, 0.7 * self.realtime_factor + 0.3 * measured))
             self.spoken_cues += 1
             if self.failing:
                 self.failing = False
@@ -534,7 +566,7 @@ class SpeechScheduler:
     def status(self) -> dict:
         first_audio = [entry["first_audio_ms"] for entry in self.cue_log]
         return {
-            "backlog_seconds": round(self.backlog_seconds(), 1),
+            "backlog_seconds": round(self.behind_seconds(), 1),
             "tempo": self.tempo,
             "lagging": self.lagging,
             "paused": self.failing,
