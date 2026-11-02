@@ -2050,7 +2050,8 @@ class TranslationProviderSet:
         self._libre_status_cache: tuple[float, bool] | None = None
         # "auto" falls back to local Hy-MT when the cloud translator fails
         # (quota, outage) and skips the cloud until this monotonic time.
-        self._cloud_retry_at = 0.0
+        # Per cloud provider: skip it until then after it failed outright.
+        self._cloud_retry_at: dict[str, float] = {}
         self._deepl_usage_cache: tuple[float, dict | None] | None = None
         root = Path(__file__).resolve().parents[2]
         configured_acceptance_path = Path(
@@ -2267,38 +2268,54 @@ class TranslationProviderSet:
             recovery_warnings=recovery_warnings, priority=priority,
             locale_sources=locale_sources, source_resolver=source_resolver,
         )
-        automatic = session.translation_engine == "auto"
-        if automatic and time.monotonic() < self._cloud_retry_at:
-            session = session.model_copy(update={"translation_engine": "local"})
-        result = await self._translate_many_once(text, session, **options)
-        if not automatic or session.translation_engine == "local":
-            return result
+        if session.translation_engine != "auto":
+            return await self._translate_many_once(text, session, **options)
+        # Automatic: every cloud provider with a key in order (DeepL, then
+        # Microsoft, then Google), then the local model. Only locales that
+        # failed outright move on; validation warnings are a quality
+        # judgement, not an outage. A provider that failed (quota used up,
+        # network down) is skipped for a while instead of failing every caption.
         try:
-            if self._resolved_engine(session) == "local":
-                return result
+            first = self._resolved_engine(session)
         except Exception:
-            return result
-        # Validation warnings are a translation-quality judgement, not an
-        # outage; only locales that failed outright move to the local model.
-        failed = [locale for locale in result.errors if locale not in result.warnings]
-        if not failed or not self._license_accepted():
-            return result
-        self._cloud_retry_at = time.monotonic() + CLOUD_TRANSLATION_RETRY_SECONDS
-        local_session = session.model_copy(update={
-            "translation_engine": "local", "target_locales": failed, "target_locale": failed[0],
-        })
-        local = await self._translate_many_once(text, local_session, **options)
-        errors = {locale: error for locale, error in result.errors.items() if locale not in failed}
-        errors.update(local.errors)
-        return replace(
-            result,
-            translations={**result.translations, **local.translations},
-            providers={**result.providers, **local.providers},
-            latencies_ms={**result.latencies_ms, **local.latencies_ms},
-            errors=errors,
-            drafts={**result.drafts, **local.drafts},
-            warnings={**result.warnings, **local.warnings},
-        )
+            first = "local"
+        chain = [first] if first == "local" else [
+            name
+            for name in TranslationRouter.CLOUD_ORDER
+            if name != "local" and self.cloud_router.providers[name].available()
+        ]
+        if first != "local" and self._license_accepted():
+            chain.append("local")
+        now = time.monotonic()
+        usable = [name for name in chain if self._cloud_retry_at.get(name, 0.0) <= now] or chain[-1:]
+        result: TranslationBatchResult | None = None
+        pending = list(session.target_locales)
+        for engine in usable:
+            attempt = session.model_copy(update={
+                "translation_engine": engine, "target_locales": pending, "target_locale": pending[0],
+            })
+            outcome = await self._translate_many_once(text, attempt, **options)
+            failed = [locale for locale in outcome.errors if locale not in outcome.warnings]
+            if failed and engine != "local":
+                self._cloud_retry_at[engine] = time.monotonic() + CLOUD_TRANSLATION_RETRY_SECONDS
+            if result is None:
+                result = outcome
+            else:
+                errors = {locale: error for locale, error in result.errors.items() if locale not in pending}
+                errors.update(outcome.errors)
+                result = replace(
+                    result,
+                    translations={**result.translations, **outcome.translations},
+                    providers={**result.providers, **outcome.providers},
+                    latencies_ms={**result.latencies_ms, **outcome.latencies_ms},
+                    errors=errors,
+                    drafts={**result.drafts, **outcome.drafts},
+                    warnings={**result.warnings, **outcome.warnings},
+                )
+            pending = failed
+            if not pending:
+                break
+        return result
 
     async def _translate_many_once(
         self,

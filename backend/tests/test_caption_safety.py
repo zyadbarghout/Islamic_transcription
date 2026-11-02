@@ -168,6 +168,58 @@ def test_automatic_translation_falls_back_to_local_when_deepl_fails(monkeypatch)
     assert len(deepl_calls) == 2
 
 
+def test_automatic_translation_tries_microsoft_before_the_local_model(monkeypatch):
+    # DeepL's quota ran out: Microsoft (free 2M characters a month) carries
+    # the captions; the local model only when every cloud provider failed.
+    import asyncio
+    from app.live_models import LiveSession
+
+    monkeypatch.setenv("DEEPL_API_KEY", "test-key")
+    monkeypatch.setenv("MICROSOFT_TRANSLATOR_KEY", "test-key")
+    monkeypatch.setenv("MICROSOFT_TRANSLATOR_REGION", "westeurope")
+    monkeypatch.setenv("HY_MT_LICENSE_ACCEPTED", "true")
+    provider = TranslationProviderSet()
+    calls = []
+
+    def deepl(request):
+        calls.append(("deepl", request.target_lang))
+        raise RuntimeError("DeepL quota exceeded")
+
+    microsoft_down = False
+
+    def microsoft(request):
+        calls.append(("microsoft", request.target_lang))
+        if microsoft_down:
+            raise RuntimeError("network down")
+        return f"{request.target_lang}: microsoft"
+
+    async def local(text, locale, previous_context, timeout_seconds=None, **_):
+        calls.append(("local", locale))
+        return f"{locale}: local"
+
+    monkeypatch.setattr(provider.cloud_router.providers["deepl"], "translate", deepl)
+    monkeypatch.setattr(provider.cloud_router.providers["microsoft"], "translate", microsoft)
+    monkeypatch.setattr(provider, "_local_translate", local)
+    session = LiveSession(
+        title="Khutbah", speaker="Imam", mode="cloud_allowed", translation_engine="auto",
+        source_locale="ar-SA", target_locales=["en", "de"], input_profile="line",
+        review_policy="fast_safe_auto",
+    )
+    result = asyncio.run(provider.translate_many("إن الصبر نور", session))
+    assert result.translations == {"en": "en: microsoft", "de": "de: microsoft"}
+    assert set(result.providers.values()) == {"microsoft"} and not result.errors
+    assert not [call for call in calls if call[0] == "local"]
+    # DeepL is now skipped for a while; Microsoft answers directly.
+    calls.clear()
+    asyncio.run(provider.translate_many("إن الصبر نور", session))
+    assert {name for name, _ in calls} == {"microsoft"}
+    # Every cloud provider down: the local model still translates.
+    microsoft_down = True
+    provider._cloud_retry_at.clear()
+    result = asyncio.run(provider.translate_many("إن الصبر نور", session))
+    assert result.translations == {"en": "en: local", "de": "de: local"}
+
+
 def test_long_flowing_speech_breaks_at_a_clause_opener_but_never_inside_the_shahada():
     from app.caption_boundaries import choose_caption_boundaries
 
