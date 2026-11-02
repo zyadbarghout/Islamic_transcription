@@ -402,6 +402,11 @@ export function ModeratorApp() {
   >({});
   const [connected, setConnected] = useState(false);
   const [listening, setListening] = useState(false);
+  // Mutes only the studio's playback of the test video (muted by default).
+  // Capture continues; Safari's own tab mute would pause it once the tab is
+  // in the background.
+  const [videoSoundMuted, setVideoSoundMuted] = useState(true);
+  const videoSoundMutedRef = useRef(true);
   const [resolvingBoundary, setResolvingBoundary] = useState(false);
   const [testingInput, setTestingInput] = useState(false);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -442,11 +447,10 @@ export function ModeratorApp() {
   const eventConnection = useRef<EventConnection | null>(null);
   const capture = useRef<LiveAudioCapture | null>(null);
   const inputMonitor = useRef<LiveAudioCapture | null>(null);
-  // The playback master: the <video> for one-file sources, or the hidden
-  // <audio> for split sources. Capture, recovery and seeking use it.
+  // Test videos play as audio only: the picture is never needed, and
+  // decoding it cost CPU, GPU memory and network. Capture, recovery and
+  // seeking use this element.
   const videoElement = useRef<HTMLMediaElement | null>(null);
-  // Muted video-only display that follows the audio master (split sources).
-  const videoDisplay = useRef<HTMLVideoElement | null>(null);
   const videoRecovery = useRef({
     inFlight: false,
     resume: false,
@@ -1325,6 +1329,7 @@ export function ModeratorApp() {
             return false;
           }
           capture.current = videoCapture;
+          videoCapture.setMonitorMuted?.(videoSoundMutedRef.current);
           let playTimer = 0;
           try {
             await Promise.race([
@@ -1511,46 +1516,6 @@ export function ModeratorApp() {
       }
     }
   }
-
-  useEffect(() => {
-    // Split sources: keep the muted video-only display on the audio clock.
-    // The audio element is the master because it is what capture hears.
-    const master = videoElement.current;
-    const display = videoDisplay.current;
-    if (!mediaSource?.audio_url || !master || !display) return;
-    const align = (force = false) => {
-      if (display.seeking) return;
-      if (force || Math.abs(display.currentTime - master.currentTime) > 0.5) {
-        display.currentTime = master.currentTime;
-      }
-    };
-    const follow = () => {
-      align();
-      if (!master.paused && display.paused) void display.play().catch(() => undefined);
-    };
-    const onPlay = () => {
-      align(true);
-      void display.play().catch(() => undefined);
-    };
-    const onPause = () => display.pause();
-    const onSeeked = () => align(true);
-    const onRate = () => {
-      display.playbackRate = master.playbackRate;
-    };
-    master.addEventListener("play", onPlay);
-    master.addEventListener("pause", onPause);
-    master.addEventListener("seeked", onSeeked);
-    master.addEventListener("timeupdate", follow);
-    master.addEventListener("ratechange", onRate);
-    align(true);
-    return () => {
-      master.removeEventListener("play", onPlay);
-      master.removeEventListener("pause", onPause);
-      master.removeEventListener("seeked", onSeeked);
-      master.removeEventListener("timeupdate", follow);
-      master.removeEventListener("ratechange", onRate);
-    };
-  }, [mediaSource?.audio_url, mediaSource?.id, mediaPlayerGeneration]);
 
   useEffect(() => {
     if (!listening || !mediaSource) return;
@@ -2596,19 +2561,24 @@ export function ModeratorApp() {
                         : t("Playing through the live pipeline")
                       : t("Choose a starting point, then press Go live")}
                   </div>
+                  {listening && (
+                    <button
+                      aria-pressed={videoSoundMuted}
+                      className="button button--quiet"
+                      onClick={() => {
+                        const muted = !videoSoundMutedRef.current;
+                        videoSoundMutedRef.current = muted;
+                        setVideoSoundMuted(muted);
+                        capture.current?.setMonitorMuted?.(muted);
+                      }}
+                      title={t("Mute here, not the browser tab: a muted tab stops capture in the background")}
+                      type="button"
+                    >
+                      {videoSoundMuted ? t("Unmute video sound") : t("Mute video sound")}
+                    </button>
+                  )}
                 </header>
-                {mediaSource.audio_url && (
-                  <video
-                    aria-hidden="true"
-                    key={`${mediaSource.id}-${mediaPlayerGeneration}-display`}
-                    muted
-                    playsInline
-                    preload="auto"
-                    ref={videoDisplay}
-                    src={mediaSource.content_url}
-                  />
-                )}
-                {createElement(mediaSource.audio_url ? "audio" : "video", {
+                {createElement("audio", {
                   "data-source-id": mediaSource?.id,
                   key: `${mediaSource.id}-${mediaPlayerGeneration}`,
                   onEnded: () => void handleVideoEnded(),

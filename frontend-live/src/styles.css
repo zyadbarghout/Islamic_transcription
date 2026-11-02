@@ -358,19 +358,6 @@
   font-size: 12px;
 }
 
-.video-test-player video {
-  display: block;
-  width: 100%;
-  max-height: 360px;
-  align-self: center;
-  border-radius: 12px;
-  background: #07100c;
-}
-
-.video-test-player.is-live video {
-  pointer-events: none;
-}
-
 .video-test-player__scrubber {
   display: grid;
   grid-column: 2;

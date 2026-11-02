@@ -1228,6 +1228,23 @@ async def recover_capture(session_id: UUID):
         raise HTTPException(409, str(exc)) from exc
 
 
+# A connected capture that sends nothing is otherwise silent: Safari, for one,
+# stops Web Audio in a muted background tab without closing the socket.
+NO_AUDIO_WARNING_SECONDS = 5.0
+
+
+def _report_missing_audio(session_id: UUID, owner: str, missing: bool) -> None:
+    if missing:
+        live_runtime.broker.publish(session_id, "pipeline.degraded", {
+            "component": "capture_audio",
+            "reason": "capture_audio:missing",
+            "message": f"No audio is arriving from {owner}. If it is a browser tab, "
+            "unmute it and bring it to the front",
+        })
+    else:
+        live_runtime.broker.publish(session_id, "pipeline.recovered", {"component": "capture_audio"})
+
+
 @router.websocket("/sessions/{session_id}/audio")
 async def audio_socket(
     websocket: WebSocket,
@@ -1291,12 +1308,25 @@ async def audio_socket(
     if session.status == "preflight":
         live_runtime.store.set_session_status(session_id, "live")
     stream_closed = False
+    audio_missing = False
+    receiving: asyncio.Task | None = None
     try:
         while True:
-            message = await websocket.receive()
+            receiving = receiving or asyncio.ensure_future(websocket.receive())
+            done, _ = await asyncio.wait({receiving}, timeout=NO_AUDIO_WARNING_SECONDS)
+            if not done:
+                if not audio_missing:
+                    audio_missing = True
+                    _report_missing_audio(session_id, owner, True)
+                continue
+            message = receiving.result()
+            receiving = None
             if message.get("type") == "websocket.disconnect":
                 break
             packet = message.get("bytes")
+            if packet is not None and audio_missing:
+                audio_missing = False
+                _report_missing_audio(session_id, owner, False)
             if message.get("text") == "stop":
                 await live_runtime.close_audio(
                     session_id,
@@ -1392,6 +1422,10 @@ async def audio_socket(
     except WebSocketDisconnect:
         pass
     finally:
+        if receiving is not None:
+            receiving.cancel()
+        if audio_missing:
+            _report_missing_audio(session_id, owner, False)
         if not stream_closed:
             await live_runtime.close_audio(
                 session_id,

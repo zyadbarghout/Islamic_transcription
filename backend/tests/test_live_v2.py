@@ -2,11 +2,12 @@ import asyncio
 import plistlib
 import sqlite3
 import struct
+import time
 from array import array
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zipfile import ZipFile
 
 import pytest
@@ -7682,6 +7683,62 @@ def test_v2_audio_ack_uses_sequenced_pcm_without_creating_audio_file(
     assert stream.received[0][0] == 0
     assert len(stream.received[0][1]) == 3_200
     assert after == before
+
+
+def test_a_connected_capture_that_stops_sending_audio_is_reported(monkeypatch):
+    # Safari stops Web Audio in a muted background tab without closing the
+    # socket. The moderator must hear about it within seconds, not minutes.
+    async def engines(_body):
+        return "fake-asr", "fake-translation"
+
+    class FakeStream:
+        timeline_end_seconds = 0.0
+        last_seq = None
+        buffered_seconds = 0.0
+
+        async def push(self, seq, pcm, *, packet_start_sample=None):
+            self.last_seq = seq
+            return seq
+
+    stream = FakeStream()
+
+    async def open_audio(_session, *_args, **_kwargs):
+        return stream
+
+    async def close_audio(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(live_runtime, "select_engines", engines)
+    monkeypatch.setattr(live_runtime, "open_audio", open_audio)
+    monkeypatch.setattr(live_runtime, "owns_audio", lambda *_args: True)
+    monkeypatch.setattr(live_runtime, "close_audio", close_audio)
+    monkeypatch.setattr("app.v2.NO_AUDIO_WARNING_SECONDS", 0.2)
+    client = TestClient(app)
+    created = client.post("/api/v2/sessions", json=session_body().model_dump(mode="json")).json()
+    session_id = UUID(created["id"])
+
+    def capture_events():
+        return [
+            (event.type, event.payload.get("component"))
+            for event in live_runtime.store.events_after(session_id, 0)
+            if event.type in {"pipeline.degraded", "pipeline.recovered"}
+        ]
+
+    with client.websocket_connect(
+        f"/api/v2/sessions/{created['id']}/audio?owner=Studio%20moderator"
+    ) as socket:
+        assert socket.receive_json()["type"] == "capture.ready"
+        time.sleep(0.6)  # nothing sent: the browser's audio engine stopped
+        assert capture_events() == [("pipeline.degraded", "capture_audio")]
+        warning = [e for e in live_runtime.store.events_after(session_id, 0) if e.type == "pipeline.degraded"][0]
+        assert "Studio moderator" in warning.payload["message"]
+        socket.send_bytes(struct.pack("<IdB", 0, 0.0, 4) + b"\x00\x00" * 1_600)
+        assert socket.receive_json()["type"] == "audio.ack"
+
+    assert capture_events() == [
+        ("pipeline.degraded", "capture_audio"),
+        ("pipeline.recovered", "capture_audio"),
+    ]
 
 
 def test_v2_export_contains_text_only_and_ended_session_can_be_deleted(

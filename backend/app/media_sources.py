@@ -35,15 +35,15 @@ VALIDATED_HOST_TTL_SECONDS = 60.0
 # Signed YouTube URLs carry an ``expire`` timestamp. Refresh in the background
 # this long before expiry so a range request never waits on extraction.
 PROACTIVE_REFRESH_SECONDS = 15 * 60
-# Prefer one progressive file (audio and video in one element). YouTube now
-# often serves only split DASH tracks; then a muted video-only track is shown
-# while a separate audio-only track drives capture.
+# Only the sound is captured, so fetch the audio track alone: about a tenth of
+# a 720p stream's bytes through the proxy, and no video for the browser to
+# decode. AAC (m4a) first, which every browser plays; a progressive file only
+# when a provider has no separate audio.
 MEDIA_FORMAT = (
-    "best[protocol^=http][vcodec!=none][acodec!=none][height<=720]"
-    "/best[protocol^=http][vcodec!=none][acodec!=none]"
-    "/bv*[protocol^=http][ext=mp4][vcodec^=avc1][height<=720]+ba[protocol^=http][ext=m4a]"
-    "/bv*[protocol^=http][height<=720]+ba[protocol^=http]"
+    "ba[protocol^=http][ext=m4a]"
     "/ba[protocol^=http]"
+    "/best[protocol^=http][acodec!=none][height<=360]"
+    "/best[protocol^=http][acodec!=none]"
 )
 
 MediaTrackName = Literal["main", "audio"]

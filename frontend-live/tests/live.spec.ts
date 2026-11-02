@@ -663,6 +663,125 @@ test("moderator can prepare a real-time online video source", async ({
   await endActiveSessions(request);
 });
 
+function toneWav(seconds: number, rate = 48_000): Buffer {
+  const samples = Math.round(seconds * rate);
+  const wav = Buffer.alloc(44 + samples * 2);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(36 + samples * 2, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(samples * 2, 40);
+  for (let i = 0; i < samples; i += 1) {
+    wav.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 220 * i) / rate) * 8_000), 44 + i * 2);
+  }
+  return wav;
+}
+
+test("video capture resumes by itself when the browser pauses its audio engine", async ({
+  page,
+  request,
+}) => {
+  // Safari pauses Web Audio in a muted background tab and never restarts it.
+  // The studio must resume on its own; the in-app mute keeps capture running.
+  // Test videos play as audio only: no picture is decoded.
+  test.setTimeout(60_000);
+  await endActiveSessions(request);
+  const sourceId = "6b0a3d1e-9a8f-4c55-9d52-2f1f3c7c1a01";
+  await page.addInitScript(() => {
+    const Original = window.AudioContext;
+    const contexts: AudioContext[] = [];
+    (window as unknown as { __audioContexts: AudioContext[] }).__audioContexts = contexts;
+    window.AudioContext = class extends Original {
+      constructor(options?: AudioContextOptions) {
+        super(options);
+        contexts.push(this);
+      }
+    };
+  });
+  await page.route("**/api/v2/media-sources", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      status: 201,
+      body: JSON.stringify({
+        id: sourceId,
+        title: "Tone test video",
+        duration_seconds: 40,
+        webpage_url: "https://www.youtube.com/watch?v=tone",
+        extractor: "Youtube",
+        content_url: `/api/v2/media-sources/${sourceId}/content`,
+      }),
+    }),
+  );
+  await page.route(`**/api/v2/media-sources/${sourceId}/content`, (route) =>
+    route.fulfill({ contentType: "audio/wav", body: toneWav(40) }),
+  );
+  await page.route("**/api/v2/sessions/*/preflight", (route) =>
+    route.fulfill({ json: { ready: true, state: "ready", services: {} } }),
+  );
+  await page.route("**/api/v2/sessions/*/start", async (route) => {
+    const url = route.request().url().replace(/\/start$/, "");
+    const session = await (await route.fetch({ method: "GET", url })).json();
+    await route.fulfill({ json: { ...session, status: "live" } });
+  });
+  await page.route("**/api/v2/sessions/*/sync", (route) => route.fulfill({ json: {} }));
+  const packets: number[] = [];
+  await page.routeWebSocket(/\/api\/v2\/sessions\/[^/]+\/audio/, (socket) => {
+    socket.send(JSON.stringify({
+      type: "capture.ready",
+      payload: { audio_sample_cursor: 0, last_accepted_audio_seq: -1 },
+    }));
+    socket.onMessage((message) => {
+      if (typeof message === "string") return;
+      const seq = message.readUInt32LE(0);
+      packets.push(Date.now());
+      if (seq % 5 === 0) {
+        socket.send(JSON.stringify({
+          type: "audio.ack",
+          payload: { audio_seq: seq, buffered_seconds: 0 },
+        }));
+      }
+    });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Capture source").selectOption("video_url");
+  await page.getByRole("textbox", { name: /^Video URL/ }).fill("https://www.youtube.com/watch?v=tone");
+  await page.getByRole("button", { name: "Prepare session" }).click();
+  await expect(page.locator(".video-test-player").getByRole("heading", { name: "Tone test video" }))
+    .toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(".video-test-player video")).toHaveCount(0);
+  await page.getByRole("button", { name: "Go live" }).click();
+  await expect.poll(() => packets.length, { timeout: 15_000 }).toBeGreaterThan(10);
+
+  // Playback starts muted in the studio; muting silences playback, not capture.
+  const unmute = page.getByRole("button", { name: "Unmute video sound" });
+  await expect(unmute).toHaveAttribute("aria-pressed", "true");
+  await unmute.click();
+  await page.getByRole("button", { name: "Mute video sound" }).click();
+  await expect(unmute).toHaveAttribute("aria-pressed", "true");
+  const beforeMute = packets.length;
+  await expect.poll(() => packets.length, { timeout: 5_000 }).toBeGreaterThan(beforeMute + 10);
+
+  // The browser pauses the audio engine; capture comes back by itself.
+  await page.evaluate(() =>
+    (window as unknown as { __audioContexts: AudioContext[] }).__audioContexts.at(-1)!.suspend(),
+  );
+  const pausedAt = Date.now();
+  await expect.poll(() => packets.filter((at) => at > pausedAt + 500).length, { timeout: 8_000 })
+    .toBeGreaterThan(10);
+  expect(await page.evaluate(() =>
+    (window as unknown as { __audioContexts: AudioContext[] }).__audioContexts.at(-1)!.state,
+  )).toBe("running");
+  await endActiveSessions(request);
+});
+
 test("moderator exception workflow publishes to a mobile audience", async ({
   page,
   request,

@@ -11,7 +11,16 @@ export interface AudioTelemetry {
 export interface LiveAudioCapture {
   stop: () => Promise<void>;
   sessionSeconds?: () => number;
+  /** Silence the studio's own playback of the captured audio. */
+  setMonitorMuted?: (muted: boolean) => void;
 }
+
+// Safari stops Web Audio in a background tab it considers silent, for example
+// after the tab itself was muted, and does not restart it when the tab comes
+// back. A muted studio monitor therefore keeps a -80 dB signal: inaudible, but
+// the page still counts as playing audio and capture keeps running.
+const MONITOR_MUTED_GAIN = 0.0001;
+const PACKET_STALL_MS = 3_000;
 
 export class CaptureInUseError extends Error {
   owner: string;
@@ -213,6 +222,7 @@ export async function startVideoElementCapture(
   mark();
   return {
     sessionSeconds: capture.sessionSeconds,
+    setMonitorMuted: capture.setMonitorMuted,
     stop: async () => {
       mark();
       stopped = true;
@@ -288,7 +298,8 @@ async function startNodeAudioCapture({
   const mute = context.createGain();
   mute.gain.value = 0;
   source.connect(worklet).connect(mute).connect(context.destination);
-  if (monitorAudio) source.connect(context.destination);
+  const monitor = context.createGain();
+  if (monitorAudio) source.connect(monitor).connect(context.destination);
 
   // A fresh browser capture can rejoin a lease retained by the server.
   // Continue its sequence, otherwise new audio is rejected as replayed PCM.
@@ -308,6 +319,8 @@ async function startNodeAudioCapture({
   let noSignalWarned = false;
   let captureLost = false;
   let lastTelemetryAt = 0;
+  let lastPacketAt = performance.now();
+  let audioPaused = false;
   let resolveStopped: (() => void) | null = null;
   let resolvePendingDrained: (() => void) | null = null;
   const pending = new Map<number, ArrayBuffer>();
@@ -475,6 +488,11 @@ async function startNodeAudioCapture({
         onStatus(restoredMessage);
       }
     }
+    lastPacketAt = performance.now();
+    if (audioPaused) {
+      audioPaused = false;
+      onStatus("Live · audio capture resumed");
+    }
     const pcm = new Uint8Array(message.data.pcm);
     const packetSamples = pcm.byteLength / 2;
     const packetStartSample = sampleOrigin + capturedSamples;
@@ -555,11 +573,34 @@ async function startNodeAudioCapture({
     window.clearTimeout(resumeTimer);
   }
 
+  // The browser may suspend or interrupt the audio context (Safari does for a
+  // muted background tab) without any error. Watch the packets themselves and
+  // ask for a resume, again whenever the tab comes back into view.
+  lastPacketAt = performance.now();
+  const resumeAudio = () => {
+    if (stopped || stopping) return;
+    if (context.state === "running" && performance.now() - lastPacketAt < PACKET_STALL_MS) return;
+    if (!audioPaused) {
+      audioPaused = true;
+      onStatus("The browser paused audio capture · resuming. Keep this tab unmuted and use the studio's mute button");
+    }
+    void context.resume().catch(() => undefined);
+  };
+  const audioWatchdog = window.setInterval(resumeAudio, 1_000);
+  context.onstatechange = resumeAudio;
+  document.addEventListener("visibilitychange", resumeAudio);
+
   return {
     sessionSeconds: () => (sampleOrigin + capturedSamples) / 16000,
+    setMonitorMuted: (muted: boolean) => {
+      monitor.gain.value = muted ? MONITOR_MUTED_GAIN : 1;
+    },
     stop: async () => {
       if (stopped || stopping) return;
       stopping = true;
+      window.clearInterval(audioWatchdog);
+      context.onstatechange = null;
+      document.removeEventListener("visibilitychange", resumeAudio);
       window.clearTimeout(reconnectTimer);
       source.disconnect();
       // AudioWorklet emits 100 ms packets. Flush the final partial packet
@@ -583,6 +624,7 @@ async function startNodeAudioCapture({
       worklet.port.onmessage = null;
       worklet.disconnect();
       mute.disconnect();
+      monitor.disconnect();
       cleanup();
 
       let stopSocket = socket;
