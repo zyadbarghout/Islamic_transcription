@@ -4,6 +4,11 @@ import { Icon } from "./StudioShell";
 import type { TargetLocale } from "./types";
 
 const FIRST_RETRY_MS = 1_000;
+
+/** While the voice plays: seconds of audio the phone holds before playing it. */
+export interface VoiceClock {
+  bufferedSeconds: () => number;
+}
 const MAX_RETRY_MS = 15_000;
 
 /**
@@ -16,12 +21,15 @@ export function SpeechListen({
   title,
   locale,
   ended,
+  onVoiceChange,
 }: {
   sessionId: string;
   token: string;
   title: string;
   locale: TargetLocale;
   ended: boolean;
+  /** The voice clock while audio plays; null while stopped or reconnecting. */
+  onVoiceChange?: (clock: VoiceClock | null) => void;
 }) {
   const { t } = useI18n();
   const audio = useRef<HTMLAudioElement>(null);
@@ -30,6 +38,21 @@ export function SpeechListen({
   const reconnectTimer = useRef<number | null>(null);
   const [listening, setListening] = useState(false);
   const [state, setState] = useState<"connecting" | "playing" | "reconnecting">("connecting");
+  const voiceChange = useRef(onVoiceChange);
+  voiceChange.current = onVoiceChange;
+
+  useEffect(() => {
+    const playing = listening && state === "playing";
+    voiceChange.current?.(playing ? {
+      bufferedSeconds: () => {
+        const element = audio.current;
+        if (!element || element.buffered.length === 0) return 0;
+        return Math.max(0, element.buffered.end(element.buffered.length - 1) - element.currentTime);
+      },
+    } : null);
+  }, [listening, state]);
+
+  useEffect(() => () => voiceChange.current?.(null), []);
   const languageName = locale === "de" ? t("German") : t("English");
 
   function clearReconnect() {

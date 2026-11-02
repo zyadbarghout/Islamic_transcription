@@ -3,7 +3,7 @@ import { connectEvents } from "./api";
 import { outputCues, upsertOutput } from "./captionOutputState";
 import { buildAudienceCues } from "./audienceCues";
 import { LanguageSwitcher, useI18n } from "./i18n";
-import { SpeechListen } from "./SpeechListen";
+import { SpeechListen, type VoiceClock } from "./SpeechListen";
 import { TypedCaption } from "./SacredText";
 import { Icon } from "./StudioShell";
 import type {
@@ -107,6 +107,14 @@ export function AudienceApp() {
   const [activeCueId, setActiveCueId] = useState<string | null>(null);
   const [selectedCueId, setSelectedCueId] = useState<string | null>(null);
   const [followingLive, setFollowingLive] = useState(true);
+  // While the phone plays the spoken translation, the cards follow the voice:
+  // the visible card is the one being said. Otherwise the reading pace above.
+  const voiceClock = useRef<VoiceClock | null>(null);
+  const voiceDurations = useRef(new Map<string, number>());
+  const voiceTimers = useRef<number[]>([]);
+  const followVoice = useRef<(segmentId: string, seconds: number) => void>(() => undefined);
+  const languageRef = useRef(language);
+  languageRef.current = language;
   const knownCueIds = useRef(new Set<string>());
   const initializedPlayback = useRef(false);
   const streamRef = useRef<HTMLElement>(null);
@@ -144,6 +152,18 @@ export function AudienceApp() {
       return;
     }
     const handleAudienceEvent = (event: LiveEvent) => {
+      if (event.type === "speech.cue") {
+        const clock = voiceClock.current;
+        if (clock && event.payload.locale === languageRef.current) {
+          const segmentId = String(event.payload.segment_id);
+          const seconds = Number(event.payload.seconds) || 0;
+          const delay = (Number(event.payload.starts_in) || 0) + clock.bufferedSeconds();
+          voiceTimers.current.push(
+            window.setTimeout(() => followVoice.current(segmentId, seconds), delay * 1000),
+          );
+        }
+        return;
+      }
       if (event.type === "stream.snapshot") {
         if (event.payload.session) setSession(event.payload.session);
         if (event.payload.segments) setSegments(event.payload.segments);
@@ -253,6 +273,29 @@ export function AudienceApp() {
     () => new Map(cues.map((cue) => [cue.id, cue])),
     [cues],
   );
+  followVoice.current = (segmentId, seconds) => {
+    const spoken = cues.filter((cue) => cue.segmentId === segmentId);
+    if (!spoken.length) return;
+    // The caption's cards share its spoken time like they share reading time.
+    const total = spoken.reduce((sum, cue) => sum + cue.durationMs, 0) || 1;
+    voiceDurations.current = new Map(
+      spoken.map((cue) => [cue.id, (seconds * 1000 * cue.durationMs) / total]),
+    );
+    spoken.forEach((cue) => knownCueIds.current.add(cue.id));
+    if (playbackTimer.current !== null) window.clearTimeout(playbackTimer.current);
+    playbackTimer.current = null;
+    playbackClock.current = null;
+    setPlaybackQueue(spoken.map((cue) => cue.id));
+    setPlaybackBusy(false);
+  };
+
+  function changeVoice(clock: VoiceClock | null) {
+    voiceClock.current = clock;
+    if (clock) return;
+    voiceTimers.current.forEach((timer) => window.clearTimeout(timer));
+    voiceTimers.current = [];
+    voiceDurations.current.clear();
+  }
   const queuedCueIds = useMemo(
     () => new Set(playbackQueue),
     [playbackQueue],
@@ -272,6 +315,11 @@ export function AudienceApp() {
     const ids = cues.map((cue) => cue.id);
     const incoming = ids.filter((id) => !knownCueIds.current.has(id));
     if (!incoming.length) return;
+    if (voiceClock.current) {
+      // The voice moves the cards; a new caption waits until it is spoken.
+      incoming.forEach((id) => knownCueIds.current.add(id));
+      return;
+    }
     // A caption approved after later ones went out lands in the history at its
     // place in the sermon. Replaying it as the live caption would jump the
     // reader back mid-speech.
@@ -296,7 +344,8 @@ export function AudienceApp() {
     setActiveCueId(nextId);
     if (followingLive) setSelectedCueId(nextId);
     setPlaybackBusy(true);
-    schedulePlaybackCue(cue.durationMs, playbackRate);
+    const spokenMs = voiceDurations.current.get(nextId);
+    schedulePlaybackCue(spokenMs ?? cue.durationMs, spokenMs === undefined ? playbackRate : 1);
   }, [cueById, followingLive, playbackBusy, playbackQueue, playbackRate]);
 
   useEffect(
@@ -477,6 +526,7 @@ export function AudienceApp() {
         <SpeechListen
           ended={session.status === "ended"}
           locale={language}
+          onVoiceChange={changeVoice}
           sessionId={sessionId}
           title={session.title}
           token={token}

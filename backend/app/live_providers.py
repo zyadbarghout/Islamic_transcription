@@ -248,6 +248,37 @@ def protect_kept_terms(text: str) -> str | None:
     )
 
 
+_REFERENCE_MARKER = re.compile(r"REFERENCE\s*SPAN\s*(\d+)", re.IGNORECASE)
+
+
+def restore_reference_markers(
+    translation: str,
+    replacements: dict[str, dict[str, str]],
+    locale: str,
+) -> str | None:
+    """Put reviewed Quran/hadith translations back in place of their markers.
+
+    None when the translator dropped, duplicated or mangled a marker: the
+    caption must then be translated without markers, never published with one
+    (seen live: "… dem Herrn der Welten“ REFERENCESPAN1).").
+    """
+
+    found: list[str] = []
+
+    def put(match: re.Match) -> str:
+        marker = f"REFERENCESPAN{match.group(1)}"
+        value = (replacements.get(marker) or {}).get(locale)
+        if value is None:
+            return match.group(0)
+        found.append(marker)
+        return value
+
+    restored = _REFERENCE_MARKER.sub(put, translation)
+    if sorted(found) != sorted(replacements) or _REFERENCE_MARKER.search(restored):
+        return None
+    return restored
+
+
 def restore_kept_terms(translation: str, locale: str) -> str:
     return _KEPT_TERM_MARK.sub(
         lambda match: KEPT_TERMS.get(
@@ -2357,6 +2388,10 @@ class TranslationProviderSet:
                         deadline,
                     )
                     provider = f"{provider}:protected-fragments"
+                if _REFERENCE_MARKER.search(restored) or "QURANSPAN" in restored.upper():
+                    # Never publish a marker; a failed locale falls back to
+                    # the local model, which assembles reviewed excerpts.
+                    raise RuntimeError("The translation kept a reference marker")
                 validation_source = (locale_sources or {}).get(locale, (usage_text or text, {}))[0]
                 validation_source = re.sub(r"REFERENCESPAN\d+", "", validation_source)
                 validation_warnings = self._validate_critical_anchors(
@@ -2393,24 +2428,38 @@ class TranslationProviderSet:
                     # elliptical captions. On a blind 30-caption sermon review
                     # it cut DeepL's major meaning errors from 6 to 3 (EN).
                     previous_arabic = _previous_arabic((previous_context or {}).get(locale))
-                    request_text = mark_vocatives(locale_text)
-                    metadata = {"context": previous_arabic} if previous_arabic else {}
-                    protected = protect_kept_terms(request_text) if selected_engine == "deepl" else None
-                    if protected is not None:
-                        request_text = protected
-                        metadata["ignore_tag"] = KEPT_TERM_TAG
-                    translated = await asyncio.to_thread(
-                        provider.translate,
-                        TranslationRequest(
-                            text=request_text,
-                            source_lang=session.source_locale.split("-", 1)[0],
-                            target_lang=locale,
-                            privacy_mode=False,
-                            metadata=metadata or None,
-                        ),
-                    )
-                    if protected is not None:
-                        translated = restore_kept_terms(translated, locale)
+
+                    def cloud_translate(source_text: str) -> str:
+                        request_text = mark_vocatives(source_text)
+                        metadata = {"context": previous_arabic} if previous_arabic else {}
+                        protected = protect_kept_terms(request_text) if selected_engine == "deepl" else None
+                        if protected is not None:
+                            request_text = protected
+                            metadata["ignore_tag"] = KEPT_TERM_TAG
+                        result = provider.translate(
+                            TranslationRequest(
+                                text=request_text,
+                                source_lang=session.source_locale.split("-", 1)[0],
+                                target_lang=locale,
+                                privacy_mode=False,
+                                metadata=metadata or None,
+                            )
+                        )
+                        return restore_kept_terms(result, locale) if protected is not None else result
+
+                    translated = await asyncio.to_thread(cloud_translate, locale_text)
+                    if locale_protected:
+                        # Reviewed Quran/hadith translations replace their
+                        # markers; a lost marker means translating it plainly.
+                        restored_references = restore_reference_markers(
+                            translated, locale_protected, locale
+                        )
+                        if restored_references is None:
+                            translated = await asyncio.to_thread(
+                                cloud_translate, usage_text or text
+                            )
+                        else:
+                            translated = restored_references
                     translated = apply_house_terms(translated, locale_text, locale)
                     return await report_ready(locale, translated, selected_engine)
                 if locale_protected:

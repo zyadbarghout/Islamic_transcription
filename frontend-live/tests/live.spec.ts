@@ -2712,6 +2712,11 @@ test("phones listen to spoken translation that follows the language picker", asy
 
   const audienceUrl = `/audience?session=${session.id}&token=${encodeURIComponent(session.audience_token)}`;
   await page.addInitScript(() => window.localStorage.setItem("iltp-caption-language", "en"));
+  const spokenCues: string[] = [];
+  page.on("websocket", (socket) => socket.on("framereceived", (frame) => {
+    const text = typeof frame.payload === "string" ? frame.payload : frame.payload.toString();
+    if (text.includes('"speech.cue"')) spokenCues.push(text);
+  }));
   await page.goto(audienceUrl);
   const listen = page.getByRole("button", { name: "Listen in English" });
   await expect(listen).toBeVisible({ timeout: 15_000 });
@@ -2772,6 +2777,9 @@ test("phones listen to spoken translation that follows the language picker", asy
       "de:Friede und Allahs Barmherzigkeit seien mit euch.",
       "en:Peace and the mercy of Allah be upon you.",
     ]);
+  // The phone is told when the voice says the caption, and shows that card.
+  await expect.poll(() => spokenCues.some((cue) => cue.includes(injected.id)), { timeout: 10_000 }).toBe(true);
+  await expect(page.locator(".is-live-cue")).toContainText("Peace and the mercy of Allah");
 
   // The stream follows the caption language picker.
   const german = page.waitForResponse((response) => response.url().includes("/audio/de.mp3"));

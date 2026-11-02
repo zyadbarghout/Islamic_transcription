@@ -135,6 +135,32 @@ def test_a_caption_published_late_is_not_spoken_out_of_context():
     assert asyncio.run(scenario()) == ["First thought.", "Third thought.", "Fourth thought."]
 
 
+def test_phones_are_told_when_each_caption_will_be_heard():
+    # Cards follow the voice: each cue reports how long until listeners hear
+    # it (audio already queued ahead) and how long it is spoken.
+    async def scenario():
+        tts = FakeTts()
+        announced = []
+        ready = asyncio.Event()
+        scheduler = SpeechScheduler(
+            "en", tts, AudioBroadcaster(), ready=ready,
+            on_cue=lambda segment, starts_in, seconds: announced.append((segment[-1], starts_in, seconds)),
+        )
+        scheduler.start()
+        scheduler.offer(output(1, "First thought, said at some length."))
+        scheduler.offer(output(2, "Second thought."))
+        ready.set()
+        await run_until_idle(scheduler)
+        scheduler.stop()
+        return announced
+
+    announced = asyncio.run(scenario())
+    assert [segment for segment, _, _ in announced] == ["1", "2"]
+    assert announced[0][1] == 0.0  # nothing queued ahead of the first
+    assert announced[1][1] > 0.0  # the first is still playing
+    assert all(seconds > 0 for _, _, seconds in announced)
+
+
 def test_provisional_caption_waits_for_its_verified_update():
     async def scenario():
         tts = FakeTts()

@@ -452,3 +452,45 @@ def test_dua_is_kept_as_a_term_instead_of_becoming_prayer():
     # DeepL's real output for these sentences, restored.
     assert restore_kept_terms("Denn das Gebet ist ein <k>دعاء</k>", "de") == "Denn das Gebet ist ein Du'a"
     assert restore_kept_terms("Because prayer is <k>دعاء</k>", "en") == "Because prayer is du'a"
+
+
+def test_deepl_never_publishes_a_reference_marker(monkeypatch):
+    # Seen live: „Aller Lobpreis gebührt Allah, dem Herrn der Welten“ REFERENCESPAN1).
+    import asyncio
+    from app.live_models import LiveSession
+
+    monkeypatch.setenv("DEEPL_API_KEY", "test-key")
+    provider = TranslationProviderSet()
+    sent = []
+    verse = "Er hat keinen Teilhaber. Dies ist mir befohlen worden."
+
+    def deepl(request):
+        sent.append(request.text)
+        if "REFERENCESPAN1" not in request.text:
+            return "Aller Lobpreis gebührt Allah. Er hat keinen Partner."
+        return "„Aller Lobpreis gebührt Allah“ REFERENCESPAN1." if keep_marker else "„Aller Lobpreis gebührt Allah“."
+
+    monkeypatch.setattr(provider.cloud_router.providers["deepl"], "translate", deepl)
+    session = LiveSession(
+        title="Khutbah", speaker="Imam", mode="cloud_allowed", translation_engine="deepl",
+        source_locale="ar-SA", target_locales=["de"], input_profile="line",
+        review_policy="fast_safe_auto",
+    )
+    source = "الحمد لله رب العالمين لا شريك له وبذلك أمرت"
+    masked = "الحمد لله رب العالمين REFERENCESPAN1"
+    locale_sources = {"de": (masked, {"REFERENCESPAN1": {"de": verse}})}
+
+    def run():
+        return asyncio.run(provider.translate_many(
+            source, session, usage_text=source, locale_sources=locale_sources,
+        ))
+
+    keep_marker = True
+    kept = run()
+    assert kept.translations["de"] == f"„Aller Lobpreis gebührt Allah“ {verse}."
+    # DeepL dropped the marker: translate the caption plainly instead.
+    keep_marker = False
+    sent.clear()
+    dropped = run()
+    assert "REFERENCESPAN" not in dropped.translations["de"]
+    assert sent[-1] == source

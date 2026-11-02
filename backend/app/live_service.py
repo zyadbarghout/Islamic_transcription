@@ -476,6 +476,10 @@ REVIEW_HOLD_MAX_SECONDS = 5.0
 # arriving means it is stuck (seen: a sentence hand-off that never resolved,
 # 35 minutes of a session lost while the studio still showed "listening").
 ENGINE_STALL_SECONDS = 20.0
+# A Quran citation needs a considerable quotation. Short verses and common
+# phrases matched by chance ("أو نذراً", two words, was shown as Quran 77:6).
+# The basmala (four words) still counts.
+MIN_QURAN_REFERENCE_TOKENS = 4
 # A single packet normally takes milliseconds; never let one hang the stream.
 ENGINE_PUSH_TIMEOUT_SECONDS = 15.0
 TRANSLATION_AGREEMENT_MIN_CHRF = 65.0
@@ -8931,6 +8935,7 @@ class LivePipeline:
                 else:
                     claimed_ranges.append((start, end, item.kind))
             output.append(item)
+        output = LivePipeline._drop_short_quran_quotations(output)
         return sorted(
             output,
             key=lambda item: (
@@ -8939,6 +8944,53 @@ class LivePipeline:
                 -item.confidence,
             ),
         )[:12]
+
+    @staticmethod
+    def _drop_short_quran_quotations(items: list[LiveReference]) -> list[LiveReference]:
+        """Cite the Quran only for a considerable quotation.
+
+        Consecutive ayat of one surah form one quotation ("قطوفها دانية" is
+        two words but continues into 69:24); a quotation needs at least
+        ``MIN_QURAN_REFERENCE_TOKENS`` distinct words in all.
+        """
+
+        def ayah(item: LiveReference) -> tuple[int, int] | None:
+            match = re.fullmatch(r"(\d+):(\d+)", item.reference or "")
+            return (int(match.group(1)), int(match.group(2))) if match else None
+
+        cited = sorted(
+            (
+                index
+                for index, item in enumerate(items)
+                if item.kind == "quran"
+                and (item.accepted or item.display_verified)
+                and ayah(item) is not None
+            ),
+            key=lambda index: ayah(items[index]),
+        )
+        runs: list[list[int]] = []
+        for index in cited:
+            surah, number = ayah(items[index])
+            if runs:
+                last_surah, last_number = ayah(items[runs[-1][-1]])
+                if surah == last_surah and number - last_number in {0, 1}:
+                    runs[-1].append(index)
+                    continue
+            runs.append([index])
+        output = list(items)
+        for run in runs:
+            words = {
+                word
+                for index in run
+                for word in normalize_arabic(items[index].detected_text or "").split()
+            }
+            if len(words) >= MIN_QURAN_REFERENCE_TOKENS:
+                continue
+            for index in run:
+                output[index] = output[index].model_copy(
+                    update={"accepted": False, "display_verified": False, "decision": "rejected"}
+                )
+        return output
 
     @staticmethod
     def _text_runs(

@@ -9749,3 +9749,14 @@ def test_a_decoder_stuck_mid_sentence_is_restarted_while_audio_keeps_arriving(tm
         if event.type == "pipeline.degraded"
     ]
     assert "speech_engine:stalled" in reasons
+
+
+def test_a_two_word_phrase_is_not_cited_as_quran():
+    # Seen live: "أو نذراً" in ordinary speech was shown as Quran 77:6.
+    text = "صلاة كانت أو دعاء أو ذبحا أو نذراً أو توكلا أو رجاء"
+    candidates = references.detect_local(text, 0.90)
+    resolved = LivePipeline._resolve_live_references(
+        text,
+        [LivePipeline._to_live_reference(text, c) for c in candidates if c.kind == "quran"],
+    )
+    assert not [item.reference for item in resolved if item.accepted or item.display_verified]

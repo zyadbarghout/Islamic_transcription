@@ -312,8 +312,12 @@ class SpeechScheduler:
         on_recovered: Callable[[], None] | None = None,
         recover: Callable[[], Any] | None = None,
         ready: asyncio.Event | None = None,
+        on_cue: Callable[[str, float, float], None] | None = None,
     ) -> None:
         self.locale = locale
+        # (segment id, seconds until listeners hear it, spoken seconds): lets
+        # phones show the caption the voice is saying.
+        self.on_cue = on_cue or (lambda _segment, _starts_in, _seconds: None)
         self.ready = ready
         self.tts = tts
         self.broadcaster = broadcaster
@@ -456,6 +460,11 @@ class SpeechScheduler:
                     async for chunk in stream:
                         if first_audio is None:
                             first_audio = time.monotonic()
+                            self.on_cue(
+                                cue.segment_id,
+                                self.broadcaster.queued_seconds(),
+                                estimate_speech_seconds(cue.text),
+                            )
                         chunk = chunk[: max(0, budget)]
                         budget -= len(chunk)
                         self.broadcaster.enqueue(chunk)
@@ -474,6 +483,11 @@ class SpeechScheduler:
                     first_audio = time.monotonic()
                     stretched = await asyncio.to_thread(
                         time_stretch, trim_silence(bytes(pcm)), self.tempo
+                    )
+                    self.on_cue(
+                        cue.segment_id,
+                        self.broadcaster.queued_seconds(),
+                        len(stretched) / BYTES_PER_SECOND,
                     )
                     self.broadcaster.enqueue(stretched)
                 # A cue cut at its budget leaves the request open; end it so
@@ -625,12 +639,19 @@ class SpeechOutputs:
         def recovered() -> None:
             self.runtime.broker.publish(session_id, "pipeline.recovered", {"component": component})
 
+        def cue_started(segment_id: str, starts_in: float, seconds: float) -> None:
+            self.runtime.broker.publish(session_id, "speech.cue", {
+                "locale": locale, "segment_id": segment_id,
+                "starts_in": round(starts_in, 2), "seconds": round(seconds, 2),
+            }, audience_visible=True)
+
         scheduler = SpeechScheduler(
             locale, self.tts, broadcaster,
             voice_id=state.voice_id if state.voice == "speaker" else None,
             on_incident=incident, on_recovered=recovered,
             recover=lambda: self._recover(state),
             ready=state.ready,
+            on_cue=cue_started,
         )
         state.locales[locale] = _LocaleSpeech(scheduler, broadcaster)
         broadcaster.start()
