@@ -3,7 +3,7 @@ import asyncio
 from io import BytesIO
 from zipfile import ZipFile
 
-from app.caption_outputs import CaptionOutputs, MediaClockAnchor
+from app.caption_outputs import CaptionOutputs, MediaClockAnchor, output_status
 from app.inference_scheduler import InferenceGate
 from app.live_broker import LiveEventBroker
 from app.live_exports import subtitle_text
@@ -494,7 +494,7 @@ def test_verified_mode_shows_fast_captions_while_cohere_is_offline(tmp_path, mon
     asyncio.run(run())
 
 
-def test_a_doubtful_check_is_applied_when_obvious_and_held_when_content_is_missing(tmp_path, monkeypatch):
+def test_a_doubtful_check_is_applied_when_obvious_and_marked_unsure_when_content_is_missing(tmp_path, monkeypatch):
     from app.live_service import LivePipeline
     from app.live_providers import TranslationBatchResult
 
@@ -525,14 +525,16 @@ def test_a_doubtful_check_is_applied_when_obvious_and_held_when_content_is_missi
     assert won.published and "asr_verification_incomplete" not in won.review_reasons
     assert won.arabic_text.endswith("أما بعد فأوصيكم أيها الناس")
     # Cohere lacks real words ("إلى يوم الدين"): that added deletions on the
-    # held-out split, so the live wording is kept for the moderator.
+    # held-out split, so the live wording is kept. It is published at once,
+    # marked unsure for the audience, rather than held back.
     missing = asyncio.run(run("ومن تبعهم بإحسان أما بعد فأوصيكم أيها الناس"))
-    assert not missing.published and "asr_verification_incomplete" in missing.review_reasons
+    assert missing.published and "asr_verification_incomplete" in missing.review_reasons
     assert missing.arabic_text.endswith("أما بعد ما بعد فأوصيكم أيها الناس")
+    assert output_status(missing) == "unverified"
     # Cohere opens on an unrelated word, so the live text is kept; with the
-    # check in doubt, nothing verified it.
+    # check in doubt, nothing verified it: published, marked unsure.
     lost = asyncio.run(run("فقالوا تبعهم بإحسان إلى يوم الدين أما بعد فأوصيكم أيها الناس"))
-    assert not lost.published and "asr_verification_incomplete" in lost.review_reasons
+    assert lost.published and output_status(lost) == "unverified"
 
 
 def test_a_caption_skipped_for_review_does_not_freeze_later_outputs(tmp_path):

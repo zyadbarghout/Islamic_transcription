@@ -4694,6 +4694,10 @@ html[dir="rtl"] .studio-drawer {
   color: #8ca098;
 }
 
+.audience-caption__unsure {
+  color: var(--amber);
+}
+
 .audience-caption-stream .audience-translation {
   font-weight: 620;
   line-height: 1.16;

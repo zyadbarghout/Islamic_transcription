@@ -323,6 +323,10 @@ class SpeechScheduler:
         self.recover = recover
         self.cues: list[SpeechCue] = []
         self._spoken: dict[str, int] = {}
+        # Order of the latest caption taken for speech. A caption published
+        # late (a moderator approved it after later ones went out) is part of
+        # the record, not the present: speaking it would be out of context.
+        self._spoken_order: tuple[int, float] | None = None
         self._wake = asyncio.Event()
         self.tempo = 1.0
         self.lagging = False
@@ -351,6 +355,8 @@ class SpeechScheduler:
                 self.cues[index] = SpeechCue(cue.order, segment_id, revision, text, cue.offered_at)
                 return True
         order = (int(output.get("semantic_sequence") or 0), float(output.get("start_seconds") or 0))
+        if self._spoken_order is not None and order < self._spoken_order:
+            return False
         bisect.insort(self.cues, SpeechCue(order, segment_id, revision, text))
         self._wake.set()
         self._check_lag()
@@ -366,6 +372,9 @@ class SpeechScheduler:
         skipped = self.broadcaster.queued_seconds() + sum(
             estimate_speech_seconds(cue.text) for cue in self.cues[: len(self.cues) - len(newest)]
         )
+        dropped = self.cues[: len(self.cues) - len(newest)]
+        if dropped:
+            self._spoken_order = max(self._spoken_order or dropped[-1].order, dropped[-1].order)
         self.cues = list(newest)
         self.broadcaster.clear()
         self.skips += 1
@@ -423,6 +432,7 @@ class SpeechScheduler:
                 )
             cue = self.cues.pop(0)
             self._spoken[cue.segment_id] = cue.revision
+            self._spoken_order = max(self._spoken_order or cue.order, cue.order)
             self.speaking = True
             try:
                 await self._speak(cue)

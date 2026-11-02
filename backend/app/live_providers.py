@@ -9,6 +9,7 @@ import io
 import inspect
 import json
 import os
+import html
 import re
 import sys
 import time
@@ -216,6 +217,44 @@ def apply_house_terms(translation: str, source: str, locale: str) -> str:
     if locale == "de":
         return _GOD_DE.sub(lambda m: "Allahs" if m.group(1) else "Allah", translation)
     return translation
+
+
+# DeepL has no word for du'a and wrote "Gebet"/"prayer": "لأن الصلاة دعاء"
+# (prayer is du'a) came out as "prayer is prayer". Terms the audience knows by
+# name are sent inside a tag DeepL leaves untranslated, then written as the
+# term. Attached prefixes (بال، و، لل) stay outside the tag so DeepL still
+# translates them; with them inside it lost the rest of the sentence. Forms
+# with a pronoun suffix (دعاءنا) are left to DeepL.
+KEPT_TERMS: dict[str, dict[str, str]] = {"دعاء": {"en": "du'a", "de": "Du'a"}}
+KEPT_TERM_TAG = "k"
+_KEPT_TERM = re.compile(
+    r"(?<![\u0621-\u064A])((?:[وف]?[بكل]?ال|[وف]?لل|[وفبكل])?)("
+    + "|".join(map(re.escape, KEPT_TERMS))
+    + r")([\u064B-\u0652]*)(?![\u0621-\u064A])"
+)
+_ARABIC_MARKS = re.compile(r"[\u064B-\u0652]")
+_KEPT_TERM_MARK = re.compile(rf"<{KEPT_TERM_TAG}>(.*?)</{KEPT_TERM_TAG}>", re.S)
+
+
+def protect_kept_terms(text: str) -> str | None:
+    """XML for DeepL with each kept term tagged, or None if there is none."""
+
+    if not _KEPT_TERM.search(text):
+        return None
+    escaped = html.escape(text, quote=False)
+    return _KEPT_TERM.sub(
+        lambda match: f"{match.group(1)}<{KEPT_TERM_TAG}>{match.group(2)}{match.group(3)}</{KEPT_TERM_TAG}>",
+        escaped,
+    )
+
+
+def restore_kept_terms(translation: str, locale: str) -> str:
+    return _KEPT_TERM_MARK.sub(
+        lambda match: KEPT_TERMS.get(
+            _ARABIC_MARKS.sub("", match.group(1)).strip(), {}
+        ).get(locale, match.group(1)),
+        translation,
+    )
 
 
 def reattach_conjunctions(text: str) -> str:
@@ -2354,16 +2393,24 @@ class TranslationProviderSet:
                     # elliptical captions. On a blind 30-caption sermon review
                     # it cut DeepL's major meaning errors from 6 to 3 (EN).
                     previous_arabic = _previous_arabic((previous_context or {}).get(locale))
+                    request_text = mark_vocatives(locale_text)
+                    metadata = {"context": previous_arabic} if previous_arabic else {}
+                    protected = protect_kept_terms(request_text) if selected_engine == "deepl" else None
+                    if protected is not None:
+                        request_text = protected
+                        metadata["ignore_tag"] = KEPT_TERM_TAG
                     translated = await asyncio.to_thread(
                         provider.translate,
                         TranslationRequest(
-                            text=mark_vocatives(locale_text),
+                            text=request_text,
                             source_lang=session.source_locale.split("-", 1)[0],
                             target_lang=locale,
                             privacy_mode=False,
-                            metadata={"context": previous_arabic} if previous_arabic else None,
+                            metadata=metadata or None,
                         ),
                     )
+                    if protected is not None:
+                        translated = restore_kept_terms(translated, locale)
                     translated = apply_house_terms(translated, locale_text, locale)
                     return await report_ready(locale, translated, selected_engine)
                 if locale_protected:

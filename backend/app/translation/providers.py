@@ -127,6 +127,11 @@ class DeepLTranslatorProvider(TranslationProvider):
         context = (request.metadata or {}).get("context")
         if context:
             body["context"] = context
+        ignore_tag = (request.metadata or {}).get("ignore_tag")
+        if ignore_tag:
+            # The text is XML: words inside this tag are kept untranslated.
+            body["tag_handling"] = "xml"
+            body["ignore_tags"] = [ignore_tag]
         response = self._client().post(
             f"{endpoint}/v2/translate",
             json=body,

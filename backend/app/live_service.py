@@ -29,7 +29,7 @@ from .asr_selection import (
     trim_previous_verification_overlap,
     trim_unowned_edges,
 )
-from .caption_outputs import CaptionOutputs, source_key
+from .caption_outputs import UNSURE_TRANSCRIPTION_REASONS, CaptionOutputs, output_status, source_key
 from .caption_boundaries import choose_caption_boundaries
 from .system_memory import memory_status
 from .speech_output import SpeechOutputs
@@ -471,6 +471,13 @@ class TextRelay:
 
 
 REVIEW_HOLD_MAX_SECONDS = 5.0
+# A decoder mid-sentence reports progress about every second and is forced to
+# finalize within 30 s. Twenty seconds of silence from it while audio keeps
+# arriving means it is stuck (seen: a sentence hand-off that never resolved,
+# 35 minutes of a session lost while the studio still showed "listening").
+ENGINE_STALL_SECONDS = 20.0
+# A single packet normally takes milliseconds; never let one hang the stream.
+ENGINE_PUSH_TIMEOUT_SECONDS = 15.0
 TRANSLATION_AGREEMENT_MIN_CHRF = 65.0
 _CHRF = CHRF()
 _NEGATION = re.compile(r"\b(not|no|never|nothing|none|nobody|neither|nor|without|cannot)\b|n't\b", re.I)
@@ -3653,7 +3660,14 @@ class LivePipeline:
             published=True,
             stage="published",
             bundle_status="published",
-            review_reasons=[],
+            # An unsure transcript stays marked for the audience until a
+            # moderator confirms or corrects it.
+            review_reasons=[
+                reason
+                for reason in segment.review_reasons
+                if reason in UNSURE_TRANSCRIPTION_REASONS
+                and segment.verification_provider != "moderator"
+            ],
             auto_publish_at=None,
             review_deadline_at=None,
         )
@@ -6437,9 +6451,7 @@ class LivePipeline:
 
     @staticmethod
     def _output_status(segment: LiveSegment) -> str:
-        if segment.verification_provider == "moderator":
-            return "reviewed"
-        return "verified" if segment.verification_status in {"confirmed", "replaced"} else "unverified"
+        return output_status(segment)
 
     @staticmethod
     def _reference_translation_sources(text: str, candidates: list[LiveReference], locales: list[TargetLocale]):
@@ -7208,7 +7220,11 @@ class LivePipeline:
                 and not session_is_ending
                 and session.review_policy == "fast_safe_auto"
                 and has_all_translations
-                and not review_reasons
+                and not [
+                    reason
+                    for reason in review_reasons
+                    if reason not in UNSURE_TRANSCRIPTION_REASONS
+                ]
             )
             auto_publish_delay_seconds = session.auto_publish_delay_seconds
             auto_publish_at = (
@@ -9249,6 +9265,13 @@ class LiveAudioStream:
         self._backup_unavailable = False
         self._sidecar_restart_task: asyncio.Task | None = None
         self._primary_probe_task: asyncio.Task | None = None
+        # Liveness of the decoder, watched by ``_watch_engine``.
+        self._engine_activity_at = time.monotonic()
+        self._last_packet_at = 0.0
+        self._speech_open = False
+        self._handoff_open = False
+        self._last_stall_recovery_at = 0.0
+        self._engine_watchdog: asyncio.Task | None = None
         self._primary_retry_after = 0.0
         self._prefer_primary_once = False
 
@@ -9296,8 +9319,34 @@ class LiveAudioStream:
         )
         self.engine = await self.factory.create(self.session, callbacks)
         self._worker = asyncio.create_task(self._run())
+        self._engine_watchdog = asyncio.create_task(self._watch_engine())
         if self._recovery_requested:
             self._wake_recovery_worker()
+
+    def _engine_alive(self) -> None:
+        self._engine_activity_at = time.monotonic()
+
+    async def _watch_engine(self) -> None:
+        """Restart a decoder that is mid-sentence but has gone silent."""
+        while True:
+            await asyncio.sleep(2.0)
+            if self._retired or not self._accepting or self.engine is None or self._recovery_requested:
+                continue
+            now = time.monotonic()
+            if not (self._speech_open or self._handoff_open):
+                continue  # a real pause: the decoder has nothing to report
+            if now - self._last_packet_at > 3.0 or now - self._engine_activity_at < ENGINE_STALL_SECONDS:
+                continue
+            repeated = now - self._last_stall_recovery_at < 90.0
+            self._last_stall_recovery_at = now
+            self._engine_activity_at = now
+            self._speech_open = self._handoff_open = False
+            self._recovery_attempts = max(2, self._recovery_attempts)
+            await self._degraded("speech_engine:stalled")
+            if repeated:
+                # A fresh stream stalled again: the sidecar itself is wedged.
+                self._recovery_attempts = max(3, self._recovery_attempts)
+                self._restart_wedged_sidecar_if_needed()
         # Starting a new stream is an authoritative readiness boundary. Emit
         # recovery even after an edge-process restart so replayed transient
         # failures cannot remain visible after the local engine is healthy.
@@ -9318,6 +9367,7 @@ class LiveAudioStream:
         """Accept a sequenced packet and return the cumulative accepted seq."""
         if not self._accepting:
             raise RuntimeError("Capture has been replaced or stopped")
+        self._last_packet_at = time.monotonic()
         async with self._packet_lock:
             if self.last_seq is not None and seq <= self.last_seq:
                 # Reconnect replay can contain packets already accepted after
@@ -9534,6 +9584,9 @@ class LiveAudioStream:
             self._primary_probe_task.cancel()
             await asyncio.gather(self._primary_probe_task, return_exceptions=True)
             self._primary_probe_task = None
+        if self._engine_watchdog is not None:
+            self._engine_watchdog.cancel()
+            self._engine_watchdog = None
         # Pause may arrive while final browser packets are waiting behind one
         # missing sequence. Account that exact gap and enqueue every retained
         # tail packet before draining; erasing the reorder map here used to cut
@@ -9658,7 +9711,10 @@ class LiveAudioStream:
                     if packet.gap_before_samples
                     else bytes(packet.pcm)
                 )
-                await self.engine.push(engine_pcm, packet.seq)
+                await asyncio.wait_for(
+                    self.engine.push(engine_pcm, packet.seq),
+                    timeout=ENGINE_PUSH_TIMEOUT_SECONDS,
+                )
                 self.coverage.submit(
                     packet.start_sample,
                     packet.start_sample + len(packet.pcm) // 2,
@@ -9698,7 +9754,8 @@ class LiveAudioStream:
         if previous is not None:
             try:
                 abort = getattr(previous, "abort_for_replay", previous.close)
-                await abort()
+                # A wedged engine may never finish closing; replace it anyway.
+                await asyncio.wait_for(abort(), timeout=5.0)
             except Exception:
                 pass
         try:
@@ -9949,6 +10006,7 @@ class LiveAudioStream:
         self._ring_bytes = max(0, self._ring_bytes)
 
     async def _hypothesis(self, hypothesis: EngineHypothesis) -> None:
+        self._engine_alive()
         if self._retired and not hypothesis.final:
             return
         # Provider clients already reject known silence/noise annotations, but
@@ -10057,6 +10115,8 @@ class LiveAudioStream:
         )
 
     async def _speech_started(self, started_at: float) -> None:
+        self._speech_open = True
+        self._engine_alive()
         if self._retired:
             return
         await self.pipeline.speech_started(
@@ -10069,6 +10129,8 @@ class LiveAudioStream:
         ended_at: float,
         reason: str,
     ) -> None:
+        self._speech_open = False
+        self._engine_alive()
         if self._retired:
             return
         await self.pipeline.speech_ended(
@@ -10091,6 +10153,8 @@ class LiveAudioStream:
         )
 
     async def _handoff_state(self, pending: bool) -> None:
+        self._handoff_open = pending
+        self._engine_alive()
         if self._retired:
             return
         await self.pipeline.acoustic_handoff_state(self.session.id, pending)
@@ -10100,6 +10164,8 @@ class LiveAudioStream:
         audio_milliseconds: int,
         handoff_pending: bool,
     ) -> None:
+        self._handoff_open = handoff_pending
+        self._engine_alive()
         if self._retired:
             return
         now = time.monotonic()
@@ -10126,6 +10192,7 @@ class LiveAudioStream:
         )
 
     async def _audio_finalized(self, through_seq: int | None) -> None:
+        self._engine_alive()
         for packet in self.ring:
             if through_seq is not None and packet.seq > through_seq:
                 break

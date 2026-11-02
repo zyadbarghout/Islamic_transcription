@@ -6234,6 +6234,9 @@ def test_review_blocker_holds_later_caption_until_published(
     tmp_path,
     monkeypatch,
 ):
+    # Low confidence stands in for any reason that still holds a caption
+    # (a moderator hold, a negation differing from a quoted source).
+    monkeypatch.setattr("app.live_service.UNSURE_TRANSCRIPTION_REASONS", frozenset())
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store)
     broker = LiveEventBroker(store)
@@ -6299,6 +6302,9 @@ def test_discarding_review_blocker_deletes_it_and_releases_next_caption(
     tmp_path,
     monkeypatch,
 ):
+    # Low confidence stands in for any reason that still holds a caption
+    # (a moderator hold, a negation differing from a quoted source).
+    monkeypatch.setattr("app.live_service.UNSURE_TRANSCRIPTION_REASONS", frozenset())
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store)
     broker = LiveEventBroker(store)
@@ -7975,6 +7981,9 @@ def test_immediate_publication_preserves_a_held_chronological_blocker(
     tmp_path,
     monkeypatch,
 ):
+    # Low confidence stands in for any reason that still holds a caption
+    # (a moderator hold, a negation differing from a quoted source).
+    monkeypatch.setattr("app.live_service.UNSURE_TRANSCRIPTION_REASONS", frozenset())
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store, auto_publish_delay_seconds=30)
     pipeline = LivePipeline(
@@ -8021,6 +8030,9 @@ def test_expired_review_hold_lets_later_captions_publish_without_the_held_one(
     tmp_path,
     monkeypatch,
 ):
+    # Low confidence stands in for any reason that still holds a caption
+    # (a moderator hold, a negation differing from a quoted source).
+    monkeypatch.setattr("app.live_service.UNSURE_TRANSCRIPTION_REASONS", frozenset())
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store, auto_publish_delay_seconds=30)
     broker = LiveEventBroker(store)
@@ -9588,6 +9600,9 @@ def test_a_countdown_pause_expires_if_the_studio_disappears(tmp_path, monkeypatc
 
 
 def test_pointing_at_a_held_caption_keeps_the_feed_waiting_for_the_reviewer(tmp_path, monkeypatch):
+    # Low confidence stands in for any reason that still holds a caption
+    # (a moderator hold, a negation differing from a quoted source).
+    monkeypatch.setattr("app.live_service.UNSURE_TRANSCRIPTION_REASONS", frozenset())
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store, auto_publish_delay_seconds=30)
     pipeline = LivePipeline(store, LiveEventBroker(store), FakeTranslations(), FakeRelay())
@@ -9680,3 +9695,57 @@ def test_a_wedged_nemotron_sidecar_is_restarted_and_the_audio_replayed(tmp_path)
     assert restarts == [True]
     assert Factory.backup_attempts <= 1  # an unavailable backup is not retried in a loop
     assert sorted(set(replayed)) == [0, 1, 2, 3, 4, 5]
+
+
+def test_a_decoder_stuck_mid_sentence_is_restarted_while_audio_keeps_arriving(tmp_path, monkeypatch):
+    # Seen live: Nemotron stopped answering in a sentence hand-off. Audio was
+    # still accepted and acknowledged, so nothing noticed for 35 minutes. The
+    # stream must notice the silent decoder and restart it with replay.
+    monkeypatch.setattr("app.live_service.ENGINE_STALL_SECONDS", 0.5)
+    store = LiveStore(tmp_path / "stuck.sqlite3")
+    session = create_session(store)
+    broker = LiveEventBroker(store)
+    engines: list[object] = []
+
+    class StuckEngine:
+        def __init__(self, callbacks):
+            self.callbacks = callbacks
+            self.pushed: list[int] = []
+
+        async def push(self, _pcm, seq=None):
+            if not self.pushed:
+                await self.callbacks.on_speech_started(0.0)  # mid-sentence, then nothing
+            self.pushed.append(seq)
+
+        async def close(self):
+            return None
+
+    class Factory:
+        async def create(self, _session, callbacks, **_kwargs):
+            engine = StuckEngine(callbacks)
+            engines.append(engine)
+            return engine
+
+    pipeline = LivePipeline(store, broker, FakeTranslations(), FakeRelay())
+
+    async def exercise():
+        stream = LiveAudioStream(session, pipeline, broker, Factory())
+        await stream.start()
+        seq = 0
+        for _ in range(60):  # ~3 s of live audio
+            await stream.push(seq, bytes([1, 0]) * 1600)
+            seq += 1
+            await asyncio.sleep(0.05)
+            if len(engines) > 1:
+                break
+        await stream.close(drain=False)
+
+    asyncio.run(exercise())
+    assert len(engines) >= 2, "the stuck decoder was never replaced"
+    assert engines[1].pushed[0] == 0  # the replacement got the retained audio replayed
+    reasons = [
+        event.payload.get("reason")
+        for event in store.events_after(session.id, 0)
+        if event.type == "pipeline.degraded"
+    ]
+    assert "speech_engine:stalled" in reasons

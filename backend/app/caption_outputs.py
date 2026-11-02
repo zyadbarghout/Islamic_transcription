@@ -24,6 +24,28 @@ def source_key(text: str) -> str:
     return " ".join(re.findall(r"\w+", text, re.UNICODE))
 
 
+
+# The transcript itself is unsure (the two ASR engines disagreed, Cohere's
+# check was incomplete, low confidence, an audio gap). In the default mode
+# such a caption is published at once, marked "may contain errors", instead
+# of being held: most of them are right, and holding them lost coverage.
+UNSURE_TRANSCRIPTION_REASONS = frozenset({
+    "asr_engine_disagreement",
+    "asr_verification_incomplete",
+    "low_asr_confidence",
+    "asr_audio_gap",
+    "audio_gap",
+    "asr_sanitizer_removed_content",
+})
+
+
+def output_status(segment: LiveSegment) -> Literal["reviewed", "verified", "unverified"]:
+    if segment.verification_provider == "moderator":
+        return "reviewed"
+    if UNSURE_TRANSCRIPTION_REASONS.intersection(segment.review_reasons):
+        return "unverified"
+    return "verified" if segment.verification_status in {"confirmed", "replaced"} else "unverified"
+
 class CaptionOutput(BaseModel):
     session_id: UUID
     segment_id: UUID
@@ -119,7 +141,7 @@ class CaptionOutputs:
                     locale=locale, revision=segment.revision,
                     processing_generation=segment.processing_generation,
                     source_version=hashlib.sha256(f"{segment.processing_generation}\0{segment.arabic_text}".encode()).hexdigest()[:24],
-                    status="reviewed" if segment.verification_provider == "moderator" else "verified" if segment.verification_status in {"confirmed", "replaced"} else "unverified",
+                    status=output_status(segment),
                     arabic_text=segment.arabic_text, text=text,
                     text_runs=segment.text_runs,
                     translation_runs=segment.translation_runs.get(locale, []),

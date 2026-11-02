@@ -116,6 +116,25 @@ def test_cues_are_spoken_in_caption_order_per_locale():
     assert asyncio.run(scenario()) == ["First thought.", "Second thought.", "Third thought."]
 
 
+def test_a_caption_published_late_is_not_spoken_out_of_context():
+    # Seen live: a held caption approved minutes later was spoken after the
+    # captions that followed it. It belongs to the record, not to the present.
+    async def scenario():
+        tts = FakeTts()
+        scheduler, ready = held_scheduler(tts)
+        ready.set()
+        scheduler.offer(output(1, "First thought."))
+        scheduler.offer(output(3, "Third thought."))
+        await run_until_idle(scheduler)
+        assert not scheduler.offer(output(2, "Approved late."))
+        scheduler.offer(output(4, "Fourth thought."))
+        await run_until_idle(scheduler)
+        scheduler.stop()
+        return [text for _, text, _ in tts.calls]
+
+    assert asyncio.run(scenario()) == ["First thought.", "Third thought.", "Fourth thought."]
+
+
 def test_provisional_caption_waits_for_its_verified_update():
     async def scenario():
         tts = FakeTts()

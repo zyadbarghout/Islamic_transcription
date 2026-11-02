@@ -269,12 +269,19 @@ export function AudienceApp() {
       setSelectedCueId(newest);
       return;
     }
-    const incoming = cues
-      .map((cue) => cue.id)
-      .filter((id) => !knownCueIds.current.has(id));
+    const ids = cues.map((cue) => cue.id);
+    const incoming = ids.filter((id) => !knownCueIds.current.has(id));
     if (!incoming.length) return;
+    // A caption approved after later ones went out lands in the history at its
+    // place in the sermon. Replaying it as the live caption would jump the
+    // reader back mid-speech.
+    const lastKnown = ids.reduce(
+      (last, id, index) => (knownCueIds.current.has(id) ? index : last),
+      -1,
+    );
     incoming.forEach((id) => knownCueIds.current.add(id));
-    setPlaybackQueue((current) => [...current, ...incoming]);
+    const live = incoming.filter((id) => ids.indexOf(id) > lastKnown);
+    if (live.length) setPlaybackQueue((current) => [...current, ...live]);
   }, [cues, hydrated]);
 
   useEffect(() => {
@@ -539,6 +546,7 @@ export function AudienceApp() {
                     <span className="audience-caption__label">
                       {language === "de" ? t("German") : t("English")}
                       {outputs.some((output) => output.segment_id === cue.segmentId && output.locale === language && output.status === "provisional") && <small> · {t("Updating")}</small>}
+                      {outputs.some((output) => output.segment_id === cue.segmentId && output.locale === language && output.status === "unverified") && <small className="audience-caption__unsure"> · {t("May contain errors")}</small>}
                     </span>
                     <TypedCaption
                       className="audience-translation"

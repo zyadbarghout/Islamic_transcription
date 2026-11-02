@@ -433,3 +433,22 @@ def test_obvious_corrections_are_applied_and_meaningful_changes_stay_for_review(
     assert not obvious_correction("فإن الذكرى تنفع المؤمنين", "فإن الذكرى تنفع المؤمنين والمؤمنات")[0]
     assert not obvious_correction("صلى ركعتين", "صلى 3 ركعات")[0]
     assert not obvious_correction("الحمد لله", "Alhamdulillah")[0]
+
+
+def test_dua_is_kept_as_a_term_instead_of_becoming_prayer():
+    # DeepL turned "لأن الصلاة دعاء" (prayer is du'a) into "prayer is prayer".
+    from app.live_providers import protect_kept_terms, restore_kept_terms
+
+    assert protect_kept_terms("لأن الصلاة دعاء") == "لأن الصلاة <k>دعاء</k>"
+    # Attached prefixes stay outside the tag so DeepL still translates them.
+    assert protect_kept_terms("بالدعاء وبالذبح") == "بال<k>دعاء</k> وبالذبح"
+    assert protect_kept_terms("يعني الدعاءَ.") == "يعني ال<k>دعاءَ</k>."
+    assert restore_kept_terms("das <k>دعاءَ</k>.", "de") == "das Du'a."
+    # A pronoun suffix belongs to the word: DeepL translates it whole.
+    assert protect_kept_terms("وتقبل دعاءنا") is None
+    assert protect_kept_terms("ادعوا الله") is None
+    # Text becomes XML only when a term is tagged, so it must be escaped.
+    assert protect_kept_terms("دعاء & ذكر") == "<k>دعاء</k> &amp; ذكر"
+    # DeepL's real output for these sentences, restored.
+    assert restore_kept_terms("Denn das Gebet ist ein <k>دعاء</k>", "de") == "Denn das Gebet ist ein Du'a"
+    assert restore_kept_terms("Because prayer is <k>دعاء</k>", "en") == "Because prayer is du'a"
