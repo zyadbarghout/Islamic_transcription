@@ -7741,6 +7741,40 @@ def test_a_connected_capture_that_stops_sending_audio_is_reported(monkeypatch):
     ]
 
 
+def test_the_mac_stays_awake_while_capture_is_connected(monkeypatch):
+    # On battery an idle Mac slept mid-session and recognition stopped.
+    from app import keep_awake as module
+
+    started = []
+
+    class FakeProcess:
+        def __init__(self, command, **_kwargs):
+            started.append(command)
+            self.running = True
+
+        def poll(self):
+            return None if self.running else 0
+
+        def terminate(self):
+            self.running = False
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(module.shutil, "which", lambda _name: "/usr/bin/caffeinate")
+    monkeypatch.setattr(module.subprocess, "Popen", FakeProcess)
+    awake = module.KeepAwake()
+    awake.hold()
+    awake.hold()  # a second capture (takeover) shares the assertion
+    assert awake.active and len(started) == 1
+    assert started[0][:2] == ["caffeinate", "-di"]
+    awake.release()
+    assert awake.active
+    awake.release()
+    assert not awake.active
+
+
 def test_v2_export_contains_text_only_and_ended_session_can_be_deleted(
     monkeypatch,
 ):

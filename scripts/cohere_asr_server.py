@@ -39,6 +39,11 @@ MODEL_ID = os.getenv(
     "COHERE_ASR_MODEL",
     "CohereLabs/cohere-transcribe-arabic-07-2026",
 )
+# On a Mac the 2B model held 3.9 GB of unified memory in bf16. Quantized to 8
+# bits while loading lazily it holds 2.3 GB (peak 2.5 GB, never the bf16 4.2
+# GB), at the same speed; on 18 dev clips only punctuation and one vowel mark
+# changed. COHERE_ASR_BITS=16 keeps bf16.
+MLX_BITS = int(os.getenv("COHERE_ASR_BITS", "8"))
 model: Any = None
 # The default multipart parser spills files over 1 MiB to disk. A 90-second
 # PCM verification interval is larger than that. Bound admission below the
@@ -57,6 +62,14 @@ def peak_rss_gb() -> float:
     # macOS reports ru_maxrss in bytes, Linux in kilobytes.
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak / 1024**3 if sys.platform == "darwin" else peak / 1024**2
+
+
+def gpu_active_gb() -> float | None:
+    if BACKEND != "mlx":
+        return None
+    import mlx.core as mx
+
+    return round(mx.get_active_memory() / 1024**3, 2)
 
 
 def decode_pcm_wav(payload: bytes) -> tuple[np.ndarray, int]:
@@ -95,10 +108,23 @@ def warm_up(loaded: Any) -> None:
     print(f"Cohere warm-up decode took {time.perf_counter() - started:.2f}s", flush=True)
 
 
+def load_model() -> Any:
+    if BACKEND != "mlx" or MLX_BITS >= 16:
+        return load(MODEL_ID)
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    loaded = load(MODEL_ID, lazy=True)
+    nn.quantize(loaded, group_size=64, bits=MLX_BITS)
+    mx.eval(loaded.parameters())
+    mx.clear_cache()
+    return loaded
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global model
-    loaded = load(MODEL_ID)
+    loaded = load_model()
     warm_up(loaded)
     model = loaded
     yield
@@ -134,6 +160,8 @@ async def health() -> dict[str, Any]:
         "provider": PROVIDER,
         "model": MODEL_ID,
         "peak_rss_gb": peak_rss_gb(),
+        # RSS leaves out the model's GPU memory on a Mac.
+        "gpu_active_gb": gpu_active_gb(),
         "last_profile": last_profile,
     }
 

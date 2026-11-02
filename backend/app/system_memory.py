@@ -1,7 +1,8 @@
 """Free memory on the captioning machine, for the readiness check.
 
-The speech stack needs roughly 7 GB while a Verified session runs (Cohere
-~4.5 GB, Nemotron, Hy-MT, the API). On a 16 GB Mac with other apps open,
+The speech stack needs roughly 5 GB while a Verified session runs (Cohere
+~2.5 GB at 8 bits on a Mac, Nemotron, Hy-MT, the API), plus ~2.3 GB with
+spoken translation. On a 16 GB Mac with other apps open,
 macOS starts swapping and Nemotron misses its real-time deadline: the stream
 stalls and captions arrive late. Measured on 2026-10-19 with Codex, ChatGPT,
 Zoom and several Claude windows open, 3 of 4 test khutbahs stalled.

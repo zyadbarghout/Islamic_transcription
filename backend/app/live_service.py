@@ -10923,9 +10923,10 @@ class LiveRuntime:
                     "before the khutbah, or speech recognition may stall"
                 )
         elif memory is not None:
-            # Room for the Cohere check (~4.5 GB) if it is not loaded yet.
-            needed = 1.5 if cohere_asr.get("server_available") else 6.0
-            needed += 1.3 if tts_pending else 0.0
+            # Room for the Cohere check (8-bit on a Mac, peak 2.5 GB) and the
+            # speech model (peak 2.3 GB) if they are not loaded yet.
+            needed = 1.5 if cohere_asr.get("server_available") else 4.0
+            needed += 2.3 if tts_pending else 0.0
             if memory["available_gb"] < needed:
                 warnings.append(
                     f"Only {memory['available_gb']:.1f} GB of memory is free: close other apps "

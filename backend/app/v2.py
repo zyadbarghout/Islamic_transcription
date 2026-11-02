@@ -55,6 +55,7 @@ from .live_service import CaptureConflict, live_runtime, venue_tls_ca_path
 from .live_store import RevisionConflict
 from .media_sources import MediaSourceInfo, MediaSourceRequest, media_sources
 from .live_providers import LocalTtsClient
+from .keep_awake import keep_awake
 
 
 router = APIRouter(prefix="/api/v2", tags=["live-v2"])
@@ -1307,6 +1308,7 @@ async def audio_socket(
     )
     if session.status == "preflight":
         live_runtime.store.set_session_status(session_id, "live")
+    keep_awake.hold()
     stream_closed = False
     audio_missing = False
     receiving: asyncio.Task | None = None
@@ -1422,6 +1424,7 @@ async def audio_socket(
     except WebSocketDisconnect:
         pass
     finally:
+        keep_awake.release()
         if receiving is not None:
             receiving.cancel()
         if audio_missing:
