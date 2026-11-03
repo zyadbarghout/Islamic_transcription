@@ -93,7 +93,11 @@ class VoiceCapture:
             return {"state": "off", "collected_seconds": 0.0, "target_seconds": FIRST_SECONDS}
         return {
             "state": capture.state,
-            "collected_seconds": round(min(capture.speech_seconds, WINDOW_SECONDS), 1),
+            # Progress toward the first voice; "30 of 12 s" read as broken
+            # while the voice engine was not yet there to learn it.
+            "collected_seconds": round(
+                min(capture.speech_seconds, FIRST_SECONDS if capture.state == "learning" else WINDOW_SECONDS), 1
+            ),
             "target_seconds": FIRST_SECONDS,
             "updates": capture.updates,
             "message": capture.message,

@@ -665,3 +665,40 @@ def test_sidecar_restart_reregisters_the_learned_voice(tmp_path):
     assert calls == [("en", "Said in the imam's voice.", voice_id)] * 2
     assert registered == [voice_id]
     assert status["spoken_cues"] == 1
+
+
+def test_a_voice_engine_that_failed_to_start_is_retried_without_a_caption(tmp_path, monkeypatch):
+    # Seen live: the voice engine was not installed when the session began
+    # and speech stayed "not responding" for good, even once it could start.
+    monkeypatch.setattr(speech_output, "WARM_RETRY_SECONDS", 0.01)
+
+    class LateTts(FakeTts):
+        attempts = 0
+
+        async def warm_for_session(self, session_id):
+            LateTts.attempts += 1
+            if LateTts.attempts < 3:
+                return False
+            self.sessions.add(session_id)
+            return True
+
+    async def scenario():
+        runtime = make_runtime(tmp_path)
+        tts = LateTts()
+        speech = SpeechOutputs(runtime, tts)
+        session = create(runtime.store, target_locales=["en", "de"], spoken_locales=["en"])
+        speech.reconcile(session)
+        for _ in range(200):
+            if tts.sessions:
+                break
+            await asyncio.sleep(0.01)
+        events = [event.type + ":" + str(event.payload.get("component"))
+                  for event in runtime.store.events_after(session.id, 0)]
+        joined = set(tts.sessions)
+        speech.reconcile(runtime.store.set_spoken_locales(session.id, []))
+        return joined, events
+
+    joined, events = asyncio.run(scenario())
+    assert LateTts.attempts == 3 and joined
+    assert "pipeline.degraded:speech_engine" in events
+    assert events.index("pipeline.recovered:speech_engine") > events.index("pipeline.degraded:speech_engine")

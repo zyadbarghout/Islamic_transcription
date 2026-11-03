@@ -54,6 +54,8 @@ SKIP_TO_LIVE_SECONDS = 45.0
 # Synthesize the next caption only when less than this much audio is queued,
 # so its tempo matches the backlog when it is actually heard.
 LEAD_SECONDS = 4.0
+# First retry after a failed voice engine start; doubles up to a minute.
+WARM_RETRY_SECONDS = 10.0
 LAGGING_SECONDS = 20.0
 LAG_RECOVERED_SECONDS = 10.0
 CUE_GAP_SECONDS = 0.3
@@ -709,20 +711,40 @@ class SpeechOutputs:
             entry.scheduler.voice_id = voice_id
 
     async def _warm(self, state: _SessionSpeech) -> None:
+        """Start the voice engine, and keep trying while the session wants speech.
+
+        A failed start used to be final: speech only retried when a caption
+        failed to speak, so a session that began while the engine was
+        unavailable stayed silent and could not learn the speaker's voice.
+        """
         session_id = str(state.session_id)
-        try:
-            ready = await self.tts.warm_for_session(session_id)
-            if not ready:
+        delay = WARM_RETRY_SECONDS
+        reported = False
+        while True:
+            try:
+                ready = await self.tts.warm_for_session(session_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                ready = False
+            state.ready.set()  # captions never wait on the voice engine
+            if ready:
+                if reported:
+                    self.runtime.broker.publish(state.session_id, "pipeline.recovered", {
+                        "component": "speech_engine",
+                    })
+                return
+            if not reported:
+                reported = True
                 self.runtime.broker.publish(state.session_id, "pipeline.degraded", {
                     "component": "speech_engine", "reason": "speech.unavailable",
-                    "message": "Spoken translation is not ready: the voice engine did not start; captions continue",
+                    "message": "Spoken translation is not ready: the voice engine did not start; "
+                    "retrying, captions continue",
                 })
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
-        finally:
-            state.ready.set()
+            await asyncio.sleep(delay)
+            delay = min(60.0, delay * 2)
+            if self._sessions.get(state.session_id) is not state:
+                return
 
     async def _consume(self, state: _SessionSpeech) -> None:
         queue = state.subscription.queue

@@ -59,6 +59,8 @@ def test_forgetting_erases_the_window():
     capture.start(session_id)
     capture.feed(session_id, chunk(3.0, 3000, np.random.default_rng(1)))
     assert capture.status(session_id)["collected_seconds"] > 2
+    capture.feed(session_id, chunk(20.0, 3000, np.random.default_rng(3)))  # nothing to learn with
+    assert capture.status(session_id)["collected_seconds"] == FIRST_SECONDS  # never "20 of 12 s"
     capture.forget(session_id)
     assert capture.status(session_id)["state"] == "off"
     capture.feed(session_id, chunk(3.0, 3000, np.random.default_rng(2)))
