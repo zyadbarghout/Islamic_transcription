@@ -3513,8 +3513,17 @@ class SileroVad:
                 import onnxruntime as ort
 
                 self.__class__._shared_np = np
+                # The model is tiny (one call per 32 ms of audio, ~0.3 ms).
+                # ONNX Runtime's default pool of spinning threads, one per
+                # core, burned ~3 cores while it ran; one thread without
+                # spinning used a tenth of that for the same detection.
+                options = ort.SessionOptions()
+                options.intra_op_num_threads = 1
+                options.inter_op_num_threads = 1
+                options.add_session_config_entry("session.intra_op.allow_spinning", "0")
                 self.__class__._shared_session = ort.InferenceSession(
                     str(self.path),
+                    sess_options=options,
                     providers=["CPUExecutionProvider"],
                 )
                 self.__class__._shared_path = self.path
