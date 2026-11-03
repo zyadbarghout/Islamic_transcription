@@ -42,6 +42,7 @@ from app.live_providers import (
 )
 from app.live_service import (
     CaptureConflict,
+    HOLD_REASONS,
     LiveAudioStream,
     LivePipeline,
     join_semantic_arabic,
@@ -6234,9 +6235,9 @@ def test_review_blocker_holds_later_caption_until_published(
     tmp_path,
     monkeypatch,
 ):
-    # Low confidence stands in for any reason that still holds a caption
-    # (a moderator hold, a negation differing from a quoted source).
-    monkeypatch.setattr("app.live_service.UNSURE_TRANSCRIPTION_REASONS", frozenset())
+    # Low confidence stands in for a reason that still holds a caption (a
+    # moderator's hold): these tests are about the hold queue itself.
+    monkeypatch.setattr("app.live_service.HOLD_REASONS", HOLD_REASONS | {"low_asr_confidence"})
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store)
     broker = LiveEventBroker(store)
@@ -6302,9 +6303,9 @@ def test_discarding_review_blocker_deletes_it_and_releases_next_caption(
     tmp_path,
     monkeypatch,
 ):
-    # Low confidence stands in for any reason that still holds a caption
-    # (a moderator hold, a negation differing from a quoted source).
-    monkeypatch.setattr("app.live_service.UNSURE_TRANSCRIPTION_REASONS", frozenset())
+    # Low confidence stands in for a reason that still holds a caption (a
+    # moderator's hold): these tests are about the hold queue itself.
+    monkeypatch.setattr("app.live_service.HOLD_REASONS", HOLD_REASONS | {"low_asr_confidence"})
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store)
     broker = LiveEventBroker(store)
@@ -6412,7 +6413,7 @@ def test_failed_translation_can_retry_only_missing_locale_and_preserve_order(
     monkeypatch,
 ):
     store = LiveStore(tmp_path / "live.sqlite3")
-    session = create_session(store, target_locales=["en", "de"])
+    session = create_session(store, target_locales=["en", "de"], review_policy="review_all")
     broker = LiveEventBroker(store)
     relay = FakeRelay()
 
@@ -6464,7 +6465,7 @@ def test_failed_translation_can_retry_only_missing_locale_and_preserve_order(
         failed = store.segment(created.id)
         assert failed.stage == "review_required"
         assert failed.translations == {"en": "EN: إن الصبر نور"}
-        assert failed.review_reasons == ["translation_de_unavailable"]
+        assert "translation_de_unavailable" in failed.review_reasons
 
         retrying = await pipeline.retry_translations(
             failed.id,
@@ -7999,9 +8000,9 @@ def test_immediate_publication_preserves_a_held_chronological_blocker(
     tmp_path,
     monkeypatch,
 ):
-    # Low confidence stands in for any reason that still holds a caption
-    # (a moderator hold, a negation differing from a quoted source).
-    monkeypatch.setattr("app.live_service.UNSURE_TRANSCRIPTION_REASONS", frozenset())
+    # Low confidence stands in for a reason that still holds a caption (a
+    # moderator's hold): these tests are about the hold queue itself.
+    monkeypatch.setattr("app.live_service.HOLD_REASONS", HOLD_REASONS | {"low_asr_confidence"})
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store, auto_publish_delay_seconds=30)
     pipeline = LivePipeline(
@@ -8048,9 +8049,9 @@ def test_expired_review_hold_lets_later_captions_publish_without_the_held_one(
     tmp_path,
     monkeypatch,
 ):
-    # Low confidence stands in for any reason that still holds a caption
-    # (a moderator hold, a negation differing from a quoted source).
-    monkeypatch.setattr("app.live_service.UNSURE_TRANSCRIPTION_REASONS", frozenset())
+    # Low confidence stands in for a reason that still holds a caption (a
+    # moderator's hold): these tests are about the hold queue itself.
+    monkeypatch.setattr("app.live_service.HOLD_REASONS", HOLD_REASONS | {"low_asr_confidence"})
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store, auto_publish_delay_seconds=30)
     broker = LiveEventBroker(store)
@@ -8567,7 +8568,7 @@ def test_pipeline_persists_editable_translation_draft_until_moderator_saves(
     monkeypatch,
 ):
     store = LiveStore(tmp_path / "persisted-translation-draft.sqlite3")
-    session = create_session(store)
+    session = create_session(store, review_policy="review_all")
     broker = LiveEventBroker(store)
 
     class DraftTranslations:
@@ -9618,9 +9619,9 @@ def test_a_countdown_pause_expires_if_the_studio_disappears(tmp_path, monkeypatc
 
 
 def test_pointing_at_a_held_caption_keeps_the_feed_waiting_for_the_reviewer(tmp_path, monkeypatch):
-    # Low confidence stands in for any reason that still holds a caption
-    # (a moderator hold, a negation differing from a quoted source).
-    monkeypatch.setattr("app.live_service.UNSURE_TRANSCRIPTION_REASONS", frozenset())
+    # Low confidence stands in for a reason that still holds a caption (a
+    # moderator's hold): these tests are about the hold queue itself.
+    monkeypatch.setattr("app.live_service.HOLD_REASONS", HOLD_REASONS | {"low_asr_confidence"})
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store, auto_publish_delay_seconds=30)
     pipeline = LivePipeline(store, LiveEventBroker(store), FakeTranslations(), FakeRelay())
@@ -9778,3 +9779,75 @@ def test_a_two_word_phrase_is_not_cited_as_quran():
         [LivePipeline._to_live_reference(text, c) for c in candidates if c.kind == "quran"],
     )
     assert not [item.reference for item in resolved if item.accepted or item.display_verified]
+
+
+def test_default_mode_publishes_everything_and_marks_only_evidence_of_errors(tmp_path, monkeypatch):
+    # Other people run the system without watching it: nothing waits for a
+    # reviewer. A translation that lost a role is published, marked; a
+    # language no engine could translate does not hold the caption back; a
+    # low-confidence caption alone is not marked.
+    from app.caption_outputs import output_status
+
+    store = LiveStore(tmp_path / "default-mode.sqlite3")
+    session = create_session(store, target_locales=["en", "de"])
+    broker = LiveEventBroker(store)
+
+    class MixedTranslations:
+        async def translate_many(self, text, *args, **kwargs):
+            if "أم" in text:
+                warning = TranslationWarning(code="missing_role", message="Translation may omit the role أم",
+                                             source_text="أم", start_char=4, end_char=6)
+                return TranslationBatchResult(
+                    translations={"de": "Die Mutter des Kindes ging nach Hause."},
+                    providers={"de": "deepl"}, latencies_ms={"de": 1},
+                    errors={"en": "deepl: translation needs review"},
+                    drafts={"en": "The guardian went home."}, warnings={"en": [warning]},
+                )
+            return TranslationBatchResult(
+                translations={"en": "Patience is light."}, providers={"en": "deepl"}, latencies_ms={"en": 1},
+                errors={"de": "every engine failed"},
+            )
+
+    pipeline = LivePipeline(store, broker, MixedTranslations(), FakeRelay())
+    monkeypatch.setattr("app.live_service.references.detect_local", lambda text, confidence: [])
+
+    async def exercise():
+        drafted = await pipeline.final(session.id, EngineHypothesis(
+            text="ذهبت أم الطفل إلى البيت", final=True, provider="nemotron:test", confidence=0.95))
+        partial = await pipeline.final(session.id, EngineHypothesis(
+            text="إن الصبر نور", final=True, provider="nemotron:test", confidence=0.4))
+        await asyncio.gather(*list(pipeline._enrichment_tasks))
+        return store.segment(drafted.id), store.segment(partial.id)
+
+    drafted, partial = asyncio.run(exercise())
+    assert drafted.published and drafted.translations["en"] == "The guardian went home."
+    assert output_status(drafted) == "unverified"  # evidence: a role was lost
+    assert partial.published and partial.translations == {"en": "Patience is light."}
+    assert output_status(partial) == "verified"  # low confidence alone is not marked
+
+
+def test_a_misheard_negation_in_a_quoted_verse_is_corrected_from_its_source():
+    # "لا" heard in a verse that has none would invert its meaning. When the
+    # rest of the quotation matches, the verse's own wording is shown.
+    assert LivePipeline._only_negation_differs(
+        "إن الله لا يأمر بالعدل والإحسان وإيتاء ذي القربى",
+        "إن الله يأمر بالعدل والإحسان وإيتاء ذي القربى",
+    )
+    assert LivePipeline._only_negation_differs(
+        "وما خلقت الجن والإنس لا يعبدون ربهم وحده",
+        "وما خلقت الجن والإنس ليعبدون ربهم وحده",
+    )  # لا يعبدون heard for ليعبدون
+    # A different quotation is not "only a negation".
+    assert not LivePipeline._only_negation_differs(
+        "إن الله لا يحب المعتدين ويحب المحسنين دائما",
+        "إن الله يأمر بالعدل والإحسان وإيتاء ذي القربى",
+    )
+    text = "إن الله لا يأمر بالعدل والإحسان وإيتاء ذي القربى"
+    candidates = references.detect_local(text, 0.90)
+    resolved = LivePipeline._resolve_live_references(
+        text, [LivePipeline._to_live_reference(text, c) for c in candidates if c.kind == "quran"],
+    )
+    verse = [item for item in resolved if item.reference == "16:90"]
+    assert verse and verse[0].accepted
+    corrected, _ = LivePipeline._apply_automatic_arabic(text, resolved)
+    assert "لا يأمر" not in corrected

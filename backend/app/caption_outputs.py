@@ -25,26 +25,34 @@ def source_key(text: str) -> str:
 
 
 
-# The transcript itself is unsure (the two ASR engines disagreed, Cohere's
-# check was incomplete, low confidence, an audio gap). In the default mode
-# such a caption is published at once, marked "may contain errors", instead
-# of being held: most of them are right, and holding them lost coverage.
-UNSURE_TRANSCRIPTION_REASONS = frozenset({
+# The default mode publishes every caption without anyone watching. Phones
+# mark one "may contain errors" only on evidence of an error: the two speech
+# engines disagree, Cohere's check found content missing, audio was lost, a
+# quotation's negation differs from its source, or a translation failed its
+# check (a name, number or negation lost). Low confidence alone, or Cohere
+# being offline, is not evidence: most such captions are right.
+ERROR_EVIDENCE_REASONS = frozenset({
     "asr_engine_disagreement",
     "asr_verification_incomplete",
-    "low_asr_confidence",
     "asr_audio_gap",
     "audio_gap",
     "asr_sanitizer_removed_content",
+    "negation_differs_from_source",
 })
+
+
+def is_error_evidence(reason: str) -> bool:
+    return reason in ERROR_EVIDENCE_REASONS or (
+        reason.startswith("translation_") and reason.endswith("_review_required")
+    )
 
 
 def output_status(segment: LiveSegment) -> Literal["reviewed", "verified", "unverified"]:
     if segment.verification_provider == "moderator":
         return "reviewed"
-    if UNSURE_TRANSCRIPTION_REASONS.intersection(segment.review_reasons):
+    if any(is_error_evidence(reason) for reason in segment.review_reasons):
         return "unverified"
-    return "verified" if segment.verification_status in {"confirmed", "replaced"} else "unverified"
+    return "verified"
 
 class CaptionOutput(BaseModel):
     session_id: UUID

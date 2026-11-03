@@ -29,7 +29,7 @@ from .asr_selection import (
     trim_previous_verification_overlap,
     trim_unowned_edges,
 )
-from .caption_outputs import UNSURE_TRANSCRIPTION_REASONS, CaptionOutputs, output_status, source_key
+from .caption_outputs import CaptionOutputs, is_error_evidence, output_status, source_key
 from .caption_boundaries import choose_caption_boundaries
 from .system_memory import memory_status
 from .speech_output import SpeechOutputs
@@ -471,6 +471,11 @@ class TextRelay:
 
 
 REVIEW_HOLD_MAX_SECONDS = 5.0
+# The only reasons a caption is held in the default mode: a person asked for
+# it. Everything else is published, marked when there is evidence of an error.
+HOLD_REASONS = frozenset({
+    "moderator_hold", "moderator_editing", "review_all", "session_ended_before_publication",
+})
 # A decoder mid-sentence reports progress about every second and is forced to
 # finalize within 30 s. Twenty seconds of silence from it while audio keeps
 # arriving means it is stuck (seen: a sentence hand-off that never resolved,
@@ -3669,7 +3674,7 @@ class LivePipeline:
             review_reasons=[
                 reason
                 for reason in segment.review_reasons
-                if reason in UNSURE_TRANSCRIPTION_REASONS
+                if is_error_evidence(reason)
                 and segment.verification_provider != "moderator"
             ],
             auto_publish_at=None,
@@ -7209,6 +7214,13 @@ class LivePipeline:
                     and reason not in canonical_reasons
                 ]
 
+            if session.review_policy == "fast_safe_auto":
+                # Nobody reviews in the default mode: a translation that failed
+                # its check (even after another engine) is published, marked,
+                # rather than left out.
+                for locale in session.target_locales:
+                    if not translations.get(locale) and translation_drafts.get(locale):
+                        translations[locale] = translation_drafts[locale]
             has_all_translations = all(
                 bool(translations.get(locale)) for locale in session.target_locales
             )
@@ -7223,12 +7235,8 @@ class LivePipeline:
                 not preserve_publication
                 and not session_is_ending
                 and session.review_policy == "fast_safe_auto"
-                and has_all_translations
-                and not [
-                    reason
-                    for reason in review_reasons
-                    if reason not in UNSURE_TRANSCRIPTION_REASONS
-                ]
+                and bool(translations)
+                and not HOLD_REASONS.intersection(review_reasons)
             )
             auto_publish_delay_seconds = session.auto_publish_delay_seconds
             auto_publish_at = (
@@ -8343,6 +8351,43 @@ class LivePipeline:
     _NEGATIONS = frozenset({"لا", "لم", "لن", "ليس", "ليست"})
 
     @staticmethod
+    def _negation_word(word: str) -> bool:
+        return word in LivePipeline._NEGATIONS or (
+            word[:1] in {"و", "ف"} and word[1:] in LivePipeline._NEGATIONS
+        )
+
+    @staticmethod
+    def _only_negation_differs(detected: str, canonical: str) -> bool:
+        """A quoted verse that matches its source once negation words are set
+        aside: the negation was misheard (لا يقوم for ليقوم, or a لا that is
+        not there), so the source's wording is the fix rather than a reason
+        to stop or mark the caption."""
+
+        if not LivePipeline._negation_conflicts(detected, canonical):
+            return False
+        spoken = [normalize_arabic(word) for word in detected.split()]
+        source = [normalize_arabic(word) for word in canonical.split()]
+        negated = lambda words: any(LivePipeline._negation_word(word) for word in words)
+        matcher = SequenceMatcher(None, spoken, source, autojunk=False)
+        for tag, a1, a2, b1, b2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            heard, written = spoken[a1:a2], source[b1:b2]
+            if negated(heard) == negated(written):
+                # Not about negation: only a spelling-level variant of the
+                # source's written form (وايتا / وإيتاء, القربى / القربىٰ).
+                if heard and written and SequenceMatcher(None, "".join(heard), "".join(written)).ratio() >= 0.8:
+                    continue
+                return False
+            plain = lambda words: "".join(word for word in words if not LivePipeline._negation_word(word))
+            if plain(heard) == plain(written):
+                continue
+            if SequenceMatcher(None, "".join(heard), "".join(written)).ratio() >= 0.8:
+                continue
+            return False
+        return True
+
+    @staticmethod
     def _negation_conflicts(detected: str, canonical: str) -> bool:
         """Whether an otherwise matching quote flips a negation of its source."""
 
@@ -8362,9 +8407,13 @@ class LivePipeline:
         anchored = sum(a2 - a1 for tag, a1, a2, _b1, _b2 in opcodes if tag == "equal")
         if anchored < 5 or matcher.ratio() < 0.5:
             return False
-        # Only substitutions: inserted repeats of a phrase are not a flip.
+        # Substitutions, and a negation word added or dropped on its own.
+        # Inserted repeats of a phrase are not a flip.
+        only_negation = lambda words: bool(words) and all(LivePipeline._negation_word(word) for word in words)
         return any(
-            tag == "replace" and negated(spoken[a1:a2]) != negated(source[b1:b2])
+            (tag == "replace" and negated(spoken[a1:a2]) != negated(source[b1:b2]))
+            or (tag == "delete" and only_negation(spoken[a1:a2]))
+            or (tag == "insert" and only_negation(source[b1:b2]))
             for tag, a1, a2, b1, b2 in opcodes
         )
 
@@ -8877,6 +8926,19 @@ class LivePipeline:
                         and not primary.source_name.startswith("bundled_experimental")
                     )
                 )
+            if (
+                not automatic
+                and offset_exact
+                and primary.status == "verified"
+                and primary.confidence >= 0.90
+                and bool(primary.canonical_replacement_text)
+                and not primary.source_name.startswith("bundled_experimental")
+                and LivePipeline._only_negation_differs(
+                    primary.detected_text or "", primary.canonical_replacement_text or ""
+                )
+            ):
+                # Misheard negation in a known quotation: show its source wording.
+                automatic = display_verified = True
             resolved.append(
                 primary.model_copy(
                     update={
@@ -9208,7 +9270,8 @@ class LivePipeline:
         if segment.confidence is not None and segment.confidence < 0.65:
             reasons.append("low_asr_confidence")
         if any(
-            LivePipeline._negation_conflicts(match.detected_text or "", match.canonical_replacement_text or "")
+            not match.accepted  # an accepted quote already shows its source wording
+            and LivePipeline._negation_conflicts(match.detected_text or "", match.canonical_replacement_text or "")
             for match in matches
         ):
             # A quoted hadith/ayah whose negation differs from the source

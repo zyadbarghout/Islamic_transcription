@@ -2290,29 +2290,48 @@ class TranslationProviderSet:
         usable = [name for name in chain if self._cloud_retry_at.get(name, 0.0) <= now] or chain[-1:]
         result: TranslationBatchResult | None = None
         pending = list(session.target_locales)
-        for engine in usable:
+        for index, engine in enumerate(usable):
             attempt = session.model_copy(update={
                 "translation_engine": engine, "target_locales": pending, "target_locale": pending[0],
             })
             outcome = await self._translate_many_once(text, attempt, **options)
             failed = [locale for locale in outcome.errors if locale not in outcome.warnings]
+            warned = [locale for locale in pending if locale in outcome.warnings]
             if failed and engine != "local":
                 self._cloud_retry_at[engine] = time.monotonic() + CLOUD_TRANSLATION_RETRY_SECONDS
             if result is None:
                 result = outcome
             else:
-                errors = {locale: error for locale, error in result.errors.items() if locale not in pending}
-                errors.update(outcome.errors)
+                # A clean translation replaces an earlier draft; an earlier
+                # draft is kept over a later failure or a later draft.
+                drafts, warnings, errors = dict(result.drafts), dict(result.warnings), dict(result.errors)
+                for locale in pending:
+                    if locale in outcome.translations:
+                        drafts.pop(locale, None)
+                        warnings.pop(locale, None)
+                        errors.pop(locale, None)
+                    elif locale in result.warnings:
+                        continue
+                    elif locale in outcome.warnings:
+                        drafts[locale] = outcome.drafts.get(locale, "")
+                        warnings[locale] = outcome.warnings[locale]
+                        errors[locale] = outcome.errors.get(locale, "")
+                    elif locale in outcome.errors:
+                        errors[locale] = outcome.errors[locale]
                 result = replace(
                     result,
                     translations={**result.translations, **outcome.translations},
                     providers={**result.providers, **outcome.providers},
                     latencies_ms={**result.latencies_ms, **outcome.latencies_ms},
                     errors=errors,
-                    drafts={**result.drafts, **outcome.drafts},
-                    warnings={**result.warnings, **outcome.warnings},
+                    drafts=drafts,
+                    warnings=warnings,
                 )
-            pending = failed
+            # A draft that failed its check (a name, number or negation lost)
+            # gets another cloud engine; the weaker local model only covers
+            # outright failures.
+            following = usable[index + 1] if index + 1 < len(usable) else None
+            pending = failed + (warned if following not in {None, "local"} else [])
             if not pending:
                 break
         return result
