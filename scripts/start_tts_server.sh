@@ -21,5 +21,7 @@ if "$PYTHON" -c 'import socket, sys; s = socket.socket(); s.settimeout(0.3); sys
 fi
 
 export HF_HUB_DISABLE_XET=${HF_HUB_DISABLE_XET:-1}
+# CUDA (PC): fewer fragmented blocks on a GPU shared by three model processes.
+[ "$(uname -s)" = Darwin ] || export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 cd "$ROOT"
 exec "$PYTHON" -m uvicorn scripts.tts_server:app --host 127.0.0.1 --port "$PORT" --no-access-log

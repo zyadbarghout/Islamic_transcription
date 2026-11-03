@@ -7770,6 +7770,7 @@ def test_the_mac_stays_awake_while_capture_is_connected(monkeypatch):
     monkeypatch.setattr(module.sys, "platform", "darwin")
     monkeypatch.setattr(module.shutil, "which", lambda _name: "/usr/bin/caffeinate")
     monkeypatch.setattr(module.subprocess, "Popen", FakeProcess)
+    FakeProcess.stdin = None
     awake = module.KeepAwake()
     awake.hold()
     awake.hold()  # a second capture (takeover) shares the assertion
@@ -7779,6 +7780,23 @@ def test_the_mac_stays_awake_while_capture_is_connected(monkeypatch):
     assert awake.active
     awake.release()
     assert not awake.active
+
+    # The Windows PC runs the API in WSL2: Windows itself is asked to stay
+    # awake through PowerShell, until the API closes the pipe.
+    monkeypatch.setattr(module.sys, "platform", "linux")
+    monkeypatch.setattr(module, "_wsl", lambda: True)
+    monkeypatch.setattr(module.shutil, "which", lambda name: "/mnt/c/WINDOWS/powershell.exe" if name == "powershell.exe" else None)
+    started.clear()
+    awake.hold()
+    assert started[0][0].endswith("powershell.exe") and "SetThreadExecutionState" in started[0][-1]
+    awake.release()
+    assert not awake.active
+    # Plain Linux (no Windows underneath): nothing to ask.
+    monkeypatch.setattr(module, "_wsl", lambda: False)
+    started.clear()
+    awake.hold()
+    assert not started and not awake.active
+    awake.release()
 
 
 def test_v2_export_contains_text_only_and_ended_session_can_be_deleted(

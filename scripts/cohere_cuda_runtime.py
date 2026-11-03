@@ -69,12 +69,39 @@ class CohereCudaModel:
         dtype_name = os.getenv("COHERE_ASR_DTYPE", "bfloat16" if self.device == "cuda" else "float32")
         self.dtype = getattr(torch, dtype_name)
         self.processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=remote)
-        self.model = ModelClass.from_pretrained(
-            model_id, torch_dtype=self.dtype, trust_remote_code=remote,
-        ).to(self.device).eval()
+        self.model = self._load(ModelClass, model_id, remote)
         self.sample_rate = SAMPLE_RATE
         config = getattr(self.model, "config", None)
         self.supported_languages = set(getattr(config, "supported_languages", None) or [])
+
+    def _load(self, model_class: Any, model_id: str, remote: bool) -> Any:
+        """8-bit weights on the GPU, as on the Mac (COHERE_ASR_BITS=16 keeps bf16).
+
+        On the Mac 8 bits held 2.3 GB instead of 3.9 GB at the same speed, with
+        the same words on 18 dev clips. Here bitsandbytes does the same and
+        leaves room on an 8 GB card for spoken translation. If it is missing
+        or fails, Cohere loads in bf16 and says so.
+        """
+
+        bits = int(os.getenv("COHERE_ASR_BITS", "8"))
+        if self.device == "cuda" and bits < 16:
+            try:
+                from transformers import BitsAndBytesConfig
+
+                model = model_class.from_pretrained(
+                    model_id, torch_dtype=self.dtype, trust_remote_code=remote,
+                    quantization_config=BitsAndBytesConfig(load_in_8bit=True),
+                    device_map={"": self.device},
+                ).eval()
+                print("Cohere loaded with 8-bit weights (bitsandbytes)", flush=True)
+                return model
+            except Exception as exc:  # bitsandbytes missing or unsupported here
+                print(f"Cohere 8-bit load failed ({exc!r}); loading bf16 instead, "
+                      "about 2 GB more GPU memory", flush=True)
+                self.torch.cuda.empty_cache()
+        return model_class.from_pretrained(
+            model_id, torch_dtype=self.dtype, trust_remote_code=remote,
+        ).to(self.device).eval()
 
     # The four methods below mirror mlx_audio's Cohere model.
     def _validate_language(self, language: str) -> None:

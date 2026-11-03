@@ -9,13 +9,26 @@ and defaults. What differs is how the two speech models run:
 | Nemotron (live ASR) | Swift sidecar, Core ML on the Neural Engine (`native/nemotron-edge`) | `scripts/nemotron_cuda_server.py`: NVIDIA NeMo on CUDA, same protocol on port 50062 |
 | Cohere (accuracy check) | MLX (`mlx_audio`) | transformers on CUDA (`scripts/cohere_cuda_runtime.py`), same server and verification code on port 50061 |
 | Hy-MT (fallback translator) | llama-server on Metal | llama-server on the CPU (keeps the 8 GB GPU for speech) |
+| Spoken translation (Qwen3-TTS) | MLX, 6-bit | `qwen-tts` on CUDA, bf16, text embedding table in RAM |
+| Keep awake while capturing | `caffeinate` | PowerShell asks Windows (SetThreadExecutionState) |
 | Services | launchd | `scripts/windows/start_stack.sh` in a WSL window |
 | WhisperKit recovery | available | Apple-only; not used |
 
 Written for the PC with a Ryzen 7 5800, 16 GB RAM and an RTX 3070 (8 GB).
-GPU memory budget: Nemotron about 1.5 GB and Cohere about 4 GB in bfloat16,
-leaving headroom on 8 GB. Speed and accuracy will be close to the Mac's but
-not identical; step 8 measures it.
+GPU memory budget (estimated, not yet measured on the PC):
+
+| | 8 GB card |
+|---|---|
+| Nemotron, bf16 | ~1.5–2 GB |
+| Cohere, 8-bit weights (bitsandbytes, as on the Mac; `COHERE_ASR_BITS=16` for bf16, ~2 GB more) | ~2.5–3 GB |
+| Spoken translation, bf16 with its 594 MB text embedding in system RAM | ~1.9 GB |
+| Windows desktop (the Ryzen 7 5800 has no integrated graphics) | ~0.5 GB |
+| **Total with spoken translation** | **~6.5–7.5 GB** |
+
+The logs say which savings applied ("Cohere loaded with 8-bit weights",
+"TTS text embedding kept in RAM"); each falls back to bf16 on the GPU if it
+fails. Speed and accuracy will be close to the Mac's but not identical; step
+8 measures it.
 
 ## 1. Windows prerequisites
 
@@ -160,13 +173,16 @@ port needs adjusting (below).
   runtime falls back to the model repository's own code if
   `CohereAsrForConditionalGeneration` is missing.
 - **Out of GPU memory.** Close games and other GPU apps (readiness warns
-  below 4.5 GB free before Cohere loads). Hy-MT should be on the CPU
-  (`HY_MT_GPU_LAYERS=0`).
+  below 2.7 GB free before Cohere loads, 4.6 GB with spoken translation).
+  Hy-MT should be on the CPU (`HY_MT_GPU_LAYERS=0`). Check the Cohere and
+  TTS logs for the 8-bit and RAM-embedding lines above.
 - **Phones can't connect.** Check that the network is Private, that
   `.wslconfig` has `networkingMode=mirrored` (then `wsl --shutdown`), and that
   `start_stack.sh` printed a LAN address. To force one:
   `VENUE_LAN_ADDRESS=192.168.x.y scripts/generate_lan_tls.sh`.
 - **The stack stops when the window closes.** That's how WSL works: keep the
   `start_stack.sh` window open during the khutbah.
-- **Windows sleeps mid-khutbah.** Set sleep to "Never" on AC power for the
-  event.
+- **Windows sleeps mid-khutbah.** While audio is captured the API asks
+  Windows to stay awake with the display on (through `powershell.exe`, WSL
+  interop). Closing a laptop lid can still sleep it; on battery set sleep to
+  "Never" for the event.

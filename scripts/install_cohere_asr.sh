@@ -42,7 +42,7 @@ if [ "$BACKEND" = cuda ]; then
     --index-url "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}" \
     "torch>=2.7" "torchaudio>=2.7"
   uv pip install --python "$RUNTIME/bin/python" \
-    "transformers>=4.57" "accelerate" "sentencepiece" "librosa" "soundfile" \
+    "transformers>=4.57" "accelerate" "bitsandbytes>=0.45" "sentencepiece" "librosa" "soundfile" \
     "numpy<2.3" "huggingface_hub" \
     "fastapi==0.115.12" \
     "python-multipart==0.0.20" \

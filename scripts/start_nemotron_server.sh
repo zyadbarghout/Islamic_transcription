@@ -17,6 +17,8 @@ if [ "$(uname -s)" = "Linux" ]; then
   # NVIDIA GPU (the Windows PC under WSL2): scripts/nemotron_cuda_server.py
   # speaks the same protocol as the Swift sidecar.
   PYTHON="$ROOT/models/nemotron-cuda-runtime/bin/python"
+  # Fewer fragmented blocks on a GPU shared by three model processes.
+  export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
   if [ ! -x "$PYTHON" ]; then
     echo "Nemotron CUDA runtime is missing. Run scripts/install_nemotron_cuda.sh." >&2
     exit 1

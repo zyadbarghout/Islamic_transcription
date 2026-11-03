@@ -186,9 +186,12 @@ class CudaEngine:
         import torch
         from qwen_tts import Qwen3TTSModel
 
+        self.torch = torch
         self.model_id = model_id
         dtype = getattr(torch, os.getenv("TTS_DTYPE", "bfloat16"))
         self.model = Qwen3TTSModel.from_pretrained(model_id, device_map="cuda:0", dtype=dtype)
+        if not self._embedding_in_ram():
+            self.model = Qwen3TTSModel.from_pretrained(model_id, device_map="cuda:0", dtype=dtype)
         self.sample_rate = SAMPLE_RATE
         supported = [name.lower() for name in getattr(self.model, "get_supported_languages", lambda: [])()]
         self.languages = [code for code, name in LANGUAGES.items() if not supported or name in supported]
@@ -198,12 +201,67 @@ class CudaEngine:
         if reference is not None:
             self.register_voice("__neutral__", reference)
 
+    def _embedding_in_ram(self) -> bool:
+        """Keep the 152k-word text embedding (594 MB in bf16) in system RAM.
+
+        The Mac stores it in 6 bits; on the PC the 8 GB card is the limit and
+        the 16 GB of RAM is not, and it is only a row lookup per word. The
+        decoder already loads in bf16 here, and the audio encoder must stay:
+        qwen-tts runs it whenever a voice is registered. Checked with one
+        short sentence; False puts the model back as loaded.
+        """
+
+        torch = self.torch
+        talker = getattr(getattr(self.model, "model", None), "talker", None)
+        inner = getattr(talker, "model", None)
+        embedding = getattr(inner, "text_embedding", None)
+        if not isinstance(embedding, torch.nn.Embedding):
+            return True
+        device = embedding.weight.device
+
+        class RamEmbedding(torch.nn.Module):
+            def __init__(self, table: torch.nn.Embedding) -> None:
+                super().__init__()
+                self.table = table.to("cpu")
+
+            @property
+            def weight(self):
+                return self.table.weight
+
+            def forward(self, ids):
+                return self.table(ids.to("cpu")).to(device)
+
+        try:
+            inner.text_embedding = RamEmbedding(embedding)
+            torch.cuda.empty_cache()
+            reference = neutral_reference()
+            if reference is not None:
+                prompt = self.model.create_voice_clone_prompt(
+                    ref_audio=(load_reference(reference), SAMPLE_RATE), ref_text=None, x_vector_only_mode=True,
+                )
+                self.model.generate_voice_clone(
+                    text="Test.", language="English", voice_clone_prompt=prompt, max_new_tokens=25,
+                )
+            print("TTS text embedding kept in RAM (about 0.6 GB less GPU memory)", flush=True)
+            return True
+        except Exception as exc:
+            print(f"TTS text embedding in RAM failed ({exc!r}); reloading with it on the GPU", flush=True)
+            self.model = None
+            torch.cuda.empty_cache()
+            return False
+
+    def _release_gpu_cache(self) -> None:
+        # PyTorch keeps freed blocks for reuse; Cohere and Nemotron run in
+        # other processes on the same 8 GB card. (The Mac caps MLX's cache.)
+        self.torch.cuda.empty_cache()
+
     def register_voice(self, voice_id: str, wav_path: str | Path) -> None:
         reference = load_reference(wav_path)
         with self.lock:
             prompt = self.model.create_voice_clone_prompt(
                 ref_audio=(reference, SAMPLE_RATE), ref_text=None, x_vector_only_mode=True,
             )
+            self._release_gpu_cache()
         self.voices[voice_id] = prompt
 
     def stream(self, text: str, language: str, voice_id: str | None) -> Iterator[np.ndarray]:
@@ -223,6 +281,7 @@ class CudaEngine:
                         text=sentence, language=LANGUAGES.get(language, "auto").title(),
                         voice_clone_prompt=prompt,
                     )
+            self._release_gpu_cache()
             audio = np.asarray(wavs[0], dtype=np.float32)
             if rate != SAMPLE_RATE:
                 positions = np.linspace(0, len(audio) - 1, int(len(audio) * SAMPLE_RATE / rate))

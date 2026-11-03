@@ -32,6 +32,8 @@ export HF_TOKEN_PATH=${HF_TOKEN_PATH:-"$SAVED_HF_TOKEN_PATH"}
 # Reuse the standard per-user Hugging Face cache across branch checkouts.
 # Respect an explicit HF_HOME override without creating a duplicate by default.
 export HF_HUB_DISABLE_XET=${HF_HUB_DISABLE_XET:-1}
+# CUDA (PC): fewer fragmented blocks on a GPU shared by three model processes.
+[ "$(uname -s)" = Darwin ] || export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 # "scripts.cohere_asr_server" resolves from the repository root.
 cd "$ROOT"
 exec "$PYTHON" -m uvicorn scripts.cohere_asr_server:app \

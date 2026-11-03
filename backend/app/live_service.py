@@ -11027,10 +11027,11 @@ class LiveRuntime:
             warnings.append("No translation engine is available")
         memory = await run_in_threadpool(memory_status)
         if memory is not None and "gpu_free_gb" in memory:
-            # CUDA machine: the models sit in GPU memory. Cohere needs ~4.5 GB
-            # of it if it is not loaded yet.
-            gpu_needed = 0.5 if cohere_asr.get("server_available") else 4.5
-            gpu_needed += 1.5 if tts_pending else 0.0
+            # CUDA machine: the models sit in GPU memory. Cohere needs ~2.7 GB
+            # with 8-bit weights if it is not loaded yet; spoken translation
+            # ~1.9 GB (bf16, its text embedding in RAM).
+            gpu_needed = 0.5 if cohere_asr.get("server_available") else 2.7
+            gpu_needed += 1.9 if tts_pending else 0.0
             if memory["gpu_free_gb"] < gpu_needed:
                 warnings.append(
                     f"Only {memory['gpu_free_gb']:.1f} GB of graphics memory is free: close games "
