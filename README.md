@@ -273,14 +273,20 @@ Before the khutbah (5 minutes):
 3. Start a session with the defaults and speak or play 20 seconds of Arabic.
    A caption should appear on an audience phone about 5 s after you stop.
 
-During the khutbah, the moderator only needs the review queue:
+During the khutbah nobody has to do anything; it runs until someone presses
+Stop:
 
-- A caption is **held** when the two speech engines disagree badly, the check
-  could not confirm the words, a quoted verse or hadith differs from the source
-  (for example a flipped negation), or a translation failed its checks. Held
-  captions measured 4-5x more wrong than published ones. Approve or fix with
-  the keyboard (`Alt+Enter` publishes), or ignore: after 5 s the audience feed
-  moves on and the caption stays in the queue to publish late or discard.
+- **Every caption is published automatically.** Phones mark one "May contain
+  errors" only on evidence of an error: the two speech engines disagree, the
+  check found words missing, audio was lost, or a translation failed its
+  checks (a name, number or negation lost; another engine is tried first). A
+  quoted verse that was misheard only in its negation shows the verse's own
+  wording. Marked captions stay in the review queue, where a moderator *may*
+  correct one; the audience sees the fix in place.
+- Only a moderator's **Hold** (or the "Review every caption" policy under
+  Advanced) holds captions back.
+- If audio stops arriving, or speech recognition or the voice engine stops,
+  the system restarts it by itself and the studio shows a notice.
 - **"Cohere check is offline: showing Fast captions"** means the verifier
   stopped; captions keep flowing at Fast-mode accuracy while it restarts, and
   the warning clears by itself.

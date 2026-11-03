@@ -64,8 +64,12 @@ spoken clause is safe. Canonical replacement operates only on the spoken span;
 ambiguous references publish as ordinary speech without a citation.
 
 Once Arabic, both translations, and the final reference decision are ready,
-the segment enters a five-second review window. Doing nothing publishes it;
-**Hold for review** freezes the timer and exposes the correction tools.
+the segment is published. In the default mode nothing waits for a reviewer:
+a caption with evidence of an error (engines disagree, missing content, lost
+audio, a translation that failed its checks after another engine) is
+published marked "may contain errors" (`caption_outputs.output_status`); only
+a moderator's **Hold**, an edit in progress, or the review-all policy holds
+it back.
 
 ## Compatibility boundary
 
