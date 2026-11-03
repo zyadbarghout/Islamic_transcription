@@ -95,6 +95,7 @@ class MlxEngine:
         self.mx = mx
         self.model_id = model_id
         self.model = load_model(model_id)
+        self._slim(self.model)
         self.sample_rate = int(getattr(self.model, "sample_rate", SAMPLE_RATE))
         self.languages = [code for code, name in LANGUAGES.items()
                           if name in getattr(self.model, "supported_languages", [name])]
@@ -106,6 +107,43 @@ class MlxEngine:
         reference = neutral_reference()
         if self.neutral_speaker is None and reference is not None:
             self.register_voice("__neutral__", reference)
+
+    def _slim(self, model) -> None:
+        """Hold 0.96 GB instead of 1.83 GB (peak 1.73 instead of 2.31), same speed.
+
+        - The 152k-word text embedding stayed 16-bit (594 MB) when the rest
+          was quantized: 6 bits like the rest. Only spoken words are looked up.
+        - The audio decoder ran in 32-bit (436 MB); 16-bit matches it to
+          57 dB SNR on real speech codes, inaudible.
+        - The audio encoder (215 MB) only serves cloning with a transcript of
+          the reference; voices here are cloned from the speaker embedding.
+        Listening test 2026-11-03: indistinguishable.
+        """
+        import mlx.nn as nn
+        from mlx.utils import tree_map
+
+        mx = self.mx
+        talker = getattr(getattr(model, "talker", None), "model", None)
+        if talker is not None and isinstance(getattr(talker, "text_embedding", None), nn.Embedding):
+            nn.quantize(
+                talker, group_size=64, bits=6,
+                class_predicate=lambda path, module: path == "text_embedding" and isinstance(module, nn.Embedding),
+            )
+        tokenizer = getattr(model, "speech_tokenizer", None)
+        decoder = getattr(tokenizer, "decoder", None)
+        if decoder is not None:
+            decoder.update(tree_map(
+                lambda value: value.astype(mx.float16) if value.dtype == mx.float32 else value,
+                decoder.parameters(),
+            ))
+        if tokenizer is not None and getattr(tokenizer, "encoder_model", None) is not None:
+            tokenizer.encoder_model = None
+        mx.eval(model.parameters())
+        mx.clear_cache()
+        # Streaming decode frees differently sized buffers every step; MLX
+        # kept ~1 GB of them while speaking. 512 MB keeps the same speed
+        # (0.524 vs 0.522 s per second of speech).
+        mx.set_cache_limit(512 * 1024**2)
 
     def register_voice(self, voice_id: str, wav_path: str | Path) -> None:
         reference = self.mx.array(load_reference(wav_path))

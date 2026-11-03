@@ -106,7 +106,20 @@ async def health() -> dict[str, Any]:
         "languages": engine.languages if engine is not None else [],
         "voices": sorted(v for v in engine.voices if not v.startswith("__")) if engine is not None else [],
         "peak_rss_gb": peak_rss_gb(),
+        # RSS leaves out MLX's GPU memory on a Mac.
+        "gpu_memory_gb": gpu_memory_gb(),
         "last_profile": last_profile,
+    }
+
+
+def gpu_memory_gb() -> dict[str, float] | None:
+    if engine is None or engine.backend != "mlx":
+        return None
+    mx = engine.mx
+    return {
+        "active": round(mx.get_active_memory() / 1024**3, 2),
+        "cache": round(mx.get_cache_memory() / 1024**3, 2),
+        "peak": round(mx.get_peak_memory() / 1024**3, 2),
     }
 
 
