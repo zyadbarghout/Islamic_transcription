@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
 import logging
 import math
@@ -144,6 +145,11 @@ class NemotronEngine:
             module = getattr(model, name, None)
             if module is not None:
                 module.to(dtype=self.compute_dtype)
+        # The checkpoint loads in float32; PyTorch keeps the freed half of it
+        # reserved unless it is handed back, which is VRAM Cohere needs.
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         normalize = str(model.cfg.preprocessor.get("normalize", "NA"))
         if normalize not in ("NA", "None", ""):
             LOG.warning("Preprocessor normalizes features (%s); streaming mel slices assume it does not", normalize)
@@ -535,6 +541,10 @@ async def lifespan(_app: FastAPI):
     noise = (np.random.default_rng(0).standard_normal(SAMPLE_RATE * 2) * 300).astype("<i2").tobytes()
     await asyncio.to_thread(warm.audio, utterance, noise)
     await asyncio.to_thread(warm.finish, utterance)
+    if ENGINE.device.type == "cuda":
+        # Drop what the warm-up and kernel selection reserved but no longer use.
+        gc.collect()
+        ENGINE.torch.cuda.empty_cache()
     yield
     ENGINE = None
 

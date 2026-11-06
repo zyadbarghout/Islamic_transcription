@@ -46,7 +46,7 @@ step() { printf '\n==> %s\n' "$1"; }
 step "System packages"
 sudo apt-get update -qq
 sudo apt-get install -y -qq build-essential cmake git curl ca-certificates pkg-config \
-  libcurl4-openssl-dev libsndfile1 ffmpeg openssl iproute2 lsof python3 >/dev/null
+  libcurl4-openssl-dev libsndfile1 ffmpeg openssl iproute2 lsof python3 python3-dev libssl-dev >/dev/null
 
 export PATH="$HOME/.local/bin:$PATH"
 if ! command -v uv >/dev/null 2>&1; then
