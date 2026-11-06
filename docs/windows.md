@@ -11,7 +11,7 @@ and defaults. What differs is how the two speech models run:
 | Hy-MT (fallback translator) | llama-server on Metal | llama-server on the CPU (keeps the 8 GB GPU for speech) |
 | Spoken translation (Qwen3-TTS) | MLX, 6-bit | `qwen-tts` on CUDA, bf16, text embedding table in RAM |
 | Keep awake while capturing | `caffeinate` | PowerShell asks Windows (SetThreadExecutionState) |
-| Services | launchd | `scripts/windows/start_stack.sh` in a WSL window |
+| Start and stop | Bayān app or `scripts/bayan.sh start/stop` | *Start Bayān* / *Stop Bayān* desktop shortcuts (`Start-Bayan.ps1`, `Stop-Bayan.ps1`) |
 | WhisperKit recovery | available | Apple-only; not used |
 
 Written for the PC with a Ryzen 7 5800, 16 GB RAM and an RTX 3070 (8 GB).
@@ -108,7 +108,10 @@ scripts/windows/start_stack.sh
 ```
 
 Keep that window open: it runs everything, and Ctrl+C stops it. From Windows,
-`scripts\windows\Start-Bayan.ps1` does the same and opens the studio.
+the **Start Bayān** desktop shortcut (`scripts\windows\Start-Bayan.ps1`, made by
+the setup script) does the same and opens the studio; **Stop Bayān**
+(`Stop-Bayan.ps1`) ends every service and model and shuts the Linux VM down
+so its memory is freed. Nothing starts with Windows.
 
 The API only uses Cohere after a one-time speed check on this machine.
 Leave the stack running and, in a second Ubuntu window, start Cohere and time

@@ -154,8 +154,16 @@ runtime natively:
 
 ```bash
 ./scripts/install_edge_runtime.sh
-./scripts/install_launchd_services.sh
+./scripts/install_mac_app.sh
 ```
+
+**Starting and stopping.** Nothing runs, listens or holds a model in memory
+until you start it, and nothing starts at login. Open **Bayān** in
+Applications (built by `install_mac_app.sh`): it starts everything and opens
+the studio; while it runs, the same app offers *Stop Bayān*. From a terminal:
+`scripts/bayan.sh start`, `stop` or `status`. Stop ends every service and the
+models the API started on demand (Cohere, the voice), so no port stays open.
+While Bayān runs, a part that crashes is restarted automatically.
 
 The installer builds Bayān's native FluidAudio/Nemotron edge and its
 WhisperKit recovery edge, installs the React bundle and Python environment,
@@ -168,7 +176,7 @@ run:
 
 ```bash
 ./scripts/install_edge_runtime.sh --accept-hy-mt-license
-./scripts/install_launchd_services.sh
+./scripts/install_mac_app.sh
 ```
 
 The first Nemotron/Hy-MT2 launch downloads model weights and can take several
@@ -186,7 +194,7 @@ report ready. The app uses:
 
 ### Phone and hotspot access
 
-The launch-agent installation exposes HTTP port 8000 and HTTPS port 8443 on the
+While Bayān runs it exposes HTTP port 8000 and HTTPS port 8443 on the
 active Wi-Fi, Ethernet, or phone-hotspot address. Readiness detects the current
 address whenever the studio loads. The same full moderator studio works on the
 phone, including capture, review suggestions, edits, approvals, and publishing.
@@ -199,8 +207,8 @@ studio QR and allow microphone access. This trust setup is required only once
 for the venue CA.
 
 Keep Personal Hotspot active while testing. If reconnecting assigns the Mac a
-different address, rerun `./scripts/install_launchd_services.sh`; it regenerates
-the server certificate for the new address and restarts the proxy. The server
+different address, stop and start Bayān; starting regenerates the server
+certificate for the new address. The server
 grants one browser an exclusive capture lease while any number of signed-in
 moderator devices can review and publish. Starting capture elsewhere shows the
 current owner and offers an explicit handoff.
@@ -219,7 +227,6 @@ runtime:
 ```bash
 hf auth login
 ./scripts/install_cohere_asr.sh
-./scripts/install_launchd_services.sh
 ```
 
 The installer uses the official 2B Cohere checkpoint and a pinned open-source

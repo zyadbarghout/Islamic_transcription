@@ -103,5 +103,5 @@ printf '{"model":"%s","mlx_audio_commit":"%s","installed_at":"%s"}\n' \
   > "$ROOT/data/installs/cohere-asr.json"
 
 echo
-echo "Cohere Arabic installed. Run scripts/install_launchd_services.sh,"
+echo "Cohere Arabic installed. Start Bayān (the app or scripts/bayan.sh start),"
 echo "then profile it with scripts/check_cohere_asr.py."

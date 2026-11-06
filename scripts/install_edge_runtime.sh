@@ -114,4 +114,4 @@ else
 fi
 
 echo
-echo "Edge runtime installed. Run scripts/install_launchd_services.sh to enable startup services."
+echo "Edge runtime installed. Run scripts/install_mac_app.sh, then start Bayān from Applications (nothing starts at login)."
