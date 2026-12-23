@@ -10,6 +10,10 @@ from urllib.request import Request, urlopen
 
 from .base import TranslationProvider, TranslationRequest
 
+# A live caption waits for this before the next engine takes over, so a hung
+# connection must fail fast. Normal answers arrive in well under a second.
+CLOUD_TIMEOUT_SECONDS = 5.0
+
 
 class MicrosoftTranslatorProvider(TranslationProvider):
     name = "microsoft"
@@ -35,7 +39,7 @@ class MicrosoftTranslatorProvider(TranslationProvider):
             },
             method="POST",
         )
-        with urlopen(api_request, timeout=10) as response:
+        with urlopen(api_request, timeout=CLOUD_TIMEOUT_SECONDS) as response:
             payload = json.load(response)
         return html.unescape(payload[0]["translations"][0]["text"])
 
@@ -60,7 +64,7 @@ class GoogleTranslateProvider(TranslationProvider):
             method="POST",
         )
         try:
-            with urlopen(api_request, timeout=20) as response:
+            with urlopen(api_request, timeout=CLOUD_TIMEOUT_SECONDS) as response:
                 payload = json.load(response)
         except HTTPError as exc:
             detail = exc.read().decode(errors="replace")
@@ -88,7 +92,10 @@ class DeepLTranslatorProvider(TranslationProvider):
             if self._cached_client is None:
                 factory = self._client_factory or httpx.Client
                 self._cached_client = factory(
-                    timeout=float(os.getenv("DEEPL_TIMEOUT_SECONDS", "20")),
+                    timeout=float(os.getenv("DEEPL_TIMEOUT_SECONDS", CLOUD_TIMEOUT_SECONDS)),
+                    # Captions come every 7-9 s and httpx drops an idle
+                    # connection after 5: each one paid ~0.13 s to reconnect.
+                    limits=httpx.Limits(keepalive_expiry=60),
                 )
             return self._cached_client
 

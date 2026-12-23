@@ -58,7 +58,9 @@ def test_deepl_reuses_http_client_and_posts_expected_languages(monkeypatch):
 
     assert first == "Faith & patience"
     assert second == "Faith & patience"
-    assert factories == [{"timeout": 20.0}]
+    # Captions come every 7-9 s: the connection must stay open in between.
+    assert factories[0]["limits"].keepalive_expiry >= 30
+    assert len(factories) == 1 and factories[0]["timeout"] == 5.0
     assert len(requests) == 2
     assert requests[0]["url"] == "https://api-free.deepl.com/v2/translate"
     assert requests[0]["json"] == {
