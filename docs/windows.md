@@ -1,5 +1,7 @@
 # Running Bayān on a Windows PC (WSL2 + NVIDIA GPU)
 
+For a laptop without NVIDIA hardware, see the [native Windows CPU rehearsal guide](windows-cpu.md).
+
 The same system as on the Mac: Nemotron live words, every caption checked by
 Cohere, DeepL translation with Hy-MT as the local fallback, the same studio
 and defaults. What differs is how the two speech models run:

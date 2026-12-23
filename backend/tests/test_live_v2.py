@@ -7753,6 +7753,14 @@ def test_the_mac_stays_awake_while_capture_is_connected(monkeypatch):
     assert started[0][0].endswith("powershell.exe") and "SetThreadExecutionState" in started[0][-1]
     awake.release()
     assert not awake.active
+    # The CPU rehearsal mode runs on Windows itself and asks the same way.
+    monkeypatch.setattr(module.sys, "platform", "win32")
+    monkeypatch.setattr(module, "_wsl", lambda: False)
+    started.clear()
+    awake.hold()
+    assert started[0][0].endswith("powershell.exe") and "SetThreadExecutionState" in started[0][-1]
+    awake.release()
+    monkeypatch.setattr(module.sys, "platform", "linux")
     # Plain Linux (no Windows underneath): nothing to ask.
     monkeypatch.setattr(module, "_wsl", lambda: False)
     started.clear()

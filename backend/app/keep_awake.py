@@ -8,10 +8,10 @@ API holds a keep-awake request (no idle sleep, display on):
 - Mac: ``caffeinate -di``. ``-w`` ties it to the API process, so it ends even
   if the API is killed. Closing the lid on battery still sleeps the Mac;
   nothing in software prevents that.
-- Windows PC (the API runs in WSL2): sleep is Windows' decision, so a small
-  PowerShell process asks Windows itself (SetThreadExecutionState). It waits
-  on a pipe from the API and exits when that closes, so it also ends with
-  the API.
+- Windows PC (the API runs in WSL2, or natively in the CPU rehearsal mode):
+  sleep is Windows' decision, so a small PowerShell process asks Windows itself
+  (SetThreadExecutionState). It waits on a pipe from the API and exits when
+  that closes, so it also ends with the API.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ def keep_awake_command() -> list[str] | None:
         if shutil.which("caffeinate") is None:
             return None
         return ["caffeinate", "-di", "-w", str(os.getpid())]
-    if sys.platform.startswith("linux") and _wsl():
+    if sys.platform == "win32" or (sys.platform.startswith("linux") and _wsl()):
         powershell = shutil.which("powershell.exe")
         if powershell is None:
             return None
@@ -83,6 +83,7 @@ class KeepAwake:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError:
             self._process = None

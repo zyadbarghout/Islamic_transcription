@@ -53,6 +53,14 @@ def _linux() -> dict:
     }
 
 
+def _windows() -> dict:
+    import win32api
+
+    # Windows reports committed memory, not swap in use, so swap stays 0 here.
+    available = win32api.GlobalMemoryStatusEx()["AvailPhys"]
+    return {"available_gb": round(available / 1024**3, 1), "swap_used_gb": 0.0}
+
+
 def _gpu() -> dict:
     """Free and total memory of the first NVIDIA GPU, or nothing without one."""
 
@@ -84,6 +92,8 @@ def memory_status() -> dict | None:
                 status.update(_gpu())
             except Exception:
                 pass
+        elif sys.platform == "win32":
+            status = _windows()
         else:
             status = None
     except Exception:
