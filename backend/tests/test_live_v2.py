@@ -61,9 +61,7 @@ from app.references import LocalReferenceStore
 from app.schemas import ReferenceMatch
 from app.services import ReferenceService, normalize_arabic, references
 from app.semantic_boundaries import (
-    TokenBoundaryReconciliation,
-    reconcile_token_boundary,
-    right_context_confirms_boundary,
+    rank_token_boundary_candidates,
     score_boundary,
     typical_pause_seconds,
 )
@@ -4596,8 +4594,6 @@ def test_adaptive_semantic_boundary_defaults(tmp_path, monkeypatch):
         "SEMANTIC_SOFT_TOKENS",
         "SEMANTIC_MAX_TOKENS",
         "SEMANTIC_NATURAL_MIN_TOKENS",
-        "SEMANTIC_REASSIGNMENT_MAX_TAIL_TOKENS",
-        "SEMANTIC_REASSIGNMENT_MIN_LEFT_TOKENS",
         "SEMANTIC_AUDIO_CAPACITY_SECONDS",
         "SEMANTIC_UNIT_GRACE_SECONDS",
         "SEMANTIC_INCOMPLETE_GRACE_SECONDS",
@@ -4616,8 +4612,6 @@ def test_adaptive_semantic_boundary_defaults(tmp_path, monkeypatch):
     assert pipeline.semantic_soft_tokens == 32
     assert pipeline.semantic_max_tokens == 52
     assert pipeline.semantic_natural_min_tokens == 16
-    assert pipeline.semantic_reassignment_max_tail_tokens == 6
-    assert pipeline.semantic_reassignment_min_left_tokens == 8
     assert pipeline.semantic_audio_capacity_seconds == 90.0
     assert pipeline.semantic_grace_seconds == 1.5
     assert pipeline.semantic_incomplete_grace_seconds == 3.0
@@ -4746,65 +4740,6 @@ def test_normal_pause_closes_a_complete_clause_but_not_an_attribution():
     assert complete.natural is True
     assert attribution.natural is False
     assert attribution.incomplete is True
-
-
-def test_stable_right_context_balances_semantic_split_and_continuation():
-    complete = score_boundary(
-        "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
-        pause_seconds=1.0,
-        typical_pause=0.55,
-    )
-    short_pause = score_boundary(
-        "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
-        pause_seconds=0.45,
-        typical_pause=0.55,
-    )
-    incomplete = score_boundary(
-        "أخرج الإمام",
-        pause_seconds=1.2,
-        typical_pause=0.55,
-    )
-
-    assert (
-        right_context_confirms_boundary(
-            "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
-            "وأشهد أن محمدا",
-            short_pause,
-        )
-        is True
-    )
-    assert (
-        right_context_confirms_boundary(
-            "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
-            "بدأ الخطيب موضوعا جديدا",
-            complete,
-        )
-        is True
-    )
-    assert (
-        right_context_confirms_boundary(
-            "يعلم السر وأخفى وله الأسماء الحسنى وصفات العلى",
-            "بدأ الخطيب موضوعا جديدا",
-            short_pause,
-        )
-        is False
-    )
-    assert (
-        right_context_confirms_boundary(
-            "نحمده ونستعينه ونستغفره ونعوذ بالله",
-            "من شرور أنفسنا ومن سيئات أعمالنا",
-            complete,
-        )
-        is False
-    )
-    assert (
-        right_context_confirms_boundary(
-            "أخرج الإمام",
-            "بن حبان رحمه الله",
-            incomplete,
-        )
-        is False
-    )
 
 
 @pytest.mark.parametrize(
@@ -8717,29 +8652,29 @@ def test_explicit_publish_accepts_visible_warning_drafts_without_editing(tmp_pat
 
 
 def test_token_reconciler_moves_clause_from_inside_previous_acoustic_chunk():
-    result = reconcile_token_boundary(
+    result = rank_token_boundary_candidates(
         "الحمد لله رب العالمين ما يفتح الله للناس من رحمة",
         acoustic_seam=6,
         pause_candidates={4: 0.7},
-    )
+    )[0]
 
-    assert result is not None and result.confirmed
+    assert result.confirmed
     assert result.split_index == 4
     assert result.left_text == "الحمد لله رب العالمين"
     assert result.right_text == "ما يفتح الله للناس من رحمة"
 
 
 def test_token_reconciler_prefers_balanced_formula_boundary_over_manager_seam():
-    result = reconcile_token_boundary(
+    result = rank_token_boundary_candidates(
         "أحمده سبحانه وأشكره وأستعينه وأستغفره وأشهد أن لا إله إلا الله "
         "وحده لا شريك له وأشهد أن محمدا عبده ورسوله",
         # The manager flushed after it had already decoded the next formula's
         # first two words. Semantic ownership must remain before وأشهد.
         acoustic_seam=17,
         pause_candidates={},
-    )
+    )[0]
 
-    assert result is not None and result.confirmed
+    assert result.confirmed
     assert result.left_text.endswith("وحده لا شريك له")
     assert result.right_text == "وأشهد أن محمدا عبده ورسوله"
 
@@ -8762,20 +8697,6 @@ def test_long_unit_rejects_stale_tiny_prefix_and_carries_only_recent_tail(
     first_words = ["حكمة"] * 45
     following_words = ["بيان"] * 10
 
-    def boundary(text, **_kwargs):
-        words = text.split()
-        split_index = 5 if len(words) == 45 else 50
-        return TokenBoundaryReconciliation(
-            split_index=split_index,
-            left_text=" ".join(words[:split_index]),
-            right_text=" ".join(words[split_index:]),
-            score=0.72,
-            margin=0.04,
-            confirmed=False,
-            reason="token_timeline_reconciled:test_pause",
-        )
-
-    monkeypatch.setattr("app.live_service.reconcile_token_boundary", boundary)
     monkeypatch.setattr(
         "app.live_service.references.has_likely_quran_continuation",
         lambda _text: False,

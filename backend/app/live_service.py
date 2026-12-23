@@ -75,10 +75,7 @@ from .semantic_boundaries import (
     looks_incomplete,
     score_boundary,
     starts_new_discourse,
-    reconcile_token_boundary,
     rank_token_boundary_candidates,
-    right_context_continues,
-    right_context_confirms_boundary,
     typical_pause_seconds,
 )
 from .khutbah_formulas import repair_formulas
@@ -103,63 +100,6 @@ class _RetryAudioInterval:
     end_seconds: float
     baseline_text: str
     pcm: bytearray
-
-
-_SEMANTIC_TRAILING_WORDS = {
-    "أن",
-    "إن",
-    "إلى",
-    "ثم",
-    "حتى",
-    "عن",
-    "على",
-    "عند",
-    "في",
-    "قال",
-    "قالت",
-    "كان",
-    "كانت",
-    "كما",
-    "كي",
-    "لأن",
-    "لكن",
-    "ما",
-    "متى",
-    "من",
-    "و",
-    "ولا",
-    "يا",
-}
-_SEMANTIC_TRAILING_PHRASES = (
-    "أخرج الإمام",
-    "أخرج الحافظ",
-    "أخرج الشيخ",
-    "أخبرنا الإمام",
-    "حدثنا الإمام",
-    "رحمه الله",
-    "رضي الله",
-    "قال الإمام",
-    "قال النبي",
-    "قال رسول",
-    "من حديث",
-    "عن أبي",
-    "عن ابن",
-)
-_SEMANTIC_TITLES = {
-    "الإمام",
-    "الحافظ",
-    "الشيخ",
-    "النبي",
-    "الصحابي",
-    "العلامة",
-}
-_NORMALIZED_SEMANTIC_TRAILING_WORDS = {
-    normalize_arabic(value) for value in _SEMANTIC_TRAILING_WORDS
-}
-_NORMALIZED_SEMANTIC_TRAILING_PHRASES = tuple(
-    normalize_arabic(value) for value in _SEMANTIC_TRAILING_PHRASES
-)
-_NORMALIZED_SEMANTIC_TITLES = {normalize_arabic(value) for value in _SEMANTIC_TITLES}
 
 
 def semantic_unit_looks_incomplete(text: str) -> bool:
@@ -582,7 +522,6 @@ class LivePipeline:
         self._semantic_locks: dict[UUID, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._semantic_pending: dict[UUID, UUID] = {}
         self._semantic_candidates: dict[UUID, SemanticBoundaryDecision] = {}
-        self._semantic_best_token_boundary: dict[UUID, TokenBoundaryReconciliation] = {}
         self._semantic_settle_tasks: dict[UUID, asyncio.Task] = {}
         self._semantic_hard_deadline_tasks: dict[UUID, asyncio.Task] = {}
         # Sessions currently waiting for a sentence to continue. This is normal
@@ -647,16 +586,6 @@ class LivePipeline:
         )
         self.semantic_natural_min_tokens = max(
             10, int(os.getenv("SEMANTIC_NATURAL_MIN_TOKENS", "16"))
-        )
-        # Token reconciliation may repair ownership at an acoustic seam, but
-        # it must never visibly repartition most of an already stable passage.
-        # Only a short dependent tail is allowed to move into Live. Exact
-        # completed-Quran splitting remains a separate, canonical operation.
-        self.semantic_reassignment_max_tail_tokens = max(
-            2, int(os.getenv("SEMANTIC_REASSIGNMENT_MAX_TAIL_TOKENS", "6"))
-        )
-        self.semantic_reassignment_min_left_tokens = max(
-            6, int(os.getenv("SEMANTIC_REASSIGNMENT_MIN_LEFT_TOKENS", "8"))
         )
         # Acoustic pauses create chunks; this fixed, cancellable grace joins
         # adjacent chunks into a thought. It replaces cadence-derived delays,
@@ -2129,7 +2058,6 @@ class LivePipeline:
         )
         self._retire_token_timeline(session_id, boundary_seconds)
         self._semantic_candidates.pop(session_id, None)
-        self._semantic_best_token_boundary.pop(session_id, None)
         self._cancel_semantic_settle(session_id)
         self._cancel_semantic_hard_deadline(session_id)
         payload = {
@@ -2717,7 +2645,6 @@ class LivePipeline:
         if not tasks:
             self._stable_token_ledgers.pop(session_id, None)
             self._pause_candidates.pop(session_id, None)
-            self._semantic_best_token_boundary.pop(session_id, None)
             self._edge_tail_pending.discard(session_id)
             self._acoustic_handoff_pending.discard(session_id)
             return
@@ -2750,7 +2677,6 @@ class LivePipeline:
         if hold_wakeup is not None:
             hold_wakeup.cancel()
         self._pause_candidates.pop(session_id, None)
-        self._semantic_best_token_boundary.pop(session_id, None)
         self._edge_tail_pending.discard(session_id)
         self._acoustic_handoff_pending.discard(session_id)
         # No model task is allowed to outlive the ending transition.
@@ -2811,7 +2737,6 @@ class LivePipeline:
         self.release_stream_audio(session_id)
         self._semantic_pending.pop(session_id, None)
         self._semantic_candidates.pop(session_id, None)
-        self._semantic_best_token_boundary.pop(session_id, None)
         self._semantic_wait_degraded.discard(session_id)
         self._pause_profiles.pop(session_id, None)
         self._pause_candidates.pop(session_id, None)
@@ -2964,7 +2889,6 @@ class LivePipeline:
         self._semantic_pending.pop(session_id, None)
         self._edge_tail_pending.discard(session_id)
         self._semantic_candidates.pop(session_id, None)
-        self._semantic_best_token_boundary.pop(session_id, None)
         current = self.store.segment(segment_id)
         if current.stage != "assembling":
             return current
@@ -3157,173 +3081,6 @@ class LivePipeline:
             revision=continuation.revision,
         )
         return completed, continuation
-
-    def _split_reconciled_locked(
-        self,
-        session_id: UUID,
-        segment_id: UUID,
-        reconciliation: TokenBoundaryReconciliation,
-        *,
-        boundary_seconds: float | None,
-        utterance_id: str | None,
-    ) -> tuple[LiveSegment, LiveSegment] | None:
-        """Split an assembling unit at a semantic token position."""
-
-        current = self.store.segment(segment_id)
-        if current.stage != "assembling" or not reconciliation.confirmed:
-            return None
-        prefix = reconciliation.left_text.strip()
-        suffix = reconciliation.right_text.strip()
-        if not prefix or not suffix:
-            return None
-        total_tokens = max(1, len(boundary_tokens(current.arabic_text)))
-        prefix_tokens = max(1, len(boundary_tokens(prefix)))
-        ratio = max(0.05, min(0.95, prefix_tokens / total_tokens))
-        original_end = current.end_seconds
-        if (
-            boundary_seconds is None
-            or boundary_seconds <= current.start_seconds
-            or boundary_seconds >= original_end
-        ):
-            boundary_seconds = current.start_seconds + (
-                (original_end - current.start_seconds) * ratio
-            )
-        else:
-            ratio = max(
-                0.05,
-                min(
-                    0.95,
-                    (boundary_seconds - current.start_seconds)
-                    / max(0.001, original_end - current.start_seconds),
-                ),
-            )
-
-        retained_audio = self._semantic_audio.pop(current.id, None)
-        suffix_audio: bytearray | None = None
-        if retained_audio and len(retained_audio) >= 4:
-            bridge = int(0.35 * 16_000 * 2)
-            cut = max(2, min(len(retained_audio) - 2, int(len(retained_audio) * ratio)))
-            cut -= cut % 2
-            prefix_audio = bytearray(
-                retained_audio[: min(len(retained_audio), cut + bridge)]
-            )
-            suffix_audio = bytearray(retained_audio[max(0, cut - bridge) :])
-            self._erase_audio(retained_audio)
-            if prefix_audio:
-                self._semantic_audio[current.id] = prefix_audio
-        elif retained_audio:
-            self._erase_audio(retained_audio)
-
-        current = self.store.update_segment(
-            current.id,
-            arabic_text=prefix,
-            end_seconds=boundary_seconds,
-        )
-        scored = score_boundary(prefix)
-        boundary = SemanticBoundaryDecision(
-            score=reconciliation.score,
-            reason=reconciliation.reason,
-            kind=(
-                "soft" if reconciliation.reason.startswith("long_unit_") else "natural"
-            ),
-            incomplete=scored.incomplete,
-            token_count=scored.token_count,
-            continuation_likely=False,
-        )
-        completed = self._finalize_semantic_locked(session_id, current.id, boundary)
-        session = self.store.session(session_id)
-        continuation = LiveSegment(
-            session_id=session_id,
-            arabic_text=suffix,
-            stage="assembling",
-            asr_provider=current.asr_provider,
-            asr_uncertainty_reasons=current.asr_uncertainty_reasons,
-            review_reasons=current.review_reasons,
-            verification_status=(
-                "pending" if session.asr_engine == "adaptive" else "confirmed"
-            ),
-            confidence=current.confidence,
-            start_seconds=boundary_seconds,
-            end_seconds=original_end,
-            stage_timings_ms={
-                **{
-                    key: value
-                    for key, value in current.stage_timings_ms.items()
-                    if key.startswith("asr_")
-                },
-                "semantic_reassigned_tokens": len(boundary_tokens(suffix)),
-            },
-        )
-        self.store.create_segment(continuation)
-        if suffix_audio:
-            self._semantic_audio[continuation.id] = suffix_audio
-        self._semantic_pending[session_id] = continuation.id
-        continuation_decision = score_boundary(
-            suffix,
-            continuing_sacred_text=references.has_likely_quran_continuation(suffix),
-        )
-        self._semantic_candidates[session_id] = continuation_decision
-        self._ensure_semantic_hard_deadline(session_id, continuation.id)
-        self._schedule_semantic_settle(
-            session_id,
-            continuation.id,
-            continuation_decision,
-        )
-        self.broker.publish(
-            session_id,
-            "asr.final",
-            {
-                "segment": continuation.model_dump(mode="json"),
-                "semantic_pending": True,
-                "utterance_id": utterance_id,
-                "token_timeline_reconciled": True,
-                "display_stable_text": continuation.arabic_text,
-                "edge_tail_pending": False,
-            },
-            segment_id=continuation.id,
-            revision=continuation.revision,
-        )
-        return completed, continuation
-
-    def _reconciliation_keeps_completed_body(
-        self,
-        reconciliation: TokenBoundaryReconciliation,
-        total_tokens: int,
-        *,
-        safeguard: bool = False,
-        acoustic_seam: int | None = None,
-    ) -> bool:
-        """Allow ownership repair only when a small tail moves forward.
-
-        The token scorer searches a wide window because the correct seam can
-        precede an acoustic final. That search must not become permission to
-        erase most of the stable text the reviewer has already read. Short or
-        balanced utterances simply remain together when no near-tail boundary
-        exists; later context can supply a safer split.
-        """
-
-        if total_tokens <= 0:
-            return False
-        left_count = reconciliation.split_index
-        right_count = total_tokens - left_count
-        if left_count < self.semantic_reassignment_min_left_tokens:
-            return False
-        if (
-            acoustic_seam is not None
-            and reconciliation.split_index == acoustic_seam
-            and starts_new_discourse(reconciliation.right_text)
-        ):
-            # This is not backward reassignment: the previous acoustic body is
-            # kept intact and a newly decoded explicit discourse opening stays
-            # live. It is safe as long as the new side is not most of the text.
-            return 0 < right_count <= left_count
-        tail_limit = self.semantic_reassignment_max_tail_tokens + (
-            2 if safeguard else 0
-        )
-        # Even for short units, moving two fifths of what was visible is not a
-        # tail repair. This also prevents three-word review tabs.
-        proportional_limit = max(2, int(total_tokens * 0.40))
-        return 0 < right_count <= min(tail_limit, proportional_limit)
 
     def _cancel_semantic_settle(self, session_id: UUID) -> None:
         task = self._semantic_settle_tasks.pop(session_id, None)

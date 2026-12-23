@@ -289,47 +289,6 @@ def right_context_continues(text: str) -> bool:
     )
 
 
-def right_context_confirms_boundary(
-    left: str,
-    right: str,
-    decision: "SemanticBoundaryDecision",
-    *,
-    continuing_sacred_text: bool = False,
-    completed_sacred_text: bool = False,
-) -> bool:
-    """Use stable words after a pause to confirm a semantic boundary.
-
-    This is deliberately asymmetric: continuation evidence wins easily,
-    while a generic split needs an independent left clause, three stable
-    right-side words, and a pause substantially longer than the speaker's
-    median. It therefore resolves a boundary early without turning ordinary
-    khutbah breaths into sentence breaks.
-    """
-
-    right_tokens = boundary_tokens(right)
-    if not right_tokens or decision.incomplete or decision.continuation_likely:
-        return False
-    if continuing_sacred_text or likely_continuation(left):
-        return False
-    if right_context_continues(right):
-        return False
-    if starts_new_discourse(right):
-        return len(right_tokens) >= 2
-    if completed_sacred_text or "completed_quran_verse" in decision.reason:
-        return len(right_tokens) >= 2
-    if "terminal_punctuation" in decision.reason:
-        return len(right_tokens) >= 2
-
-    pause = decision.pause_seconds or 0.0
-    typical = decision.typical_pause_seconds or 0.5
-    return bool(
-        decision.score >= 0.74
-        and decision.token_count >= 5
-        and len(right_tokens) >= 3
-        and pause >= max(0.85, typical * 1.35)
-    )
-
-
 def likely_continuation(text: str) -> bool:
     normalized = normalize_boundary_arabic(text)
     return any(pattern.search(normalized) for pattern in _LIKELY_CONTINUATION_PATTERNS)
@@ -505,28 +464,6 @@ def rank_token_boundary_candidates(
             )
         )
     return results
-
-
-def reconcile_token_boundary(
-    combined_text: str,
-    *,
-    acoustic_seam: int,
-    pause_candidates: dict[int, float] | None = None,
-    window_tokens: int = 24,
-    min_right_tokens: int = 3,
-    typical_pause: float = 0.5,
-) -> TokenBoundaryReconciliation | None:
-    """Return the strongest boundary for compatibility callers."""
-
-    ranked = rank_token_boundary_candidates(
-        combined_text,
-        acoustic_seam=acoustic_seam,
-        pause_candidates=pause_candidates,
-        window_tokens=window_tokens,
-        min_right_tokens=min_right_tokens,
-        typical_pause=typical_pause,
-    )
-    return ranked[0] if ranked else None
 
 
 def score_boundary(
