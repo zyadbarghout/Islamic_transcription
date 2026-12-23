@@ -18,6 +18,7 @@ def test_captions_split_into_sentences_for_clip_based_engines():
     assert sentences("Praise be to Allah. O servants of Allah, fear Allah!  Amen") == [
         "Praise be to Allah.", "O servants of Allah, fear Allah!", "Amen"]
     assert sentences("  ") == []
+    assert sentences("Er kam am 3. Januar. Dann ging er.") == ["Er kam am 3. Januar.", "Dann ging er."]
 
 
 def test_pcm_is_clipped_little_endian_int16():

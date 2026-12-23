@@ -52,7 +52,8 @@ def neutral_reference() -> Path | None:
     path = Path(configured) if configured else NEUTRAL_REFERENCE
     return path if path.is_file() else None
 LANGUAGES = {"en": "english", "de": "german"}
-SENTENCE_END = re.compile(r"(?<=[.!?;:])\s+")
+# Not after a number: "am 3. Januar" is one sentence in German.
+SENTENCE_END = re.compile(r"(?<=[.!?;:])(?<!\d\.)\s+")
 
 
 # The voice's measured speaking rate (words per second, phase 0) and the codec

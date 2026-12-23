@@ -32,6 +32,8 @@ from uuid import UUID
 import lameenc
 import numpy as np
 
+from .spoken_text import spoken_text
+
 if TYPE_CHECKING:
     from .live_models import LiveSession
 
@@ -351,7 +353,7 @@ class SpeechScheduler:
     def offer(self, output: dict) -> bool:
         if output.get("locale") != self.locale or output.get("status") not in SPOKEN_STATUSES:
             return False
-        text = " ".join(str(output.get("text") or "").split())
+        text = spoken_text(str(output.get("text") or ""), self.locale)
         segment_id = str(output["segment_id"])
         revision = int(output.get("revision") or 1)
         if not text or segment_id in self._spoken:
