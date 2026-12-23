@@ -1,5 +1,7 @@
 # Latency, Citation, and Arabic Model Report — 2026-07-27
 
+> Historical v1 report. The API and pages it describes have since been removed.
+
 ## Outcome
 
 This pass adds measurable stage timing, prepares the selected ASR engine before
@@ -299,9 +301,11 @@ Install the updated runtime, accept Cohere model access, and configure cloud
 keys without putting them in source control:
 
 ```bash
-.venv/bin/pip install -r backend/requirements-dev.txt
+uv sync --group legacy
 .venv/bin/hf auth login
 ```
+
+The Cohere run also needs `transformers>=5.4`, in an environment of its own.
 
 Set `SPEECHMATICS_API_KEY` and `DEEPL_API_KEY` only in `.env`, then fetch the
 existing benchmark media:
@@ -331,8 +335,7 @@ PYTHONPATH=backend python scripts/run_benchmarks.py \
 ```
 
 Compare normalized WER, CER, ASR latency, and real-time factor. Then perform one
-live microphone session per provider and save `GET /api/performance` after at
-least 20 representative fragments. The production choice should be based on
+live microphone session per provider with at least 20 representative fragments. The production choice should be based on
 p50/p95 total latency and reviewed Quran/Hadith accuracy, not average ASR time
 alone.
 

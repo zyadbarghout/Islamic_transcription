@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 
 [[package]]
@@ -553,20 +553,24 @@ dependencies = [
     { name = "pydantic" },
     { name = "python-dotenv" },
     { name = "python-multipart" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "rapidfuzz" },
+    { name = "sacrebleu" },
     { name = "uvicorn", extra = ["standard"] },
     { name = "websockets" },
     { name = "yt-dlp", extra = ["default"] },
 ]
 
 [package.dev-dependencies]
+cpu = [
+    { name = "faster-whisper" },
+]
 data = [
     { name = "pyarrow" },
 ]
 dev = [
     { name = "jiwer" },
     { name = "pytest" },
-    { name = "sacrebleu" },
 ]
 legacy = [
     { name = "argostranslate" },
@@ -586,18 +590,20 @@ requires-dist = [
     { name = "pydantic", specifier = "==2.11.4" },
     { name = "python-dotenv", specifier = "==1.2.2" },
     { name = "python-multipart", specifier = "==0.0.20" },
+    { name = "pywin32", marker = "sys_platform == 'win32'", specifier = "==312" },
     { name = "rapidfuzz", specifier = "==3.14.5" },
+    { name = "sacrebleu", specifier = "==2.6.0" },
     { name = "uvicorn", extras = ["standard"], specifier = "==0.34.2" },
     { name = "websockets", specifier = "==16.1.1" },
     { name = "yt-dlp", extras = ["default"], specifier = "==2026.8.19" },
 ]
 
 [package.metadata.requires-dev]
+cpu = [{ name = "faster-whisper", specifier = "==1.2.1" }]
 data = [{ name = "pyarrow", specifier = "==25.0.0" }]
 dev = [
     { name = "jiwer", specifier = "==4.0.0" },
     { name = "pytest", specifier = "==8.3.5" },
-    { name = "sacrebleu", specifier = "==2.6.0" },
 ]
 legacy = [
     { name = "argostranslate", specifier = "==1.11.0" },
