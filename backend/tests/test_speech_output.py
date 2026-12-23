@@ -22,8 +22,8 @@ from app.speech_output import (
     SpeechOutputs,
     SpeechScheduler,
     mp3_frames,
+    FasterSpeech,
     tempo_for_backlog,
-    time_stretch,
 )
 
 
@@ -230,15 +230,19 @@ def test_withdrawn_caption_is_not_spoken():
 
 def test_tempo_rises_with_backlog_up_to_the_cap():
     assert tempo_for_backlog(0) == 1.0
-    assert tempo_for_backlog(4.0) == 1.0
-    assert tempo_for_backlog(17.0) == 1.5
-    assert tempo_for_backlog(30.0) == 2.0
+    assert tempo_for_backlog(1.0) == 1.0
+    assert tempo_for_backlog(10.5) == 1.5
+    assert tempo_for_backlog(20.0) == 2.0
     assert tempo_for_backlog(60.0) == 2.0  # never faster than double speed
 
 
-def test_time_stretch_shortens_speech_without_cutting_its_end():
-    pcm = tone(2.0)
-    stretched = time_stretch(pcm, 1.25)
+def test_speech_is_sped_up_while_it_streams_without_cutting_its_end():
+    silence = bytes(24_000)  # half a second
+    faster = FasterSpeech(1.25)
+    pcm = silence + tone(2.0) + silence
+    parts = [faster.feed(pcm[i : i + 9_601]) for i in range(0, len(pcm), 9_601)]  # odd: chunks may split a sample
+    assert any(parts[:6])  # sound comes out before the clip is complete
+    stretched = b"".join([*parts, faster.finish()])
     seconds = len(stretched) / speech_output.BYTES_PER_SECOND
     assert 1.55 <= seconds <= 1.75
     tail = np.frombuffer(stretched, dtype="<i2")[-int(0.2 * 24_000) : -int(0.1 * 24_000)]

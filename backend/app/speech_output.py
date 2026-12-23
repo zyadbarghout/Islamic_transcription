@@ -46,11 +46,13 @@ TICK_SECONDS = TICK_SAMPLES / SAMPLE_RATE
 LIVE_EDGE_SECONDS = 1.0
 LISTENER_QUEUE_CHUNKS = 64  # about 3 s of audio per phone
 
-# Catching up: from 4 s behind, speech speeds up gradually to at most 2x (still
-# understandable) at 30 s behind. Beyond SKIP_TO_LIVE_SECONDS even 2x cannot
-# catch up, so the queued speech is dropped and the newest caption is spoken.
-STRETCH_BACKLOG_SECONDS = 4.0
-FULL_TEMPO_BACKLOG_SECONDS = 30.0
+# Catching up: German needs about as long as the Arabic it follows, so speech
+# that starts late stays late. From 1 s behind it speeds up a little (1.2x at
+# 5 s), to at most 2x (still understandable) at 20 s behind. Beyond
+# SKIP_TO_LIVE_SECONDS even 2x cannot catch up, so the queued speech is dropped
+# and the newest caption is spoken.
+STRETCH_BACKLOG_SECONDS = 1.0
+FULL_TEMPO_BACKLOG_SECONDS = 20.0
 MAX_TEMPO = 2.0
 SKIP_TO_LIVE_SECONDS = 45.0
 # Synthesize the next caption only when less than this much audio is queued,
@@ -100,32 +102,41 @@ def tempo_for_backlog(backlog_seconds: float) -> float:
     return round(min(MAX_TEMPO, 1.0 + (MAX_TEMPO - 1.0) * share), 3)
 
 
-def trim_silence(pcm: bytes, threshold: int = 200, margin_seconds: float = 0.06) -> bytes:
-    """Drop near-silent audio before the first and after the last sound."""
-    samples = np.frombuffer(pcm[: len(pcm) - len(pcm) % 2], dtype="<i2")
-    loud = np.flatnonzero(np.abs(samples.astype(np.int32)) > threshold)
-    if loud.size == 0:
-        return b""
-    margin = int(margin_seconds * SAMPLE_RATE)
-    start = max(0, int(loud[0]) - margin)
-    end = min(samples.size, int(loud[-1]) + margin + 1)
-    return samples[start:end].tobytes()
+class FasterSpeech:
+    """Speeds up one cue while it is still being generated, at the same pitch
+    (WSOLA), and drops the silence before its first and after its last sound."""
 
+    THRESHOLD = 200
+    MARGIN_BYTES = int(0.06 * SAMPLE_RATE) * 2
 
-def time_stretch(pcm: bytes, tempo: float) -> bytes:
-    """Speak faster without raising the pitch (WSOLA)."""
-    if tempo <= 1.0 or len(pcm) < 4:
-        return pcm
-    from audiotsm import wsola
-    from audiotsm.io.array import ArrayReader, ArrayWriter
+    def __init__(self, tempo: float) -> None:
+        from audiotsm import wsola
 
-    samples = np.frombuffer(pcm[: len(pcm) - len(pcm) % 2], dtype="<i2").astype(np.float32) / 32768
-    # WSOLA drops the last partial analysis frame; pad so no word is cut.
-    padded = np.concatenate([samples, np.zeros(2048, dtype=np.float32)])
-    writer = ArrayWriter(channels=1)
-    wsola(channels=1, speed=tempo).run(ArrayReader(padded.reshape(1, -1)), writer)
-    stretched = np.clip(writer.data[0], -1.0, 1.0)
-    return (stretched * 32767).astype("<i2").tobytes()
+        self._wsola = wsola(channels=1, speed=tempo)
+        self._held = b""  # quiet audio, kept back until more speech follows it
+        self._started = False
+
+    def feed(self, chunk: bytes) -> bytes:
+        self._held += chunk
+        samples = np.frombuffer(self._held[: len(self._held) // 2 * 2], dtype="<i2")
+        loud = np.flatnonzero(np.abs(samples.astype(np.int32)) > self.THRESHOLD)
+        if loud.size == 0:
+            return b""
+        start = 0 if self._started else max(0, int(loud[0]) * 2 - self.MARGIN_BYTES)
+        end = min(samples.size * 2, (int(loud[-1]) + 1) * 2 + self.MARGIN_BYTES)
+        ready, self._held, self._started = self._held[start:end], self._held[end:], True
+        return self._stretch(np.frombuffer(ready, dtype="<i2"))
+
+    def finish(self) -> bytes:
+        # WSOLA drops the last partial analysis frame; pad so no word is cut.
+        return self._stretch(np.zeros(2048, dtype="<i2"), flush=True) if self._started else b""
+
+    def _stretch(self, samples: np.ndarray, flush: bool = False) -> bytes:
+        from audiotsm.io.array import ArrayReader, ArrayWriter
+
+        writer = ArrayWriter(channels=1)
+        self._wsola.run(ArrayReader(samples.astype(np.float32).reshape(1, -1) / 32768), writer, flush=flush)
+        return (np.clip(writer.data[0], -1.0, 1.0) * 32767).astype("<i2").tobytes()
 
 
 _MP3_BITRATES = {
@@ -447,8 +458,8 @@ class SpeechScheduler:
                 continue
             if self.ready is not None and not self.ready.is_set():
                 await self.ready.wait()  # the voice is set before the first word
-            # When behind, a cue is synthesized whole before it is sped up:
-            # start it early enough that listeners never wait in silence.
+            # An engine may return whole clips. When behind, start the next one
+            # early enough that listeners never wait in silence.
             while self.cues and self.broadcaster.queued_seconds() > (
                 max(LEAD_SECONDS, estimate_speech_seconds(self.cues[0].text) * self.realtime_factor + 1.0)
                 if self.behind_seconds() > STRETCH_BACKLOG_SECONDS
@@ -485,44 +496,28 @@ class SpeechScheduler:
             budget = int(max_cue_seconds(cue.text, self.locale) * BYTES_PER_SECOND)
             try:
                 stream = self.tts.speak(cue.text, self.locale, self.voice_id, 1.0)
-                if self.tempo <= 1.0:
-                    if self.broadcaster.queued_seconds() > 0:
-                        self.broadcaster.enqueue(bytes(int(CUE_GAP_SECONDS * SAMPLE_RATE) * 2))
-                    async for chunk in stream:
-                        if first_audio is None:
-                            first_audio = time.monotonic()
-                            self.on_cue(
-                                cue.segment_id,
-                                self.broadcaster.queued_seconds(),
-                                estimate_speech_seconds(cue.text),
-                            )
-                        chunk = chunk[: max(0, budget)]
-                        budget -= len(chunk)
-                        synthesized += len(chunk)
-                        self.broadcaster.enqueue(chunk)
-                        if budget <= 0:
-                            self.overlong_cues += 1
-                            break
-                else:
-                    # Already behind: synthesize the whole cue, trim its edges
-                    # and stretch it while the queued audio plays.
-                    pcm = bytearray()
-                    async for chunk in stream:
-                        pcm.extend(chunk[: max(0, budget - len(pcm))])
-                        if len(pcm) >= budget:
-                            self.overlong_cues += 1
-                            break
-                    first_audio = time.monotonic()
-                    synthesized = len(pcm)
-                    stretched = await asyncio.to_thread(
-                        time_stretch, trim_silence(bytes(pcm)), self.tempo
-                    )
-                    self.on_cue(
-                        cue.segment_id,
-                        self.broadcaster.queued_seconds(),
-                        len(stretched) / BYTES_PER_SECOND,
-                    )
-                    self.broadcaster.enqueue(stretched)
+                faster = FasterSpeech(self.tempo) if self.tempo > 1.0 else None
+                if faster is None and self.broadcaster.queued_seconds() > 0:
+                    self.broadcaster.enqueue(bytes(int(CUE_GAP_SECONDS * SAMPLE_RATE) * 2))
+                async for chunk in stream:
+                    if first_audio is None:
+                        first_audio = time.monotonic()
+                        self.on_cue(
+                            cue.segment_id,
+                            self.broadcaster.queued_seconds(),
+                            estimate_speech_seconds(cue.text) / self.tempo,
+                        )
+                    chunk = chunk[: max(0, budget)]
+                    budget -= len(chunk)
+                    synthesized += len(chunk)
+                    if faster is not None:
+                        chunk = await asyncio.to_thread(faster.feed, chunk)
+                    self.broadcaster.enqueue(chunk)
+                    if budget <= 0:
+                        self.overlong_cues += 1
+                        break
+                if faster is not None:
+                    self.broadcaster.enqueue(await asyncio.to_thread(faster.finish))
                 # A cue cut at its budget leaves the request open; end it so
                 # the sidecar stops generating.
                 close = getattr(stream, "aclose", None)
