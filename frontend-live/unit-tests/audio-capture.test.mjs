@@ -6,6 +6,7 @@ import { stripTypeScriptTypes } from 'node:module';
 
 function harness() {
   const sockets = [], worklets = [], timers = [];
+  const intervals = new Set(), listeners = new Map();
   class Socket {
     static OPEN = 1;
     readyState = 1;
@@ -47,11 +48,20 @@ function harness() {
     exports: {}, URL, URLSearchParams, ArrayBuffer, Uint8Array, DataView, performance, crypto: { randomUUID: () => 'capture' },
     WebSocket: Socket, AudioContext: Context,
     AudioWorkletNode: class extends Node { constructor() { super(); worklets.push(this); } },
-    window: { isSecureContext: true, location: { href: 'http://localhost/' }, setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {} },
+    document: {
+      addEventListener(name, fn) { listeners.set(name, fn); },
+      removeEventListener(name, fn) { if (listeners.get(name) === fn) listeners.delete(name); },
+    },
+    window: {
+      isSecureContext: true, location: { href: 'http://localhost/' },
+      setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {},
+      setInterval(fn) { intervals.add(fn); return fn; },
+      clearInterval(fn) { intervals.delete(fn); },
+    },
     navigator: { mediaDevices: { getUserMedia: async () => ({ getAudioTracks: () => [{}], getTracks: () => [{ stop() {} }] }) } },
   };
   vm.runInNewContext(compiled, sandbox);
-  return { ...sandbox.exports, sockets, worklets, timers };
+  return { ...sandbox.exports, sockets, worklets, timers, intervals, listeners };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -66,7 +76,11 @@ test('fresh capture continues the retained server sequence and sample clock', as
   assert.equal(packet.getUint32(0, true), 121);
   assert.equal(packet.getFloat64(4, true), 12100);
   assert.equal(packet.getUint8(12), 4);
+  assert.ok(h.listeners.has('visibilitychange'));
+  assert.ok(h.intervals.size > 0);
   await capture.stop();
+  assert.equal(h.listeners.size, 0);
+  assert.equal(h.intervals.size, 0);
   assert.ok(h.sockets[0].sent.some(value => value instanceof ArrayBuffer && (new DataView(value).getUint8(12) & 1)));
 });
 

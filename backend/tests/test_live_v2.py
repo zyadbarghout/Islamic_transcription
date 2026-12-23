@@ -6,6 +6,7 @@ import time
 from array import array
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 from zipfile import ZipFile
@@ -3224,7 +3225,8 @@ def test_hybrid_asr_suppresses_optional_whisper_comparison_timeout(tmp_path):
             final_client=CohereClient(),
         )
         speech.final_comparison_grace_seconds = 0.02
-        speech.final_deadline_seconds = 0.1
+        # Far above the grace, so a slow computer cannot blur which one ended it.
+        speech.final_deadline_seconds = 10.0
         started = asyncio.get_running_loop().time()
         hypothesis, failures = await speech._hybrid_final(b"\0\0", None)
         return hypothesis, failures, asyncio.get_running_loop().time() - started
@@ -3236,7 +3238,7 @@ def test_hybrid_asr_suppresses_optional_whisper_comparison_timeout(tmp_path):
     assert hypothesis is not None
     assert hypothesis.provider == "cohere:test"
     assert failures == []
-    assert elapsed < 0.08
+    assert elapsed < 5.0
 
 
 def test_speechmatics_finalizer_gets_the_full_final_deadline(tmp_path):
@@ -4228,6 +4230,7 @@ def test_partial_hadith_excerpt_stays_with_the_spoken_clause():
     assert "diesseitigen Lebens" not in german_excerpt
 
 
+@pytest.mark.usefixtures("hadith_corpus")
 def test_embedded_hadeethenc_quote_excludes_trailing_ameen_and_quran_false_match():
     text = (
         "ومع اللقاء الأربعين أحييكم بتحية الإسلام السلام عليكم ورحمة الله "
@@ -4253,6 +4256,7 @@ def test_embedded_hadeethenc_quote_excludes_trailing_ameen_and_quran_false_match
     )
 
 
+@pytest.mark.usefixtures("hadith_corpus")
 def test_short_triggered_hadith_with_one_asr_error_keeps_reviewed_candidate():
     text = "قال النبي صلى الله عليه وسلم إنما العمال بالنيات"
     reviewed = [
@@ -4267,6 +4271,7 @@ def test_short_triggered_hadith_with_one_asr_error_keeps_reviewed_candidate():
     assert all(item.detected_text == "إنما العمال بالنيات" for item in reviewed)
 
 
+@pytest.mark.usefixtures("hadith_corpus")
 def test_hadeethenc_quote_excludes_invented_amin_and_exposes_source():
     text = "طُبُتُمْ وَطَابَ مَمْشَاكُمْ وَتَبَوَّأْتُمْ " "مِنَ الْجَنَّةِ مَنْزِلَ آمِنٍ"
     match = next(
@@ -5853,7 +5858,7 @@ def test_auto_publish_grace_period_can_be_held_for_review(
         FakeTranslations(),
         FakeRelay(),
     )
-    store.set_auto_publish_delay(session.id, 0.08)
+    store.set_auto_publish_delay(session.id, 0.5)
     monkeypatch.setattr(
         "app.live_service.references.detect_local",
         lambda text, confidence: [],
@@ -5882,7 +5887,7 @@ def test_auto_publish_grace_period_can_be_held_for_review(
         assert held.stage == "review_required"
         assert held.auto_publish_at is None
         assert held.review_reasons == ["moderator_hold"]
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(0.6)
         return held.id
 
     segment_id = asyncio.run(exercise())
@@ -6159,7 +6164,7 @@ def test_auto_publish_grace_period_expires_in_speech_order(
         FakeTranslations(),
         FakeRelay(),
     )
-    store.set_auto_publish_delay(session.id, 0.04)
+    store.set_auto_publish_delay(session.id, 0.5)
     monkeypatch.setattr(
         "app.live_service.references.detect_local",
         lambda text, confidence: [],
@@ -6187,7 +6192,7 @@ def test_auto_publish_grace_period_expires_in_speech_order(
         await asyncio.gather(*list(pipeline._enrichment_tasks))
         assert store.segment(first.id).stage == "auto_pending"
         assert store.segment(second.id).stage == "auto_pending"
-        await asyncio.sleep(0.08)
+        await asyncio.wait_for(asyncio.gather(*pipeline._auto_publish_tasks.values()), 3)
         return first, second
 
     first, second = asyncio.run(exercise())
@@ -7490,6 +7495,7 @@ def test_generic_dhikr_has_no_arbitrary_hadith_citation():
     assert not [item for item in found if item.kind == "hadith"]
 
 
+@pytest.mark.usefixtures("hadith_corpus")
 def test_hadith_variants_resolve_to_one_reviewed_numbered_cluster():
     text = "تعاهدوا القرآن فوالذي نفسي بيده لهو أشد تفصيا " "من الإبل في عقلها"
     candidates = references.detect_local(text, 0.97)
@@ -7532,29 +7538,30 @@ def test_audio_reconnect_deduplicates_and_reorders_without_gap(tmp_path):
     ]
 
 
+def write_open_hadith_corpus(root: Path, **texts: str) -> None:
+    for index, folder in enumerate(
+        (
+            "Maliks_Muwataa", "Musnad_Ahmad_Ibn-Hanbal", "Sahih_Al-Bukhari",
+            "Sahih_Muslim", "Sunan_Abu-Dawud", "Sunan_Al-Darimi", "Sunan_Al-Nasai",
+            "Sunan_Al-Tirmidhi", "Sunan_Ibn-Maja",
+        ),
+        start=1,
+    ):
+        directory = root / folder
+        directory.mkdir(parents=True)
+        text = texts.get(folder.rpartition("-")[2], "إِنَّمَا الْأَعْمَالُ بِالنِّيَّاتِ")
+        (directory / f"{folder}_mushakkala.utf8.csv").write_text(
+            f'"{index}","{text}"\n',
+            encoding="utf-8",
+        )
+
+
 def test_open_hadith_import_requires_all_nine_collections(tmp_path):
     store = LocalReferenceStore(
         tmp_path / "references.sqlite",
         normalize_arabic,
     )
-    folders = {
-        "Maliks_Muwataa": "Muwatta Malik",
-        "Musnad_Ahmad_Ibn-Hanbal": "Musnad Ahmad",
-        "Sahih_Al-Bukhari": "Sahih al-Bukhari",
-        "Sahih_Muslim": "Sahih Muslim",
-        "Sunan_Abu-Dawud": "Sunan Abi Dawud",
-        "Sunan_Al-Darimi": "Sunan al-Darimi",
-        "Sunan_Al-Nasai": "Sunan an-Nasa'i",
-        "Sunan_Al-Tirmidhi": "Jami' al-Tirmidhi",
-        "Sunan_Ibn-Maja": "Sunan Ibn Majah",
-    }
-    for index, folder in enumerate(folders, start=1):
-        directory = tmp_path / "corpus" / folder
-        directory.mkdir(parents=True)
-        (directory / f"{folder}_mushakkala.utf8.csv").write_text(
-            f'"{index}","إِنَّمَا الْأَعْمَالُ بِالنِّيَّاتِ"\n',
-            encoding="utf-8",
-        )
+    write_open_hadith_corpus(tmp_path / "corpus")
 
     imported = store.import_open_hadith_data(
         tmp_path / "corpus",
@@ -8431,7 +8438,20 @@ def test_asr_selector_uses_total_sacred_coverage_across_multiple_ayat():
     assert "cohere_matches_sacred_source" in decision.reason
 
 
-def test_internal_hadith_gap_recovery_requires_decoder_gap_evidence():
+def test_internal_hadith_gap_recovery_requires_decoder_gap_evidence(tmp_path, monkeypatch):
+    # Its own corpus: which collections a computer has installed must not decide
+    # the result (only Open Hadith Data and reviewed rows may repair speech).
+    store = LocalReferenceStore(tmp_path / "references.sqlite", normalize_arabic)
+    write_open_hadith_corpus(
+        tmp_path / "corpus",
+        Nasai=(
+            "إن أصدق الحديث كتاب الله وأحسن الهدي هدي محمد وشر الأمور محدثاتها "
+            "وكل محدثة بدعة وكل بدعة ضلالة وكل ضلالة في النار"
+        ),
+    )
+    store.import_open_hadith_data(tmp_path / "corpus", corpus_version="test-revision")
+    store.ensure_hadith_fast_index()
+    monkeypatch.setattr(references, "local_store", store)
     text = (
         "أما بعد فإن أصدق الحديث كتاب الله وخير الهدي هدي محمد صلى الله "
         "عليه وسلم وشر الأمور محدثاتها وكل محدثة بدعة وكل ضلالة في النار"
@@ -9639,14 +9659,16 @@ def test_pointing_at_a_held_caption_keeps_the_feed_waiting_for_the_reviewer(tmp_
         await asyncio.gather(*list(pipeline._enrichment_tasks))
         await pipeline.update_publication_delay(session.id, 0)
         await pipeline.pause_countdown(held.id)
-        pipeline.review_hold_max_seconds = 0.2
-        await asyncio.sleep(0.4)
+        # Longer than the steps above can take on a slow computer: the hold
+        # counts from when the caption was ready.
+        pipeline.review_hold_max_seconds = 1.0
+        await asyncio.sleep(1.2)
         await pipeline._flush_publication_queue(session.id)
         assert store.segment(later.id).published is False  # reviewer is looking
         await pipeline.resume_countdown(held.id)
         # The time spent looking does not count against the hold.
         assert store.segment(later.id).published is False
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(1.2)
         await pipeline._flush_publication_queue(session.id)
         assert store.segment(later.id).published is True
         pipeline.clear_session_transient(session.id)

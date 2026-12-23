@@ -78,6 +78,7 @@ def test_recall_first_detection_finds_short_quotes_from_long_verses(text, refere
     assert reference in found
 
 
+@pytest.mark.usefixtures("hadith_corpus")
 def test_recall_first_detection_finds_long_hadith_excerpt_without_source_marker():
     text = (
         "وقال له اقرأ فقال عليه الصلاة والسلام ما أنا بقارئ فأخذه فغطه حتى بلغ منه الجهد "
