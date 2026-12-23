@@ -7195,6 +7195,8 @@ class LivePipeline:
                     and reason not in canonical_reasons
                 ]
 
+            # End, or a new review delay, can arrive while the translation runs.
+            session = self.store.session(session.id)
             if session.review_policy == "fast_safe_auto":
                 # Nobody reviews in the default mode: a translation that failed
                 # its check (even after another engine) is published, marked,
@@ -7562,13 +7564,14 @@ class LivePipeline:
                         )
         async with self._publication_locks[original.session_id]:
             async with self._segment_locks[segment_id]:
-                self._cancel_auto_publish(segment_id)
                 updated = self.store.update_segment(
                     segment_id,
                     expected_revision=expected_revision,
                     require_mutable_session=True,
                     **changes,
                 )
+                # A rejected revision must keep the existing publication deadline.
+                self._cancel_auto_publish(segment_id)
                 if not arabic_changed and original.ready_generation == original.processing_generation:
                     updated = self.store.update_segment(
                         updated.id,

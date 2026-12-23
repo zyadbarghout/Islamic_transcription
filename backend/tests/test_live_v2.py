@@ -9878,6 +9878,82 @@ def test_a_misheard_negation_in_a_quoted_verse_is_corrected_from_its_source():
     assert verse and verse[0].accepted
     corrected, _ = LivePipeline._apply_automatic_arabic(text, resolved)
     assert "لا يأمر" not in corrected
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_translation_correction_shows_at_once_unless_the_caption_is_on_hold(tmp_path, held):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store, target_locales=["en"])
+    pipeline = LivePipeline(store, LiveEventBroker(store), FakeTranslations(), FakeRelay())
+    item = store.create_segment(LiveSegment(
+        session_id=session.id, arabic_text="الحمد لله", asr_provider="test",
+        stage="published", bundle_status="published", published=True,
+        ready_generation=1, translations={"en": "Original"},
+        review_reasons=["moderator_hold"] if held else [],
+    ))
+    pipeline.outputs.offer(item, "en", "Original", status="verified", manual=True)
+
+    async def exercise():
+        edited = await pipeline.revise(item.id, None, "Corrected", None, item.revision)
+        pipeline.outputs.flush(session.id)
+        shown = "Original" if held else "Corrected"
+        assert [o.text for o in pipeline.outputs.published(session.id)] == [shown]
+        await pipeline.publish_segment(item.id, edited.revision)
+        assert [o.text for o in pipeline.outputs.published(session.id)] == ["Corrected"]
+
+    asyncio.run(exercise())
+
+
+def test_rejected_revision_preserves_publication_timer(tmp_path):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store, target_locales=["en"])
+    pipeline = LivePipeline(store, LiveEventBroker(store), FakeTranslations(), FakeRelay())
+    deadline = datetime.now(timezone.utc) + timedelta(milliseconds=50)
+    item = store.create_segment(LiveSegment(
+        session_id=session.id, arabic_text="الحمد لله", asr_provider="test",
+        stage="auto_pending", bundle_status="review_window", auto_publish_at=deadline,
+        ready_generation=1, translations={"en": "Original"},
+    ))
+
+    async def exercise():
+        store.update_segment(item.id, translations={"en": "Current"})
+        pipeline._schedule_auto_publish(item.id, deadline)
+        timer = pipeline._auto_publish_tasks[item.id]
+        with pytest.raises(RevisionConflict):
+            await pipeline.revise(item.id, None, "Stale", None, item.revision)
+        await asyncio.wait_for(timer, 2)
+        assert store.segment(item.id).published
+        assert [o.text for o in pipeline.outputs.published(session.id)] == ["Current"]
+
+    asyncio.run(exercise())
+
+
+def test_end_pressed_during_a_translation_is_not_reported_as_a_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.live_service.references.detect_local", lambda text, confidence: [])
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store, auto_publish_delay_seconds=0)
+    store.set_session_status(session.id, "live")
+
+    class EndsWhileTranslating(FakeTranslations):
+        async def translate_many(self, *args, **kwargs):
+            store.set_session_status(session.id, "ending")
+            return await super().translate_many(*args, **kwargs)
+
+    pipeline = LivePipeline(store, LiveEventBroker(store), EndsWhileTranslating(), FakeRelay())
+
+    async def exercise():
+        await pipeline.final(
+            session.id,
+            EngineHypothesis(text="هذا مثال واضح يبين المقصود", final=True, provider="test-asr", confidence=0.95),
+        )
+        await asyncio.gather(*list(pipeline._enrichment_tasks))
+
+    asyncio.run(exercise())
+    caption = store.segments(session.id)[0]
+    assert caption.review_reasons == ["session_ended_before_publication"]
+    assert caption.translations and not caption.published
+    assert not [e for e in store.events_after(session.id, 0) if e.type == "pipeline.degraded"]
+
+
 def test_previous_captions_come_in_speech_order_and_stop_at_the_caption(tmp_path):
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store)
