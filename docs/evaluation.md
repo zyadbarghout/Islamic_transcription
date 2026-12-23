@@ -116,6 +116,32 @@ rejected (released captions still 17-24% wrong, +5 s per caption).
   restarted automatically and Verified resumed after ~22 s. Nothing held or
   lost.
 
+### Where captions are cut and how late speech is heard, 2026-12-23
+
+Simulated on a PC without the speech engines, so run `make eval-quick` and
+`make eval-live` before relying on it. Punctuated Arabic was fed word by word
+to the cutting rule with the punctuation hidden; a cut counts as wrong when no
+full stop or comma stood there. Pauses were random: most phrase ends, few
+gaps inside a phrase.
+
+| Texts | Pauses | Wrong cuts before -> after | Last word to cut, p50 |
+|---|---|---|---|
+| 100 held-out hadith texts | heard | 49.5% -> 14.0% | 3.7 s -> 2.3 s |
+| 100 held-out hadith texts | none | 37.7% -> 23.7% | 3.9 s -> 2.2 s |
+| 14 sermon-style paragraphs, 537 words | heard | 31.5% -> 3.5% | 3.7 s -> 2.3 s |
+| 14 sermon-style paragraphs, 537 words | none | 30.3% -> 6.7% | 4.0 s -> 2.2 s |
+
+The sermon-style text was written for this test and also used to choose
+settings; real sermon transcripts are still missing. Many of the remaining
+hadith errors are cuts before "he said", where the source has no comma.
+`scripts/train_phrase_ends.py` rebuilds the learned scores and prints their
+quality on held-out texts (AUC 0.95 with one following word).
+
+Voice, with the real scheduler on a simulated clock (German, median from
+caption to its first spoken word): 3.4 s -> 1.6 s with the Mac's speed. An
+engine that returns whole clips at 0.9 s per second of speech: 12.0 s ->
+10.7 s; one that streams at 0.45: 1.8 s.
+
 ### Final evaluation, 2026-10-19 (commit 9b247b7b)
 
 Production default (Verified, DeepL agreement check via `--translation

@@ -1560,7 +1560,6 @@ class LivePipeline:
                 combined_text, pauses, times,
                 typical_pause=typical_pause_seconds(self._pause_profiles[session_id]),
                 quran_prefix_count=len(quran[0].split()) if quran else None,
-                acoustic_seam=acoustic_seam if acoustic_checkpoint else None,
                 start_seconds=projection.start_seconds,
                 weak_pauses=self._weak_pause_indices.get(session_id, set()),
             )
@@ -4322,7 +4321,9 @@ class LivePipeline:
         self._record_stable_tokens(session_id, hypothesis.stable_tokens)
         key = (session_id, hypothesis.utterance_id or "")
         now = time.monotonic()
-        if now - self._last_partial_event_at.get(key, 0.0) < 0.5:
+        # New words come every 0.56 s, give or take. A limit close to that
+        # dropped updates at random, and a caption waited for the next one.
+        if now - self._last_partial_event_at.get(key, 0.0) < 0.25:
             return
         self._last_partial_event_at[key] = now
         if (hypothesis.stable_text or "").strip():

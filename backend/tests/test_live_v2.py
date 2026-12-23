@@ -8849,7 +8849,7 @@ def test_pipeline_splits_same_acoustic_final_at_token_aligned_pause(
     left_words = (
         "الحمد لله رب العالمين نحمده ونستعينه ونستغفره ونتوب إليه " "في كل حين"
     ).split()
-    right_words = "ما يفتح الله للناس من رحمة".split()
+    right_words = "أيها المسلمون اتقوا الله حق تقاته".split()
     words = [*left_words, *right_words]
     left_starts = [0.2 + index * 0.4 for index in range(len(left_words))]
     right_starts = [
@@ -8893,8 +8893,8 @@ def test_pipeline_splits_same_acoustic_final_at_token_aligned_pause(
     assert [segment.arabic_text for segment in segments] == [" ".join(left_words)]
     draft = store.live_draft(session.id)
     assert draft is not None
-    assert draft.finalized_text == "ما يفتح الله للناس من رحمة"
-    assert "token_timeline_reconciled:" in segments[0].boundary_reason
+    assert draft.finalized_text == "أيها المسلمون اتقوا الله حق تقاته"
+    assert segments[0].boundary_reason.startswith("caption_commit:")
     assert " ".join([segments[0].arabic_text, draft.finalized_text]) == " ".join(words)
 
 
@@ -8970,11 +8970,11 @@ def test_token_timeline_keeps_pause_until_next_manager_supplies_right_context(
     left_words = (
         "الحمد لله رب العالمين نحمده ونستعينه ونستغفره ونتوب إليه " "في كل حين"
     ).split()
-    first_words = [*left_words, "ما", "يفتح"]
-    second_words = "الله للناس من رحمة".split()
+    first_words = [*left_words, "أيها"]
+    second_words = "المسلمون اتقوا الله حق تقاته".split()
     left_starts = [0.2 + index * 0.4 for index in range(len(left_words))]
-    first_starts = [*left_starts, left_starts[-1] + 1.1, left_starts[-1] + 1.45]
-    second_starts = [first_starts[-1] + 0.35 * (index + 1) for index in range(4)]
+    first_starts = [*left_starts, left_starts[-1] + 1.1]
+    second_starts = [first_starts[-1] + 0.35 * (index + 1) for index in range(5)]
 
     def timed(words, starts):
         return [
@@ -9029,7 +9029,7 @@ def test_token_timeline_keeps_pause_until_next_manager_supplies_right_context(
     assert [segment.arabic_text for segment in segments] == [" ".join(left_words)]
     draft = store.live_draft(session.id)
     assert draft is not None
-    assert draft.finalized_text == "ما يفتح الله للناس من رحمة"
+    assert draft.finalized_text == "أيها المسلمون اتقوا الله حق تقاته"
     assert " ".join([segments[0].arabic_text, draft.finalized_text]) == " ".join(
         [*first_words, *second_words]
     )
@@ -9054,8 +9054,8 @@ def test_stable_partial_resolves_token_ownership_before_next_acoustic_final(
     left_words = (
         "الحمد لله رب العالمين نحمده ونستعينه ونستغفره ونتوب إليه " "في كل حين"
     ).split()
-    first_words = [*left_words, "ما", "يفتح"]
-    next_words = "الله للناس من رحمة".split()
+    first_words = [*left_words, "أيها"]
+    next_words = "المسلمون اتقوا الله حق تقاته".split()
 
     def timed(words, starts):
         return [
@@ -9073,7 +9073,6 @@ def test_stable_partial_resolves_token_ownership_before_next_acoustic_final(
         first_starts = [
             *left_starts,
             left_starts[-1] + 1.1,
-            left_starts[-1] + 1.45,
         ]
         await pipeline.pause_candidate(
             session.id,
@@ -9103,7 +9102,7 @@ def test_stable_partial_resolves_token_ownership_before_next_acoustic_final(
                 stable_text=" ".join(next_words),
                 stable_tokens=timed(
                     next_words,
-                    [first_starts[-1] + 0.35 * (index + 1) for index in range(4)],
+                    [first_starts[-1] + 0.35 * (index + 1) for index in range(5)],
                 ),
                 final=False,
                 provider="nemotron:manager-b",
@@ -9120,8 +9119,8 @@ def test_stable_partial_resolves_token_ownership_before_next_acoustic_final(
     assert segments[0].stage != "assembling"
     draft = store.live_draft(session.id)
     assert draft is not None
-    assert draft.finalized_text == "ما يفتح"
-    assert draft.display_text.endswith("الله للناس من رحمة")
+    assert draft.finalized_text == "أيها"
+    assert draft.display_text.endswith("المسلمون اتقوا الله حق تقاته")
 
 
 def test_short_truncated_handoff_fragment_waits_and_merges_without_duplication(

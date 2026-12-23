@@ -38,6 +38,10 @@ append-only text while receiving 560 ms chunks. An acoustic final only flushes
 remaining cached frames; there is no rolling WAV upload or whole-utterance
 re-decode. The edge emits `audio.gap` before dropping any real packet.
 
+A caption is cut where a phrase ends: a small learned score for the words
+around the gap (`phrase_ends.py`) plus the speaker's pause, as soon as one word
+of the next phrase is stable (`caption_boundaries.py`).
+
 Finalized utterance audio is retained only in bounded RAM while it joins the
 current semantic unit. Posterior statistics, forced boundaries, gaps,
 implausible word rate, sanitizer removals, and strong sacred-text near-matches

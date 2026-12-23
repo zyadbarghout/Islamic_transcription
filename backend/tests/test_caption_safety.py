@@ -58,7 +58,7 @@ def test_echoed_prompt_headers_never_become_a_caption():
     assert clean("He said that 2 + 2 = 4.") == "He said that 2 + 2 = 4."
 
 
-def test_long_pause_commits_on_first_new_word_but_not_on_a_continuation():
+def test_a_caption_commits_on_the_first_new_word_but_not_inside_a_phrase():
     from app.caption_boundaries import choose_caption_boundaries
 
     left = "نقل عنه ابن رجب الحنبلي رحمه الله أن جماعة أحاديث الأخلاق تتفرع وترجع إلى أربعة أحاديث"
@@ -72,11 +72,50 @@ def test_long_pause_commits_on_first_new_word_but_not_on_a_continuation():
         f"{left} عنه", {index: 1.4}, {index: 1.0}, typical_pause=0.6,
     )
     assert index not in [c.split_index for c in continuation]
-    # An ordinary breath still needs several right-hand words.
-    short_pause = choose_caption_boundaries(
-        f"{left} قال", {index: 0.6}, {index: 1.0}, typical_pause=0.6,
+    # The same breath one word earlier would split "four | hadiths".
+    words = f"{left} قال".split()
+    breath = {index - 1: 0.6, index: 0.6}
+    ranked = choose_caption_boundaries(" ".join(words), breath, {i: i * 0.7 for i in breath}, typical_pause=0.6)
+    assert [c.split_index for c in ranked] == [index]
+
+
+def test_a_complete_verse_ends_its_caption_even_when_a_stronger_break_follows():
+    from app.caption_boundaries import choose_caption_boundaries
+
+    verse = "إن الله وملائكته يصلون على النبي يا أيها الذين آمنوا صلوا عليه وسلموا تسليما"
+    words = f"{verse} اللهم صل وسلم على محمد اللهم اغفر".split()
+    ranked = choose_caption_boundaries(
+        " ".join(words), {6: 0.8, 14: 0.8, 19: 0.8}, {i: i * 0.7 for i in range(1, len(words))},
+        typical_pause=0.5, quran_prefix_count=14, start_seconds=0.0,
     )
-    assert index not in [c.split_index for c in short_pause]
+    assert ranked[0].split_index == 14
+
+
+def test_sermon_phrases_are_kept_whole_and_split_where_they_end():
+    from app.caption_boundaries import choose_caption_boundaries
+
+    def cuts(sentence):
+        left, right = (side.split() for side in sentence.split("|"))
+        times = {i: i * 0.7 for i in range(1, len(left) + len(right))}
+        ranked = choose_caption_boundaries(
+            " ".join(left + right), {len(left): 0.6}, times, typical_pause=0.5, start_seconds=0.0)
+        return len(left) in [c.split_index for c in ranked]
+
+    # A breath in the middle of a phrase is not a place to cut.
+    for sentence in (
+        "وقد جاء في الحديث الصحيح أن رسول | الله صلى الله عليه وسلم",
+        "فاعلموا أيها المؤمنون أن هذه الدنيا دار | ممر وليست دار مقر",
+        "وإن من أعظم أسباب | السعادة في الدنيا والآخرة تقوى الله",
+        "ويجب على المسلم في كل حال | أن يحسن الظن بالله",
+    ):
+        assert not cuts(sentence), sentence
+    # One new word after a finished phrase is enough, also when it starts with "and".
+    for sentence in (
+        "إن الصلاة عمود الدين وهي أول ما يحاسب عليه العبد يوم القيامة | وقد",
+        "فمن صبر على البلاء كان له أجر عظيم عند ربه | ويجب",
+        "اللهم اغفر لنا ذنوبنا وإسرافنا في أمرنا | وثبت",
+    ):
+        assert cuts(sentence), sentence
 
 
 def test_translation_validator_accepts_real_negations_and_still_catches_omissions():
@@ -227,9 +266,14 @@ def test_long_flowing_speech_breaks_at_a_clause_opener_but_never_inside_the_shah
             "ويستظل بفيء رضاهما")
     text = f"{left} فهما جناحاه في جو الدنيا الفانية"
     index = len(left.split())
-    times = {i: i * 0.7 for i in range(1, len(text.split()))}  # no pauses at all
-    ranked = choose_caption_boundaries(text, {}, times, typical_pause=0.6, start_seconds=0.0)
+    times = {i: i * 0.7 for i in range(1, len(text.split()))}
+    breath = {index: 0.3}  # half of this speaker's usual pause is enough
+    ranked = choose_caption_boundaries(text, breath, times, typical_pause=0.6, start_seconds=0.0)
     assert index in [c.split_index for c in ranked]
+    # Speech with no pause at all still gets a caption before 50 words.
+    endless = f"{text} يعلم الناس الخير ويدعو إليه في كل مكان وزمان".split() * 2
+    times = {i: i * 0.7 for i in range(1, 50)}
+    assert choose_caption_boundaries(" ".join(endless[:50]), {}, times, typical_pause=0.6, start_seconds=0.0)
     # The same rule must not cut "there is no god | except Allah".
     shahada = ("ونشهد بأن محمدا رسول الله ونبيه الكريم أرسله بالهدى ودين الحق "
                "وأشهد أن لا إله إلا الله وحده لا شريك له في ملكه")
