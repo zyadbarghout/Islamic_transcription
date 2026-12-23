@@ -99,12 +99,6 @@ class HuggingFaceWhisperService:
             return requested_model
         return WHISPER_MODEL_ALIASES.get(requested_model or "large-v3", "openai/whisper-large-v3")
 
-    @staticmethod
-    def supports_model(requested_model: str | None) -> bool:
-        if not requested_model:
-            return True
-        return requested_model in WHISPER_MODEL_ALIASES or "/" in requested_model
-
     def status(self) -> dict:
         try:
             import huggingface_hub  # noqa: F401

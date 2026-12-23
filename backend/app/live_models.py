@@ -619,10 +619,3 @@ class Readiness(BaseModel):
 
 class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=256)
-
-
-class EngineLabResult(BaseModel):
-    engine: str
-    text: str | None = None
-    latency_ms: int | None = None
-    error: str | None = None

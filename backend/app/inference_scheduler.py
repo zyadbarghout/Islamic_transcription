@@ -33,10 +33,6 @@ class InferenceGate:
         self._order = count()
         self._initial_streak = 0
 
-    @property
-    def queue_depth(self) -> int:
-        return len(self._waiters)
-
     def _dispatch(self) -> None:
         self._waiters = [w for w in self._waiters if not w.future.cancelled()]
         if self._active or not self._waiters:

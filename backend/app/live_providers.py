@@ -3134,27 +3134,6 @@ class TranslationProviderSet:
             detail = type(error).__name__
         return f"{provider}: {detail[:240]}"
 
-    async def suggest_english_replacements(
-        self,
-        *,
-        arabic_text: str,
-        translation: str,
-        selected_text: str,
-        selected_start: int,
-        selected_end: int,
-        previous_context: str | None,
-    ) -> list[str]:
-        """Compatibility wrapper for the original English reviewer API."""
-        return await self.suggest_translation_replacements(
-            arabic_text=arabic_text,
-            translation=translation,
-            selected_text=selected_text,
-            selected_start=selected_start,
-            selected_end=selected_end,
-            previous_context=previous_context,
-            target_locale="en",
-        )
-
     async def suggest_translation_replacements(
         self,
         *,

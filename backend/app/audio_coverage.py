@@ -124,9 +124,6 @@ class AudioCoverageLedger:
             return 1.0
         return min(1.0, self.accepted.overlap(start, end) / duration)
 
-    def missing_accepted_ranges(self, start: int, end: int) -> list[tuple[int, int]]:
-        return self.accepted.missing(start, end)
-
     def unresolved_ranges(self) -> list[tuple[int, int]]:
         """Accepted samples with neither transcript ownership nor an explicit gap."""
 

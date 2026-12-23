@@ -113,7 +113,6 @@ class LocalReferenceStore:
     def __init__(self, db_path: Path, normalizer) -> None:
         self.db_path = db_path
         self.normalize = normalizer
-        self._reviewed_title_index: list[tuple[str, str]] | None = None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
@@ -828,62 +827,6 @@ class LocalReferenceStore:
                     (fts_query, max(24, limit * 2)),
                 ).fetchall()
             )
-        return self._rank_hadith(query, rows, limit)
-
-    def search_reviewed_hadith_titles(
-        self, text: str, limit: int = 8
-    ) -> list[HadithRecord]:
-        """Recover short reviewed quotations when one ASR token is wrong.
-
-        Full-corpus FTS deliberately requires a two-token shingle to keep live
-        lookup bounded. A short famous matn can therefore be missed when ASR
-        corrupts one of its few distinctive words. HadeethEnc is small enough
-        to keep only its normalized titles in memory and fuzzy-rank them before
-        fetching the handful of complete records that survive.
-        """
-        query = self.normalize(text)
-        if len(query.split()) < 3:
-            return []
-        if self._reviewed_title_index is None:
-            with self._connect() as db:
-                self._reviewed_title_index = [
-                    (row["hadith_key"], self.normalize(row["arabic_title"]))
-                    for row in db.execute(
-                        """
-                        SELECT hadith_key, arabic_title
-                        FROM hadiths
-                        WHERE source_name LIKE 'HadeethEnc reviewed%'
-                          AND arabic_title IS NOT NULL
-                          AND arabic_title != ''
-                        """
-                    ).fetchall()
-                ]
-        ranked: list[tuple[float, float, str]] = []
-        for hadith_key, title in self._reviewed_title_index:
-            similarity, overlap = best_window_similarity(query, title)
-            if similarity >= 0.72 and overlap >= 0.32:
-                ranked.append((similarity, overlap, hadith_key))
-        ranked.sort(reverse=True)
-        keys = [item[2] for item in ranked[: max(limit * 2, 12)]]
-        if not keys:
-            return []
-        placeholders = ",".join("?" for _ in keys)
-        with self._connect() as db:
-            rows = db.execute(
-                f"""
-                SELECT h.hadith_key, h.collection, h.hadith_number,
-                       h.arabic_text, h.normalized_text, h.arabic_matn,
-                       h.normalized_matn, h.english_text, h.grade,
-                       h.source_name, h.source_url, h.arabic_title,
-                       h.translations_json, h.translation_titles_json,
-                       h.translation_sources_json,
-                       h.bibliographic_references_json,
-                       h.source_attribution, h.clause_alignments_json
-                FROM hadiths AS h
-                WHERE h.hadith_key IN ({placeholders})
-                """,
-                keys,
-            ).fetchall()
         return self._rank_hadith(query, rows, limit)
 
     def quran_translations(self, ayah_key: str) -> dict[str, str]:
