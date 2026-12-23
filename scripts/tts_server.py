@@ -23,7 +23,6 @@ import asyncio
 import json
 import os
 import re
-import resource
 import sys
 import tempfile
 import threading
@@ -56,6 +55,15 @@ class SpeechRequest(BaseModel):
 
 
 def peak_rss_gb() -> float:
+    if sys.platform == "win32":
+        import win32api
+        import win32process
+
+        memory = win32process.GetProcessMemoryInfo(win32api.GetCurrentProcess())
+        return memory["PeakWorkingSetSize"] / 1024**3
+
+    import resource
+
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak / 1024**3 if sys.platform == "darwin" else peak / 1024**2
 
