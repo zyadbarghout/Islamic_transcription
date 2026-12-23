@@ -1,6 +1,5 @@
 from collections import Counter, defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
-import html
 import json
 import os
 from pathlib import Path
@@ -8,18 +7,15 @@ import re
 from difflib import SequenceMatcher
 from threading import Lock, local
 from time import monotonic, time
-from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from uuid import UUID
 
-from fastapi import WebSocket
 from dotenv import load_dotenv
 from rapidfuzz import fuzz
 
 from .references import LocalReferenceStore
 from .references.store import best_window_similarity
-from .schemas import Lecture, ReferenceMatch, Segment, Translation
+from .schemas import ReferenceMatch, Translation
 from .translation.base import TranslationRequest
 from .translation.glossary import apply_glossary
 from .translation.masking import mask_religious_references, replace_placeholders
@@ -159,31 +155,6 @@ def normalize_arabic(text: str) -> str:
     return " ".join(uthmani_forms.get(token, token) for token in text.split()).strip()
 
 
-def segment_best_text(segment: Segment) -> str:
-    return segment.admin_corrected_text or segment.arabic_text or segment.raw_text or ""
-
-
-class ASRModelRouter:
-    def select(
-        self,
-        language: str | None,
-        dialect: str | None = None,
-        requested_model: str | None = None,
-    ) -> str:
-        language = (language or "auto").lower()
-        if language == "ar":
-            if dialect:
-                dialect_model = os.getenv(
-                    f"ARABIC_WHISPER_MODEL_{dialect.upper().replace('-', '_')}"
-                )
-                if dialect_model:
-                    return dialect_model
-            return os.getenv("ARABIC_WHISPER_MODEL", requested_model or "large-v3")
-        if language in {"en", "de"}:
-            return requested_model or os.getenv("WHISPER_MODEL", "large-v3")
-        return requested_model or os.getenv("WHISPER_MODEL", "large-v3")
-
-
 REFERENCE_CORPUS = [
     {
         "kind": "quran",
@@ -271,41 +242,6 @@ REFERENCE_CORPUS = [
 ]
 
 
-class Store:
-    def __init__(self) -> None:
-        self.lectures: dict[UUID, Lecture] = {}
-        self.segments: dict[UUID, list[Segment]] = defaultdict(list)
-        self.audio_files: dict[UUID, list[dict]] = defaultdict(list)
-
-    def lecture(self, lecture_id: UUID) -> Lecture:
-        return self.lectures[lecture_id]
-
-    def segment(self, lecture_id: UUID, segment_id: UUID) -> Segment:
-        return next(s for s in self.segments[lecture_id] if s.id == segment_id)
-
-
-class EventHub:
-    def __init__(self) -> None:
-        self.clients: dict[UUID, set[WebSocket]] = defaultdict(set)
-
-    async def connect(self, lecture_id: UUID, websocket: WebSocket) -> None:
-        await websocket.accept()
-        self.clients[lecture_id].add(websocket)
-
-    def disconnect(self, lecture_id: UUID, websocket: WebSocket) -> None:
-        self.clients[lecture_id].discard(websocket)
-
-    async def publish(self, lecture_id: UUID, event: dict) -> None:
-        stale: list[WebSocket] = []
-        for client in self.clients[lecture_id]:
-            try:
-                await client.send_json(event)
-            except Exception:
-                stale.append(client)
-        for client in stale:
-            self.disconnect(lecture_id, client)
-
-
 class TranslationService:
     NLLB_LANGUAGES = {
         "ar": "arb_Arab",
@@ -358,112 +294,6 @@ class TranslationService:
             text, languages, source_language, provider, privacy_mode, matches
         )
 
-    def translate_with_reference(
-        self,
-        text: str,
-        languages: list[str],
-        reference: ReferenceMatch,
-        source_language: str = "ar",
-        provider: str = "local",
-        privacy_mode: bool = False,
-    ) -> list[Translation]:
-        return self.translate_with_references(
-            text, languages, [reference], source_language, provider, privacy_mode
-        )
-
-    def translate_with_references(
-        self,
-        text: str,
-        languages: list[str],
-        selected_references: list[ReferenceMatch],
-        source_language: str = "ar",
-        provider: str = "local",
-        privacy_mode: bool = False,
-    ) -> list[Translation]:
-        matches = [
-            {
-                "kind": reference.kind,
-                "title": reference.title,
-                "reference": reference.reference,
-                "arabic": reference.detected_text or reference.excerpt,
-                "translations": reference.translations,
-                "canonical_arabic_text": reference.canonical_arabic_text or reference.excerpt,
-                "translation_sources": reference.translation_sources,
-                "confidence": reference.confidence,
-                "status": "admin_approved",
-                "reference_match": reference,
-            }
-            for reference in selected_references
-        ]
-        return self._translate_from_matches(
-            text, languages, source_language, provider, privacy_mode, matches
-        )
-
-    def translate_with_detected_references(
-        self,
-        text: str,
-        languages: list[str],
-        detected_references: list[ReferenceMatch],
-        source_language: str = "ar",
-        provider: str = "local",
-        privacy_mode: bool = False,
-    ) -> list[Translation]:
-        """Translate using the citation pass already performed for this segment."""
-        matches = []
-        for reference in detected_references:
-            detected_text = reference.detected_text
-            canonical = reference.canonical_arabic_text or reference.excerpt
-            if not detected_text or not reference.translations:
-                continue
-            is_curated_short_reference = (
-                reference.source_name
-                in {
-                    "local_reference_corpus",
-                    "bundled_experimental_hadith_v1",
-                }
-                and reference.status == "probable"
-            )
-            if (
-                reference.status not in {"verified", "admin_approved", "auto_applied"}
-                and not is_curated_short_reference
-            ):
-                continue
-            if reference.kind == "hadith" and not is_curated_short_reference:
-                quoted = self._remove_reference_intro(detected_text)
-                canonical_quote = self._remove_reference_intro(canonical)
-                quoted_tokens = set(normalize_arabic(quoted).split())
-                canonical_tokens = set(normalize_arabic(canonical_quote).split())
-                quoted_coverage = len(quoted_tokens & canonical_tokens) / max(
-                    1, len(quoted_tokens)
-                )
-                if len(quoted_tokens) < 4 or quoted_coverage < 0.65:
-                    continue
-            matches.append(
-                {
-                    "kind": reference.kind,
-                    "title": reference.title,
-                    "reference": reference.reference,
-                    "arabic": detected_text,
-                    "translations": reference.translations,
-                    "canonical_arabic_text": canonical,
-                    "confidence": reference.confidence,
-                    "status": reference.status,
-                    "source_name": reference.source_name,
-                    "translation_sources": reference.translation_sources,
-                    "reference_match": reference,
-                }
-            )
-        matches.extend(
-            item
-            for item in references.find_matches(
-                text, include_phrases=True, asr_confidence=0.94
-            )
-            if item["kind"] == "phrase"
-        )
-        return self._translate_from_matches(
-            text, languages, source_language, provider, privacy_mode, matches
-        )
-
     def _translate_from_matches(
         self,
         text: str,
@@ -501,13 +331,6 @@ class TranslationService:
                 )
             )
         return translations
-
-    @staticmethod
-    def _remove_reference_intro(text: str) -> str:
-        normalized = normalize_arabic(text)
-        for phrase in (*HONORIFICS, *HADITH_TRIGGERS):
-            normalized = normalized.replace(normalize_arabic(phrase), " ")
-        return " ".join(normalized.split())
 
     @staticmethod
     def _aligned_arabic_span(spoken: str, canonical: str) -> tuple[int, int, float] | None:
@@ -681,11 +504,6 @@ class TranslationService:
                     excerpt = None
                 with self.reference_excerpt_lock:
                     self.reference_excerpt_cache[cache_key] = excerpt
-        reference_match = item.get("reference_match")
-        if excerpt and reference_match is not None:
-            reference_match.translation_excerpts[target_language] = excerpt
-            source = reference_match.translation_sources.get(target_language, "verified corpus")
-            reference_match.translation_excerpt_sources[target_language] = f"{source} · aligned excerpt"
         return excerpt
 
     def _translate_reference_aware(
@@ -1097,19 +915,10 @@ class TranslationService:
             len(text_tokens) <= len(candidate_tokens) + 2
             and len(candidate_tokens) / max(1, len(canonical_tokens)) >= 0.82
         ):
-            cleaned = {
+            return {
                 language: self._clean_verified_excerpt(translation)
                 for language, translation in matches[0]["translations"].items()
             }
-            reference_match = matches[0].get("reference_match")
-            if reference_match is not None:
-                reference_match.translation_excerpts.update(cleaned)
-                for language in cleaned:
-                    source = reference_match.translation_sources.get(language, "verified corpus")
-                    reference_match.translation_excerpt_sources[language] = (
-                        f"{source} · full verified translation"
-                    )
-            return cleaned
         return {}
 
     def _argos_pairs(self) -> list[str]:
@@ -1139,45 +948,6 @@ class TranslationService:
             ):
                 return "Peace be upon you."
             return f"Local translator unavailable for {source_language.upper()} → {target_language.upper()}."
-
-    def _translate_google(
-        self, text: str, languages: list[str], source_language: str
-    ) -> list[Translation]:
-        api_key = os.getenv("GOOGLE_TRANSLATE_API_KEY")
-        if not api_key:
-            raise RuntimeError(
-                "Google Translate is selected but GOOGLE_TRANSLATE_API_KEY is not configured"
-            )
-        results = []
-        for language in languages:
-            body = urlencode(
-                {
-                    "q": text,
-                    "source": source_language,
-                    "target": language,
-                    "format": "text",
-                }
-            ).encode()
-            request = Request(
-                f"https://translation.googleapis.com/language/translate/v2?key={api_key}",
-                data=body,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                method="POST",
-            )
-            try:
-                with urlopen(request, timeout=20) as response:
-                    payload = json.load(response)
-            except HTTPError as exc:
-                detail = exc.read().decode(errors="replace")
-                raise RuntimeError(
-                    f"Google Translate request failed: {detail}"
-                ) from exc
-            translated = payload["data"]["translations"][0]["translatedText"]
-            results.append(
-                Translation(language=language, text=html.unescape(translated))
-            )
-        return results
-
 
 class ReferenceService:
     def __init__(self) -> None:
@@ -1229,10 +999,6 @@ class ReferenceService:
             )
             for ayah in self._quran_ayah_index
         )
-        self._quran_mask_postings: dict[str, list[int]] = defaultdict(list)
-        for index, (normalized, *_rest) in enumerate(self._quran_memory_index):
-            for token in set(normalized.split()):
-                self._quran_mask_postings[token].append(index)
         self._quran_token_postings: dict[str, list[str]] = defaultdict(list)
         self._quran_shingle_postings: dict[tuple[str, ...], list[str]] = defaultdict(
             list
@@ -1270,53 +1036,11 @@ class ReferenceService:
             "hadith_external": bool(os.getenv("HADITH_SEARCH_API_URL")),
         }
 
-    def import_local_sources(self) -> dict:
-        before = self.local_store.status()
-        self.local_store.ensure_imports()
-        self.local_store.ensure_hadith_fast_index()
-        after = self.local_store.status()
-        self._reload_quran_indexes()
-        with self._status_lock:
-            self._local_status_cache = after
-        return {"before": before, "after": after}
-
     def quran_vocabulary_rows(
         self,
     ) -> tuple[tuple[str, str, dict[str, str], dict[str, str]], ...]:
         """Expose the pinned in-memory corpus for text-only review suggestions."""
         return tuple(self._quran_memory_index)
-
-    def mask_exact_quran_spans(
-        self, text: str
-    ) -> tuple[str, dict[str, dict[str, str]]]:
-        """Protect only complete, pinned Quran ayat before machine translation."""
-        normalized = normalize_arabic(text)
-        masked = normalized
-        replacements: dict[str, dict[str, str]] = {}
-        candidate_indexes: set[int] = set()
-        for token in set(normalized.split()):
-            postings = self._quran_mask_postings.get(token, [])
-            if len(postings) <= 24:
-                candidate_indexes.update(postings)
-        for index in sorted(candidate_indexes)[:36]:
-            (
-                ayah_normalized,
-                _canonical_arabic,
-                canonical_translations,
-                _translation_sources,
-            ) = self._quran_memory_index[index]
-            if (
-                not canonical_translations
-                or len(ayah_normalized.split()) < 3
-                or ayah_normalized not in masked
-            ):
-                continue
-            placeholder = f"QURANSPAN{len(replacements) + 1}"
-            masked = masked.replace(ayah_normalized, placeholder, 1)
-            replacements[placeholder] = canonical_translations
-            if len(replacements) >= 3:
-                break
-        return (masked, replacements) if replacements else (text, {})
 
     def _remove_triggers(self, text: str, kind: str | None = None) -> str:
         phrases = HONORIFICS
@@ -2797,36 +2521,6 @@ class ReferenceService:
             return None
         return max(ranked, key=lambda item: item[1])
 
-    @staticmethod
-    def _locate_query_span(
-        text: str, normalized_query: str
-    ) -> tuple[int, int, str] | None:
-        source = [
-            (normalize_arabic(match.group()), match.start(), match.end())
-            for match in REFERENCE_TOKEN.finditer(text)
-            if normalize_arabic(match.group())
-        ]
-        query_tokens = normalized_query.split()
-        if len(query_tokens) < 2 or not source:
-            return None
-        best: tuple[float, int, int] | None = None
-        for length in range(
-            max(2, len(query_tokens) - 1),
-            min(len(source), len(query_tokens) + 1) + 1,
-        ):
-            for start in range(len(source) - length + 1):
-                end = start + length
-                candidate = " ".join(token for token, _, _ in source[start:end])
-                score = fuzz.ratio(normalized_query, candidate) / 100
-                if best is None or score > best[0]:
-                    best = (score, start, end)
-        if best is None or best[0] < 0.72:
-            return None
-        _, start, end = best
-        start_char = source[start][1]
-        end_char = source[end - 1][2]
-        return start_char, end_char, text[start_char:end_char]
-
     def _hadith_translation_excerpts(self, match: ReferenceMatch) -> dict[str, str]:
         """Return reviewed text only for a complete reviewed source unit.
 
@@ -3081,43 +2775,6 @@ class ReferenceService:
         ):
             excerpt = reviewed_translation[raw_start:raw_end]
         return ReferenceService._clean_reviewed_excerpt(excerpt)
-
-    def accept_reference_suggestions(
-        self,
-        matches: list[ReferenceMatch],
-        confidence_threshold: float = 0.75,
-        approval_status: str = "auto_applied",
-    ) -> list[ReferenceMatch]:
-        eligible = [
-            match
-            for match in matches
-            if match.confidence >= confidence_threshold
-            and match.start_char is not None
-            and match.end_char is not None
-            and bool(match.canonical_arabic_text)
-        ]
-        eligible.sort(
-            key=lambda match: (
-                match.confidence,
-                match.status == "verified",
-                match.source_name == "LK Hadith Corpus (Bukhari gold)",
-            ),
-            reverse=True,
-        )
-        selected = []
-        for match in eligible:
-            overlaps = any(
-                match.start_char < chosen.end_char
-                and match.end_char > chosen.start_char
-                for chosen in selected
-            )
-            if not overlaps:
-                selected.append(match)
-
-        for match in selected:
-            match.suggestion_accepted = True
-            match.status = approval_status
-        return sorted(selected, key=lambda item: item.start_char)
 
     def detect(
         self,
@@ -3961,49 +3618,8 @@ class ReferenceService:
             return []
 
 
-store = Store()
-hub = EventHub()
 translator = TranslationService()
 references = ReferenceService()
-asr_router = ASRModelRouter()
-
-
-class GemmaAudioService:
-    def status(self) -> dict:
-        gemma_model = translator.status()["gemma_model"]
-        return {
-            "available": bool(gemma_model),
-            "mode": "whisper_gemma_refinement",
-            "gemma_model": gemma_model,
-        }
-
-    def transcribe(
-        self,
-        audio_path: Path,
-        language: str | None,
-        initial_prompt: str | None = None,
-        correction_context: str | None = None,
-    ) -> dict:
-        if not self.status()["available"]:
-            raise RuntimeError(
-                "No local Gemma model is installed or Ollama is not running"
-            )
-        model_name = asr_router.select(language, requested_model=None)
-        result = whisper.transcribe(audio_path, language, model_name, initial_prompt)
-        for segment in result["segments"]:
-            raw_text = segment["text"]
-            corrected = translator.refine_transcript(
-                raw_text,
-                language,
-                correction_context or initial_prompt,
-            ).strip()
-            segment["raw_text"] = raw_text
-            if corrected:
-                segment["corrected_text"] = corrected
-                segment["correction_model"] = translator.status().get("gemma_model")
-            segment["asr_model"] = model_name
-        result["text"] = " ".join(item["text"] for item in result["segments"]).strip()
-        return result
 
 
 class WhisperService:
@@ -4101,4 +3717,3 @@ class WhisperService:
 
 
 whisper = WhisperService()
-gemma_audio = GemmaAudioService()

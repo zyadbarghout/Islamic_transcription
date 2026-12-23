@@ -1,20 +1,13 @@
 """Quran/Hadith detection, reference corpus imports and evaluation metrics."""
 
 import json
-import os
-from io import BytesIO
-from uuid import UUID
-from zipfile import ZipFile
 
 import pytest
 
 from app.evaluation import asr_metrics, reference_metrics, translation_metrics
 from app.references import LocalReferenceStore
-from app.schemas import ReferenceMatch
 from app.services import normalize_arabic, references
 from app.translation.masking import replace_placeholders
-
-
 
 
 def test_verified_placeholder_does_not_duplicate_cloud_punctuation():
@@ -29,21 +22,6 @@ def test_verified_placeholder_does_not_duplicate_cloud_punctuation():
     )
 
     assert replaced == "God said Neither drowsiness overtakes Him nor sleep. and continued."
-
-
-def test_reference_auto_acceptance_includes_configured_threshold():
-    match = ReferenceMatch(
-        kind="quran",
-        title="Qur'an",
-        reference="94:6",
-        confidence=0.75,
-        excerpt="إن مع العسر يسرا",
-        canonical_arabic_text="إن مع العسر يسرا",
-        detected_text="ان مع العسر يسرى",
-        start_char=0,
-        end_char=17,
-    )
-    assert references.accept_reference_suggestions([match], 0.75) == [match]
 
 
 def test_quran_detection_uses_one_indexed_candidate_lookup(monkeypatch):
