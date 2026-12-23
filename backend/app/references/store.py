@@ -1745,13 +1745,9 @@ class LocalReferenceStore:
                 by_collection: dict[
                     str, list[tuple[int, float, sqlite3.Row]]
                 ] = defaultdict(list)
+                long_title = len(title.split()) >= 5
                 for index in candidate_indexes:
                     row, candidate_text, candidate_tokens = canonical[index]
-                    title_partial = (
-                        fuzz.partial_ratio(title, candidate_text) / 100
-                        if title
-                        else 0.0
-                    )
                     title_overlap = (
                         len(query_tokens & candidate_tokens)
                         / max(1, len(query_tokens))
@@ -1759,6 +1755,24 @@ class LocalReferenceStore:
                     full_overlap = (
                         len(full_tokens & candidate_tokens)
                         / max(1, len(full_tokens))
+                    )
+                    exact_window = bool(
+                        long_title
+                        and (
+                            title in candidate_text
+                            or candidate_text in title
+                        )
+                    )
+                    # A fuzzy match needs at least one overlap threshold.
+                    # Reject impossible pairs before scoring long narrations.
+                    title_has_overlap = title_overlap >= 0.82
+                    full_has_overlap = full_overlap >= 0.72
+                    if not (exact_window or title_has_overlap or full_has_overlap):
+                        continue
+                    title_partial = (
+                        fuzz.partial_ratio(title, candidate_text) / 100
+                        if title
+                        else 0.0
                     )
                     full_partial = (
                         fuzz.partial_ratio(full_text, candidate_text) / 100
@@ -1772,20 +1786,12 @@ class LocalReferenceStore:
                         0.72 * title_partial + 0.28 * title_overlap,
                         0.72 * full_partial + 0.28 * full_overlap,
                     )
-                    exact_window = bool(
-                        title
-                        and len(title.split()) >= 5
-                        and (
-                            title in candidate_text
-                            or candidate_text in title
-                        )
-                    )
                     strong_fuzzy = (
                         title_partial >= 0.955
-                        and title_overlap >= 0.82
+                        and title_has_overlap
                     ) or (
                         full_partial >= 0.955
-                        and full_overlap >= 0.72
+                        and full_has_overlap
                     )
                     if exact_window or strong_fuzzy:
                         edition_priority = (
