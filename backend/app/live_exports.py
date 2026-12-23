@@ -3,7 +3,7 @@ from __future__ import annotations
 import html
 import io
 import json
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from .caption_outputs import MediaClockAnchor
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -90,11 +90,12 @@ def export_zip(session: LiveSession, segments: list[LiveSegment], *, anchors: li
     return output.getvalue()
 
 
-def _media_time(seconds: float, anchors: list[MediaClockAnchor]) -> float:
-    ordered = sorted(anchors, key=lambda item: item.session_seconds)
+def _media_time(seconds: float, ordered: list[MediaClockAnchor], times: list[float], *, end: bool = False) -> float:
     if not ordered:
         return seconds
-    index = max(0, bisect_right([a.session_seconds for a in ordered], seconds) - 1)
+    # A cue ending at a seek belongs to the preceding recording interval.
+    locate = bisect_left if end else bisect_right
+    index = max(0, locate(times, seconds) - 1)
     anchor = ordered[index]
     following = ordered[index + 1] if index + 1 < len(ordered) else None
     # Drift interpolation is valid only within one uninterrupted clock epoch.
@@ -116,16 +117,18 @@ def subtitle_text(segments: list[LiveSegment], locale: str, format: str,
         hours, minute = divmod(minutes, 60)
         return f"{hours:02}:{minute:02}:{sec:02}{',' if format == 'srt' else '.'}{ms:03}"
     cues = []
+    ordered = sorted(anchors or [], key=lambda anchor: anchor.session_seconds)
+    times = [anchor.session_seconds for anchor in ordered]
+    seeks = [b.session_seconds for a, b in zip(ordered, ordered[1:]) if a.epoch != b.epoch]
     for segment in segments:
         text = segment.arabic_text if locale == "ar" else segment.translations.get(locale, "")
         if not text.strip() or segment.stage == "assembling":
             continue
-        ordered_anchors = sorted(anchors or [], key=lambda anchor: anchor.session_seconds)
-        for earlier, later in zip(ordered_anchors, ordered_anchors[1:]):
-            if (earlier.epoch != later.epoch and segment.start_seconds < later.session_seconds < segment.end_seconds):
-                raise ValueError("A caption crosses a video seek or pause. Export using Session audio timing, or split that caption before using recording timing.")
-        start = _media_time(segment.start_seconds, anchors or []) + offset_seconds
-        end = _media_time(segment.end_seconds, anchors or []) + offset_seconds
+        next_seek = bisect_right(seeks, segment.start_seconds)
+        if next_seek < len(seeks) and seeks[next_seek] < segment.end_seconds:
+            raise ValueError("A caption crosses a video seek or pause. Export using Session audio timing, or split that caption before using recording timing.")
+        start = _media_time(segment.start_seconds, ordered, times) + offset_seconds
+        end = _media_time(segment.end_seconds, ordered, times, end=True) + offset_seconds
         if end <= 0 or end <= start:
             continue
         cues.append((max(0, start), end, text.strip()))

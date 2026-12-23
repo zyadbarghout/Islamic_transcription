@@ -130,6 +130,19 @@ def test_subtitles_use_speech_time_offset_and_drift(tmp_path):
     assert subtitle_text([item], "en", "vtt").startswith("WEBVTT\n")
 
 
+def test_subtitles_at_seek_use_each_side_of_the_recording_clock(tmp_path):
+    store, session, _, _ = setup_store(tmp_path)
+    before = caption(store, session, translations={"en": "Before"})
+    after = before.model_copy(update={"start_seconds": 4, "end_seconds": 5, "translations": {"en": "After"}})
+    for jump in (1, 58):
+        anchors = [MediaClockAnchor(session_seconds=0, media_seconds=50, epoch="first"),
+                   MediaClockAnchor(session_seconds=4, media_seconds=jump, epoch="second")]
+        for fmt, sep in (("srt", ","), ("vtt", ".")):
+            text = subtitle_text([before, after], "en", fmt, anchors=anchors)
+            assert f"00:00:51{sep}000 --> 00:00:54{sep}000\nBefore" in text
+            assert f"00:00:{jump:02}{sep}000 --> 00:00:{jump + 1:02}{sep}000\nAfter" in text
+
+
 def test_pending_start_cancellation_and_correction_fairness():
     async def run():
         gate = InferenceGate()
