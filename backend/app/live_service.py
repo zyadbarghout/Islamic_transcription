@@ -52,6 +52,7 @@ from .live_models import (
 )
 from .live_providers import (
     CohereArabicClient,
+    CpuWhisperClient,
     IncompleteVerification,
     LocalNemotronClient,
     LocalTtsClient,
@@ -9071,7 +9072,7 @@ class LiveAudioStream:
             self._prefer_primary_once = False
             use_backup = (
                 False
-                if primary_retry or self._backup_unavailable
+                if primary_retry or self._backup_unavailable or self.session.asr_engine == "whisper_cpu"
                 else self._recovery_using_backup or self._recovery_attempts >= 3
             )
             # A Cohere-assisted backup keeps its Cohere finalizer; only the
@@ -9200,7 +9201,8 @@ class LiveAudioStream:
         """
         client = getattr(self.factory, "nemotron_client", None)
         if (
-            self._recovery_attempts < 3
+            self.session.asr_engine == "whisper_cpu"
+            or self._recovery_attempts < 3
             or self._retired
             or client is None
             or not hasattr(client, "restart_sidecar")
@@ -9678,6 +9680,8 @@ class LiveRuntime:
         self.broker = LiveEventBroker(self.store)
         self.nemotron_asr = LocalNemotronClient()
         self.local_asr = LocalWhisperKitClient()
+        cpu_path = os.getenv("BAYAN_CPU_WHISPER_PATH")
+        self.cpu_asr = CpuWhisperClient(cpu_path) if cpu_path else None
         self.cohere_asr = CohereArabicClient()
         self.speechmatics_asr = SpeechmaticsBatchClient()
         self.tts = LocalTtsClient()
@@ -9693,6 +9697,7 @@ class LiveRuntime:
             self.cohere_asr,
             nemotron_client=self.nemotron_asr,
             speechmatics_client=self.speechmatics_asr,
+            cpu_client=self.cpu_asr,
             semantic_completion_probe=references.has_complete_quran_ending,
             semantic_continuation_probe=references.has_likely_quran_continuation,
         )
@@ -9727,8 +9732,22 @@ class LiveRuntime:
     ) -> asyncio.Task[None]:
         """Finalize a detached capture without keeping Pause blocked."""
 
-        task = asyncio.create_task(stream.close(drain=drain))
         tasks = self._closing_audio_tasks.setdefault(session_id, set())
+
+        async def finish():
+            await stream.close(drain=drain)
+            # CPU finals may split off a short trailing phrase. Once the last
+            # paused decoder is done there will be no next word to commit it.
+            if (
+                drain and self.cpu_asr is not None
+                and session_id not in self._active_audio
+                and session_id not in self._ending_sessions
+                and all(t.done() or t is asyncio.current_task() for t in tasks)
+                and self.store.session(session_id).asr_engine == "whisper_cpu"
+            ):
+                await self.pipeline.flush_semantic_unit(session_id)
+
+        task = asyncio.create_task(finish())
         tasks.add(task)
 
         def finished(completed: asyncio.Task[None]) -> None:
@@ -9748,6 +9767,22 @@ class LiveRuntime:
     async def _wait_for_audio_closes(self, session_id: UUID) -> None:
         while tasks := tuple(self._closing_audio_tasks.get(session_id, ())):
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def wait_for_paused_export(self, session_id: UUID) -> None:
+        """Snapshot a paused capture only after its final translations settle."""
+        if session_id in self._active_audio:
+            return
+        # asyncio.wait leaves the underlying work running on timeout or disconnect.
+        async with asyncio.timeout(35):
+            closing = tuple(self._closing_audio_tasks.get(session_id, ()))
+            if closing:
+                await asyncio.wait(closing)
+            pending = [
+                task for task in self.pipeline._enrichment_tasks
+                if self.pipeline._task_sessions.get(task) == session_id
+            ]
+            if pending:
+                await asyncio.wait(pending)
 
     async def request_acoustic_checkpoint(self, session_id: UUID) -> None:
         async with self._audio_lock:
@@ -9817,7 +9852,9 @@ class LiveRuntime:
             if session.asr_engine == "cohere_arabic" and not cohere_status["available"]:
                 remaining.append("cohere_finalizer:unavailable")
             primary_ready = (
-                nemotron_status["available"]
+                self.cpu_asr is not None
+                if session.asr_engine == "whisper_cpu"
+                else nemotron_status["available"]
                 if session.asr_engine in {"adaptive", "nemotron", "cohere_arabic"}
                 else local_status["available"]
             )
@@ -9906,6 +9943,10 @@ class LiveRuntime:
                 )
 
     async def session_models_ready(self, session: LiveSession) -> bool:
+        if session.asr_engine == "whisper_cpu":
+            return self.cpu_asr is not None and await self.translations.engine_ready(
+                session.translation_engine, session.mode
+            )
         nemotron, whisperkit, cohere, speechmatics, translation_ready = await asyncio.gather(
             self.nemotron_asr.status(),
             self.local_asr.status(),
@@ -9969,7 +10010,9 @@ class LiveRuntime:
         )
         translation = translation_engines.get(session.translation_engine, {})
         primary = (
-            nemotron
+            {"available": self.cpu_asr is not None}
+            if session.asr_engine == "whisper_cpu"
+            else nemotron
             if session.asr_engine in {"adaptive", "nemotron", "speechmatics"}
             else whisperkit
         )
@@ -10002,7 +10045,9 @@ class LiveRuntime:
                     else "degraded"
                 ),
                 "specialist": (
-                    "ready"
+                    "off"
+                    if session.asr_engine == "whisper_cpu"
+                    else "ready"
                     if specialist.get("available")
                     else self._model_warm_states.get(session.id, "warming")
                 ),
@@ -10104,6 +10149,13 @@ class LiveRuntime:
             self.store.delete_session(session_id)
 
     async def select_engines(self, body: LiveSessionCreate) -> tuple[str, str]:
+        if body.asr_engine == "whisper_cpu":
+            return (
+                f"whisper-cpu:{self.cpu_asr.model}" if self.cpu_asr else "unavailable",
+                body.translation_engine
+                if await self.translations.engine_ready(body.translation_engine, body.mode)
+                else "unavailable",
+            )
         nemotron_asr, local_asr, cohere_asr, speechmatics_asr = await asyncio.gather(
             self.nemotron_asr.status(),
             self.local_asr.status(),
@@ -10177,6 +10229,8 @@ class LiveRuntime:
             self.translations.engine_statuses(),
         )
         failures: list[str] = []
+        if body.asr_engine == "whisper_cpu" and self.cpu_asr is None:
+            failures.append("Whisper CPU model is not loaded")
         if body.asr_engine in {"nemotron", "speechmatics"} and not nemotron.get("available"):
             failures.append("Nemotron streaming ASR is not running")
         if body.asr_engine == "adaptive" and not (
@@ -10241,7 +10295,7 @@ class LiveRuntime:
             "model_path": str(vad.path),
         }
         warnings: list[str] = []
-        if not nemotron_asr["available"]:
+        if not nemotron_asr["available"] and self.cpu_asr is None:
             if local_asr["available"]:
                 warnings.append(
                     "Nemotron is not ready; WhisperKit recovery is available"
@@ -10252,7 +10306,7 @@ class LiveRuntime:
             warnings.append(
                 "Silero VAD weights are absent; adaptive energy VAD is active"
             )
-        if not nemotron_asr["available"] and not local_asr["available"]:
+        if not nemotron_asr["available"] and not local_asr["available"] and self.cpu_asr is None:
             warnings.append("No speech engine is available")
         elif (
             cohere_asr.get("configured")
@@ -10283,8 +10337,9 @@ class LiveRuntime:
                 )
         elif memory is not None:
             # Room for the Cohere check (8-bit on a Mac, peak 2.5 GB) and the
-            # speech model (peak 2.3 GB) if they are not loaded yet.
-            needed = 1.5 if cohere_asr.get("server_available") else 4.0
+            # speech model (peak 2.3 GB) if they are not loaded yet. The CPU
+            # rehearsal mode uses neither, and its own model is already loaded.
+            needed = 1.5 if cohere_asr.get("server_available") or self.cpu_asr else 4.0
             needed += 2.3 if tts_pending else 0.0
             if memory["available_gb"] < needed:
                 warnings.append(
@@ -10333,6 +10388,10 @@ class LiveRuntime:
             "nemotron_asr": nemotron_asr,
             "cohere_asr": cohere_asr,
             "asr_engines": {
+                **({"whisper_cpu": {
+                    "available": True, "configured": True, "provider": "whisper-cpu",
+                    "model": self.cpu_asr.model,
+                }} if self.cpu_asr else {}),
                 "nemotron": nemotron_asr,
                 "whisperkit": local_asr,
                 "cohere_arabic": cohere_asr,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -11,6 +12,7 @@ LiveMode = Literal["local_only", "cloud_allowed"]
 AsrEngine = Literal[
     "adaptive",
     "nemotron",
+    "whisper_cpu",
     "whisperkit",
     "cohere_arabic",
     "speechmatics",
@@ -36,7 +38,7 @@ DEFAULT_MODE: "LiveMode" = "cloud_allowed"
 
 
 def default_asr_engine() -> AsrEngine:
-    return DEFAULT_ASR_ENGINE
+    return "whisper_cpu" if os.getenv("BAYAN_CPU_WHISPER_PATH") else DEFAULT_ASR_ENGINE
 
 
 def default_translation_engine() -> TranslationEngine:
@@ -116,6 +118,12 @@ class LiveSessionCreate(BaseModel):
 
     @model_validator(mode="after")
     def normalize_target_locales(self):
+        if self.asr_engine == "whisper_cpu":
+            if "review_policy" not in self.model_fields_set:
+                self.review_policy = "review_all"
+            if ("translation_engine" not in self.model_fields_set
+                    and self.mode == "cloud_allowed" and os.getenv("DEEPL_API_KEY")):
+                self.translation_engine = "deepl"
         if self.caption_delivery is None:
             self.caption_delivery = "verified" if self.asr_engine == "adaptive" else "early"
         targets = self.target_locales or [self.target_locale]

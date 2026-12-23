@@ -134,7 +134,16 @@ def flag_moment(session_id: UUID, body: TrialFlag):
     return {"recorded": True}
 
 
-@router.get("/sessions/{session_id}/subtitles", dependencies=[Depends(live_auth.require_admin)])
+async def _wait_for_export(session_id: UUID) -> None:
+    session = _session_or_404(session_id)
+    if session.asr_engine == "whisper_cpu" and session.status == "live":
+        try:
+            await live_runtime.wait_for_paused_export(session_id)
+        except TimeoutError:
+            raise HTTPException(409, "The final captions are still processing. Retry the export shortly.") from None
+
+
+@router.get("/sessions/{session_id}/subtitles", dependencies=[Depends(live_auth.require_admin), Depends(_wait_for_export)])
 def export_subtitles(session_id: UUID, locale: str = Query(default="en", pattern="^(ar|en|de)$"),
                      format: str = Query(default="srt", pattern="^(srt|vtt)$"),
                      clock: str = Query(default="session", pattern="^(session|media)$"),
@@ -602,7 +611,7 @@ def session_metrics(session_id: UUID) -> dict:
 
 @router.get(
     "/sessions/{session_id}/export.zip",
-    dependencies=[Depends(live_auth.require_admin)],
+    dependencies=[Depends(live_auth.require_admin), Depends(_wait_for_export)],
 )
 def export_session_zip(session_id: UUID) -> FastAPIResponse:
     session = _session_or_404(session_id)
@@ -619,7 +628,7 @@ def export_session_zip(session_id: UUID) -> FastAPIResponse:
 
 @router.get(
     "/sessions/{session_id}/export.txt",
-    dependencies=[Depends(live_auth.require_admin)],
+    dependencies=[Depends(live_auth.require_admin), Depends(_wait_for_export)],
 )
 def export_session_text(session_id: UUID) -> FastAPIResponse:
     session = _session_or_404(session_id)

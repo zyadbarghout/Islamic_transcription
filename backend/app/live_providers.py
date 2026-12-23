@@ -882,6 +882,56 @@ class WhisperKitPCMStream:
                     utterance.future.set_exception(exc)
 
 
+class CpuWhisperClient:
+    """Local 16 kHz utterances. No audio files, model downloads or cloud ASR."""
+
+    model = "faster-whisper-small-int8"
+    # Each decode processes a full Whisper window. Keep CPU time for finals.
+    final_only = True
+
+    def __init__(self, path: str) -> None:
+        from faster_whisper import WhisperModel
+
+        self.decoder = WhisperModel(
+            path, device="cpu", compute_type="int8", cpu_threads=6, local_files_only=True,
+        )
+
+    async def transcribe(
+        self, pcm: bytes, locale: str, prompt: str | None = None, *, start_seconds: float = 0.0,
+    ) -> EngineHypothesis:
+        if not pcm or len(pcm) % 2:
+            raise NoSpeechDetected("Expected complete PCM16 samples")
+
+        def decode():
+            samples = _numpy.frombuffer(pcm, dtype="<i2").astype("float32") / 32768.0
+            chunks, _ = self.decoder.transcribe(
+                samples, language=locale.split("-", 1)[0], beam_size=3, temperature=0,
+                without_timestamps=True, word_timestamps=True, condition_on_previous_text=False,
+            )
+            text, tokens = [], []
+            duration = len(samples) / 16_000
+            for chunk in chunks:
+                text.append(chunk.text.strip())
+                for word in chunk.words or ():
+                    if not word.word.strip() or not 0 <= word.start < word.end or word.start >= duration:
+                        continue
+                    tokens.append(StableAsrToken(
+                        text=word.word.strip(),
+                        start_seconds=start_seconds + word.start,
+                        end_seconds=start_seconds + min(word.end, duration),
+                    ))
+            return " ".join(text).strip(), tokens
+
+        started = time.monotonic()
+        text, tokens = await asyncio.to_thread(decode)
+        if not text or is_non_speech_transcript(text):
+            raise NoSpeechDetected("Whisper returned no speech")
+        return EngineHypothesis(
+            text=text, final=True, provider=f"whisper-cpu:{self.model}", stable_tokens=tokens,
+            asr_latency_ms=round((time.monotonic() - started) * 1000),
+        )
+
+
 class LocalWhisperKitClient:
     """Uses Argmax's local OpenAI-compatible server without writing audio to disk."""
 
@@ -4320,6 +4370,7 @@ class AdaptiveLocalSpeechSession:
 
         if (
             not self._stream_mode
+            and not getattr(self.client, "final_only", False)
             and self.speech_started_at is not None
             and self.buffered_seconds >= 0.8
             and now - self.last_partial_at >= 0.9
@@ -4460,7 +4511,13 @@ class AdaptiveLocalSpeechSession:
             ),
             default=0.0,
         )
+        # A final-only CPU decoder has no streaming token frontier. Bound
+        # continuous speech with the same overlap and deduplication as above.
         rolling_boundary = bool(
+            getattr(self.client, "final_only", False)
+            and len(self.buffer) >= self._pcm_bytes(self.hard_boundary_seconds)
+            and voiced
+        ) or bool(
             self._stream_mode
             and self.speech_started_at is not None
             and utterance_seconds >= self.hard_boundary_seconds
@@ -5378,6 +5435,12 @@ class AdaptiveLocalSpeechSession:
                             uncertainty_reasons=["asr_final_recovery_required"],
                         )
                 engine_failures = []
+            elif isinstance(self.client, CpuWhisperClient):
+                # The word clock is relative to this overlapping PCM window.
+                hypothesis = await self.client.transcribe(
+                    pcm, self.session.source_locale, start_seconds=start,
+                )
+                engine_failures = []
             else:
                 hypothesis = await self.client.transcribe(
                     pcm,
@@ -6191,11 +6254,13 @@ class SpeechProviderFactory:
         cohere_client: CohereArabicClient,
         nemotron_client: LocalNemotronClient | None = None,
         speechmatics_client: SpeechmaticsBatchClient | None = None,
+        cpu_client: CpuWhisperClient | None = None,
         semantic_completion_probe: Callable[[str], bool] | None = None,
         semantic_continuation_probe: Callable[[str], bool] | None = None,
     ) -> None:
         self.nemotron_client = nemotron_client or LocalNemotronClient()
         self.whisper_client = whisper_client
+        self.cpu_client = cpu_client
         self.cohere_client = cohere_client
         self.speechmatics_client = speechmatics_client or SpeechmaticsBatchClient()
         self.semantic_completion_probe = semantic_completion_probe
@@ -6208,6 +6273,14 @@ class SpeechProviderFactory:
         *,
         prefer_whisperkit: bool = False,
     ):
+        if session.asr_engine == "whisper_cpu":
+            if self.cpu_client is None:
+                raise RuntimeError("Whisper CPU model is not loaded")
+            return AdaptiveLocalSpeechSession(
+                session, self.cpu_client, callbacks,
+                semantic_completion_probe=self.semantic_completion_probe,
+                semantic_continuation_probe=self.semantic_continuation_probe,
+            )
         nemotron_status, whisper_status, cohere_status, speechmatics_status = await asyncio.gather(
             self.nemotron_client.status(),
             self.whisper_client.status(),

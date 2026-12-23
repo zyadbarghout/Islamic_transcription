@@ -50,6 +50,9 @@ def is_error_evidence(reason: str) -> bool:
 def output_status(segment: LiveSegment) -> Literal["reviewed", "verified", "unverified"]:
     if segment.verification_provider == "moderator":
         return "reviewed"
+    # The small processor model is wrong more often and nothing checks it.
+    if segment.asr_provider.startswith("whisper-cpu:"):
+        return "unverified"
     if any(is_error_evidence(reason) for reason in segment.review_reasons):
         return "unverified"
     return "verified"

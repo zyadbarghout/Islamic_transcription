@@ -533,6 +533,8 @@ def test_verified_mode_shows_fast_captions_while_cohere_is_offline(tmp_path, mon
         await asyncio.sleep(0)
         assert result.published and not result.review_reasons
         assert store.segment(second.id).published
+        emitted = outputs.published(session.id)
+        assert len(emitted) == 4 and all(output.status == "verified" for output in emitted)
         degraded = [e for e in store.events_after(session.id, 0) if e.type == "pipeline.degraded"]
         assert [e.payload["component"] for e in degraded] == ["asr_verification"]  # once
         assert warmed == [str(session.id)]
