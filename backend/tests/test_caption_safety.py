@@ -400,6 +400,16 @@ def test_translations_use_the_house_term_allah():
     assert apply_house_terms("false gods", "الله", "en") == "false gods"
 
 
+def test_house_term_keeps_the_generic_noun_in_the_testimony_of_faith():
+    from app.live_providers import apply_house_terms
+
+    source = "وأشهد أن لا إله إلا الله وحده لا شريك له"
+    text = "Und ich bezeuge, dass es keinen Gott gibt außer Allah allein"
+    assert apply_house_terms(text, source, "de") == text
+    assert apply_house_terms("Kein Gott außer Gott", source, "de") == "Kein Gott außer Allah"
+    assert apply_house_terms("No God but God", source, "en") == "No God but Allah"
+
+
 def test_engine_disagreement_is_released_only_when_both_readings_translate_alike(tmp_path):
     import asyncio
     from uuid import uuid4

@@ -198,8 +198,10 @@ def mark_vocatives(text: str) -> str:
     return " ".join(out)
 
 
-_GOD_EN = re.compile(r"\bGod(?='s\b|\b)")
-_GOD_DE = re.compile(r"\bGott(es)?\b")
+# In the testimony of faith the negated noun means إله, not the name الله.
+# German capitalizes both uses, e.g. "keinen Gott gibt außer Allah".
+_GOD_EN = re.compile(r"(?<!\b(?i:no)\s)\bGod\b")
+_GOD_DE = re.compile(r"(?<!\b(?i:kein)\s)(?<!\b(?i:keinen)\s)\bGott(es)?\b")
 
 
 def apply_house_terms(translation: str, source: str, locale: str) -> str:
