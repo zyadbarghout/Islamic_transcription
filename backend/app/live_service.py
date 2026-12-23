@@ -10923,7 +10923,6 @@ class LiveRuntime:
             self.cohere_asr.status(),
             self.speechmatics_asr.status(),
         )
-        translation_engines = await self.translations.engine_statuses()
         if body.asr_engine == "nemotron" and nemotron_asr["available"]:
             selected_asr = f"nemotron:{self.nemotron_asr.model}"
         elif (
@@ -11074,7 +11073,7 @@ class LiveRuntime:
             and not cohere_asr.get("available")
         ):
             warnings.append("Accuracy specialist is retrying")
-        if not (
+        if not translation_engines.get("auto", {}).get("available") and not (
             local_translation["available"] and local_translation["license_accepted"]
         ):
             warnings.append("No translation engine is available")
@@ -11117,9 +11116,14 @@ class LiveRuntime:
             translation_engines.setdefault("deepl", {})["usage"] = deepl_usage
             if remaining < DEEPL_LOW_QUOTA_CHARACTERS:
                 sermons = max(0, remaining // DEEPL_CHARACTERS_PER_SERMON)
+                fallback = (
+                    "The local translator takes over when it runs out."
+                    if local_translation.get("available") and local_translation.get("license_accepted")
+                    else "The local translation fallback is unavailable."
+                )
                 warnings.append(
                     f"DeepL has {remaining:,} characters left this month (about {sermons} "
-                    "sermons); the local translator takes over when it runs out"
+                    f"sermons). {fallback}"
                 )
         if speaking_sessions and not tts.get("available"):
             warnings.append(

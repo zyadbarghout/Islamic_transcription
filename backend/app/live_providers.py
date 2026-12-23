@@ -2162,14 +2162,22 @@ class TranslationProviderSet:
                 "model": name,
                 "reason": None if available[name] else reasons[name],
             }
+        # Only what automatic translation really tries: Smartcat is never in its
+        # order, and the local model refuses to run before its license is accepted.
         engines["auto"] = {
-            "available": any(item["available"] for item in engines.values()),
+            "available": self._local_ready(local) or any(
+                available[name] for name in TranslationRouter.CLOUD_ORDER if name != "local"
+            ),
             "configured": True,
             "provider": "automatic",
             "model": "Best available provider",
             "reason": None,
         }
         return engines
+
+    @staticmethod
+    def _local_ready(local: dict) -> bool:
+        return bool(local.get("available") and local.get("license_accepted"))
 
     async def deepl_usage(self) -> dict | None:
         """DeepL quota, cached for 10 minutes; None when unknown."""
@@ -2191,8 +2199,8 @@ class TranslationProviderSet:
         statuses = await self.engine_statuses()
         if engine not in {"local", "auto"} and mode != "cloud_allowed":
             return False
-        if engine == "auto" and mode == "local_only":
-            return bool(statuses["local"]["available"])
+        if engine == "local" or (engine == "auto" and mode == "local_only"):
+            return self._local_ready(statuses["local"])
         return bool(statuses.get(engine, {}).get("available"))
 
     def _resolved_engine(self, session: LiveSession) -> str:

@@ -10009,3 +10009,18 @@ def test_previous_live_captions_use_commit_order_and_isolate_sessions(tmp_path):
     assert [s.semantic_sequence for s in store.previous_segments(current, 20)] == [1, 2, 4]
 
 
+def test_automatic_translation_is_ready_only_with_an_engine_it_really_uses(monkeypatch):
+    for name in ("ACCOUNT_ID", "API_KEY", "PROFILE_ID"):
+        monkeypatch.setenv(f"SMARTCAT_{name}", "test")
+    provider = TranslationProviderSet()
+    local = {"available": True, "license_accepted": False}
+
+    async def local_status():
+        return local
+
+    monkeypatch.setattr(provider, "local_status", local_status)
+    ready = lambda mode: asyncio.run(provider.engine_ready("auto", mode))  # noqa: E731
+    # Smartcat is chosen by hand only; the local model needs its license first.
+    assert not ready("cloud_allowed") and not ready("local_only")
+    local["license_accepted"] = True
+    assert ready("cloud_allowed") and ready("local_only")
