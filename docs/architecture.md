@@ -71,8 +71,6 @@ published marked "may contain errors" (`caption_outputs.output_status`); only
 a moderator's **Hold**, an edit in progress, or the review-all policy holds
 it back.
 
-## Compatibility boundary
+## Interface
 
-`/api/v2` is the production live interface. The original upload-based v1
-routes remain research compatibility adapters and are not used by the React
-studio or venue deployment.
+`/api/v2` is the only API.

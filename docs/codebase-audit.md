@@ -2,7 +2,7 @@
 
 > Historical v1 audit. The production live path has since moved to `/api/v2`;
 > see [architecture.md](architecture.md) for the current local-only design.
-> Findings below apply only to the retained upload-based research adapters.
+> The upload-based v1 API described below has since been removed.
 
 Audit date: 2026-07-26
 

@@ -14,4 +14,4 @@ if [[ ! -d "$HADITH_ROOT/lk-hadith" ]]; then
 fi
 
 printf 'Reference sources are available under %s\n' "$HADITH_ROOT"
-printf 'Start ILTP, then run: curl -X POST http://127.0.0.1:8000/api/references/import\n'
+printf 'They are imported the next time the API starts.\n'

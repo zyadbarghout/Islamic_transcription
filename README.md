@@ -5,9 +5,8 @@ and German, protects Quran quotations, and publishes stable captions to projecto
 audiences. Version 2 is designed for one venue running on a 16 GB Apple-silicon
 Mac, with transient audio and no paid infrastructure requirement.
 
-The original v1 research API and export format remain available as compatibility
-adapters behind `ENABLE_LEGACY_API`. New live sessions use `/api/v2`, SQLite, the React studio, 100 ms PCM
-streaming, and non-blocking event delivery.
+Live sessions use `/api/v2`, SQLite, the React studio, 100 ms PCM streaming, and
+non-blocking event delivery.
 
 ## Realtime delivery and review
 
@@ -125,9 +124,8 @@ Open:
 - Readiness: <http://127.0.0.1:8000/api/v2/health/ready>
 - API: <http://127.0.0.1:8000/docs>
 
-Without an ASR or translation sidecar, the studio still supports typed Arabic
-input for pipeline and UI testing. It will not enable live capture when the
-selected speech engine is unavailable.
+The studio opens without the speech and translation engines, but it will not
+enable live capture until the selected speech engine is available.
 
 ### Test with an online video
 
@@ -363,27 +361,28 @@ Persisted events include `session_id`, monotonic `seq`, optional `segment_id`,
 `pipeline.degraded`, `pipeline.recovered`, `capture.acquired`,
 `capture.handed_off`, and `audio.gap`.
 
-Publication is strictly chronological. A ready caption has the `queued` stage
-until every earlier caption is published. If an earlier segment needs review,
-later translations may finish in the background but remain invisible to the
-audience; publishing the blocker releases subsequent ready captions in order.
+Captions publish in speech order. A ready caption has the `queued` stage until
+every earlier caption is published. A held caption keeps later ones waiting for
+at most five seconds; then they continue without it, and it can still be
+corrected and published late. The wait is longer only while a reviewer is
+editing it or pointing at it.
 
 Local translation has a 12-second total deadline by default. A transient local
 failure is retried once, with a seven-second maximum per attempt. These bounds
 are configurable through `HY_MT_TOTAL_TIMEOUT_SECONDS`,
 `HY_MT_ATTEMPT_TIMEOUT_SECONDS`, and `HY_MT_MAX_ATTEMPTS`. After the final
-attempt the caption is held without publishing an incomplete bundle. Invalid
-output—prompt echo, copied Arabic, missing protected spans, empty output, or
+attempt the caption publishes in the languages that succeeded; it is held only
+when none did. Invalid output—prompt echo, copied Arabic, missing protected spans, empty output, or
 truncation—is retried once. German then uses the approved English result as an
 exceptional pivot only if direct Arabic-to-German still fails. Recovery
 controls remain available in Advanced. Local requests reuse stable
 locale-specific llama.cpp slots and Hy-MT2's official source/background
 delimiters.
 
-The normal review window starts only after Arabic, English, German, and the
-reference decision are all ready. For five seconds the only primary action is
-**Hold for review**. Otherwise the complete bundle publishes in speech order.
-Holding reveals correction, source selection, publish, and discard tools.
+A caption publishes by itself once its translations and the reference decision
+are ready. A **Review window** (0 by default) adds a short delay first; during it
+the main action is **Hold for review**. Holding reveals correction, source
+selection, publish, and discard tools.
 
 The local reference index supports the complete nine-collection ODbL
 Open-Hadith-Data snapshot and pinned HadeethEnc reviewed English/German. Import
@@ -493,9 +492,7 @@ putting any network request on the live path. See
   canonical text comes from HadeethEnc where available, while the expanded
   human English layer supplies collection coverage beyond HadeethEnc.
 
-The v1 compatibility upload endpoints can still write audio for old research
-workflows. Do not use those endpoints in production. The automated v2 privacy
-test verifies that the new live path creates no audio artifact.
+An automated privacy test verifies that the live path creates no audio artifact.
 
 ## Validation
 
@@ -528,13 +525,11 @@ uv run python scripts/soak_live_stack.py --sample /path/to/rehearsal-16k-mono.wa
 The harness fails above 12 GB live-stack RSS or when client event queues grow
 continuously.
 
-## Legacy compatibility
+## Offline experiments
 
-The old `/api/lectures`, `/ws/lectures`, ZIP/TXT exports, vanilla frontends, CPU
-`faster-whisper`, Hugging Face ASR, Gemma correction, and multi-provider
-translation adapters remain in the repository for migration and offline
-experiments. They are not selected by `/api/v2` and should not be treated as the
-production live path.
+`scripts/run_benchmarks.py` compares other engines (`faster-whisper`, Hugging
+Face ASR, Gemma correction, more translators) on recorded audio. They are not
+part of the live path. Install their packages with `uv sync --group legacy`.
 
 Public release is still contingent on repository licensing, model-license
 review, required Quran attribution, and permission for any Hadith corpus used at

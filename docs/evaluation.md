@@ -7,7 +7,7 @@ check that can catch what you touched:
 
 | Command | Time | Needs models | Catches |
 | --- | ---: | :---: | --- |
-| `make test` | ~1 min | no | logic regressions in v2 (the disabled v1 lecture API is skipped; `make test-legacy` runs it) |
+| `make test` | ~1 min | no | logic regressions in v2 |
 | `make check` | ~3 min | no | the above + TypeScript + browser e2e of the studio |
 | `make eval-quick` | ~2 min | yes | one real 5-minute sermon at 3x through the production default (Verified): lost or duplicated captions, stalls, WER, holds |
 | `make eval` | ~20 min | yes | the full 60-minute development split with human transcripts, production default |

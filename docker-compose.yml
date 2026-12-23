@@ -7,7 +7,6 @@ services:
     environment:
       LIVE_DB_PATH: /app/data/live.sqlite3
       REFERENCE_DB_PATH: /app/data/references.sqlite
-      AUDIO_STORAGE_DIR: /app/data/audio
       WHISPERKIT_URL: ${WHISPERKIT_URL:-http://host.docker.internal:50060}
       HY_MT_URL: ${HY_MT_URL:-http://host.docker.internal:8081}
     extra_hosts:
