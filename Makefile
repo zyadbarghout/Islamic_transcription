@@ -1,4 +1,4 @@
-.PHONY: install build-ui dev dev-ui test test-legacy typecheck check eval-quick eval eval-live eval-mecca eval-extra eval-fast caption-report eval-translation eval-translators up down
+.PHONY: install build-ui dev dev-ui test typecheck check eval-quick eval eval-live eval-mecca eval-extra eval-fast caption-report eval-translation eval-translators up down
 
 PY = PYTHONPATH=backend uv run
 # Real-audio evaluations use the running local sidecars (Nemotron, Hy-MT,
@@ -19,12 +19,9 @@ dev: build-ui
 dev-ui:
 	npm run dev --prefix frontend-live
 
-# Fast unit tests (~1 min). The disabled v1 lecture API is excluded.
+# Fast unit tests (~1 min).
 test:
 	$(PY) pytest backend/tests -q
-
-test-legacy:
-	RUN_LEGACY_TESTS=1 $(PY) pytest backend/tests -q
 
 typecheck:
 	npm run typecheck --prefix frontend-live
