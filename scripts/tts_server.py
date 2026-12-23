@@ -20,11 +20,11 @@ Run with ``scripts/start_tts_server.sh`` (port ``TTS_PORT``, default 50063).
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import re
 import sys
-import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -137,14 +137,11 @@ async def add_voice(voice_id: str = Form(...), file: UploadFile = File(...)) -> 
         raise HTTPException(status_code=503, detail="Model is still loading")
     if not VOICE_ID.match(voice_id):
         raise HTTPException(status_code=400, detail="Invalid voice_id")
-    payload = await file.read()
-    with tempfile.NamedTemporaryFile(suffix=".wav") as handle:
-        handle.write(payload)
-        handle.flush()
-        try:
-            await asyncio.to_thread(engine.register_voice, voice_id, handle.name)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Could not read the voice sample: {exc}") from exc
+    sample = io.BytesIO(await file.read())
+    try:
+        await asyncio.to_thread(engine.register_voice, voice_id, sample)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read the voice sample: {exc}") from exc
     return {"voice_id": voice_id}
 
 

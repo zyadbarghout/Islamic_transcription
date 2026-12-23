@@ -1,9 +1,12 @@
 """GPU-free parts of the spoken-translation TTS sidecar."""
 
+import asyncio
+import io
 import sys
 from pathlib import Path
 
 import numpy as np
+from fastapi import UploadFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -46,3 +49,15 @@ def test_only_consented_profiles_are_registered(tmp_path, monkeypatch):
 
 def test_the_neutral_voice_reference_ships_with_the_repository():
     assert NEUTRAL_REFERENCE.is_file()
+
+
+def test_an_uploaded_voice_sample_stays_in_memory(monkeypatch):
+    received = []
+
+    class Engine:
+        def register_voice(self, voice_id, wav):
+            received.append((voice_id, wav.read()))
+
+    monkeypatch.setattr(tts_server, "engine", Engine())
+    asyncio.run(tts_server.add_voice("imam", UploadFile(io.BytesIO(b"RIFF voice"))))
+    assert received == [("imam", b"RIFF voice")]

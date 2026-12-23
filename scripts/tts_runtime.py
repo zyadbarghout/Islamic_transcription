@@ -2,9 +2,10 @@
 
 Both expose the same small surface to scripts/tts_server.py:
 
-- ``register_voice(voice_id, wav_path)`` caches a speaker from a reference
-  recording. Cloning uses the speaker-embedding ("x-vector") mode, which needs
-  no transcript. That suits an Arabic reference with English/German output.
+- ``register_voice(voice_id, wav)`` caches a speaker from a reference
+  recording (a path or an open file). Cloning uses the speaker-embedding
+  ("x-vector") mode, which needs no transcript. That suits an Arabic reference
+  with English/German output.
 - ``stream(text, language, voice_id)`` yields float32 mono chunks at
   ``sample_rate`` (24 kHz). MLX streams within a sentence; the CUDA package
   returns whole clips, so it is fed one sentence at a time.
@@ -23,7 +24,7 @@ import os
 import re
 import threading
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
 import numpy as np
 
@@ -73,10 +74,10 @@ def sentences(text: str) -> list[str]:
     return parts or ([text.strip()] if text.strip() else [])
 
 
-def load_reference(path: str | Path) -> np.ndarray:
+def load_reference(source: str | Path | BinaryIO) -> np.ndarray:
     import soundfile
 
-    audio, rate = soundfile.read(str(path), dtype="float32", always_2d=True)
+    audio, rate = soundfile.read(source, dtype="float32", always_2d=True)
     audio = audio.mean(axis=1)
     if rate != SAMPLE_RATE:
         # Linear resampling is enough for a speaker embedding.
@@ -145,8 +146,8 @@ class MlxEngine:
         # (0.524 vs 0.522 s per second of speech).
         mx.set_cache_limit(512 * 1024**2)
 
-    def register_voice(self, voice_id: str, wav_path: str | Path) -> None:
-        reference = self.mx.array(load_reference(wav_path))
+    def register_voice(self, voice_id: str, wav: str | Path | BinaryIO) -> None:
+        reference = self.mx.array(load_reference(wav))
         with self.lock:
             embedding = self.model.extract_speaker_embedding(reference)
             self.mx.eval(embedding)
@@ -255,8 +256,8 @@ class CudaEngine:
         # other processes on the same 8 GB card. (The Mac caps MLX's cache.)
         self.torch.cuda.empty_cache()
 
-    def register_voice(self, voice_id: str, wav_path: str | Path) -> None:
-        reference = load_reference(wav_path)
+    def register_voice(self, voice_id: str, wav: str | Path | BinaryIO) -> None:
+        reference = load_reference(wav)
         with self.lock:
             prompt = self.model.create_voice_clone_prompt(
                 ref_audio=(reference, SAMPLE_RATE), ref_text=None, x_vector_only_mode=True,

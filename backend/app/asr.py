@@ -602,11 +602,12 @@ class SpeechmaticsService:
 
     def transcribe(
         self,
-        audio_path: Path,
+        audio: Path | bytes,
         language: str | None,
         model_name: str | None = None,
         initial_prompt: str | None = None,
     ) -> dict:
+        """Transcribe a recording, or live WAV bytes, which never touch the disk."""
         del model_name, initial_prompt
         if not self._api_key():
             raise RuntimeError("Speechmatics requires SPEECHMATICS_API_KEY")
@@ -631,16 +632,17 @@ class SpeechmaticsService:
             },
         }
         wait_seconds = int(os.getenv("SPEECHMATICS_WAIT_SECONDS", "60"))
-        with self._prepared_audio(audio_path) as prepared_audio:
-            client = self._client()
-            with prepared_audio.open("rb") as audio:
-                response = client.post(
-                    f"{self._base_url()}/v2/jobs/?wait={wait_seconds}&format=json-v2",
-                    files={
-                        "data_file": (prepared_audio.name, audio, "audio/wav"),
-                        "config": (None, __import__("json").dumps(config), "application/json"),
-                    },
-                )
+        if not isinstance(audio, bytes):
+            with self._prepared_audio(audio) as prepared_audio:
+                audio = prepared_audio.read_bytes()
+        client = self._client()
+        response = client.post(
+            f"{self._base_url()}/v2/jobs/?wait={wait_seconds}&format=json-v2",
+            files={
+                "data_file": ("audio.wav", audio, "audio/wav"),
+                "config": (None, __import__("json").dumps(config), "application/json"),
+            },
+        )
         self._raise_for_response(response)
         payload = response.json()
         status = payload.get("status")

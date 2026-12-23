@@ -788,16 +788,15 @@ def test_libretranslate_status_rejects_an_unreachable_configured_endpoint(
     )
 
 
-def test_speechmatics_live_adapter_erases_its_temporary_audio(tmp_path):
-    paths = []
+def test_speechmatics_live_adapter_never_writes_audio_to_disk():
+    sent = []
 
     class FakeSpeechmatics:
         def status(self):
             return {"available": True, "configured": True, "reason": None}
 
-        def transcribe(self, path, language):
-            paths.append(path)
-            assert path.exists()
+        def transcribe(self, audio, language):
+            sent.append(audio)
             assert language == "ar"
             return {
                 "text": "الحمد لله",
@@ -810,7 +809,7 @@ def test_speechmatics_live_adapter_erases_its_temporary_audio(tmp_path):
 
     assert result.text == "الحمد لله"
     assert result.provider == "speechmatics:enhanced"
-    assert paths and not paths[0].exists()
+    assert isinstance(sent[0], bytes) and sent[0].startswith(b"RIFF")
 
 
 @pytest.mark.parametrize(

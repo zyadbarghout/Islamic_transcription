@@ -13,7 +13,6 @@ import html
 import re
 import sys
 import time
-import tempfile
 import unicodedata
 import wave
 from collections import deque
@@ -1970,25 +1969,11 @@ class SpeechmaticsBatchClient:
         if not pcm:
             raise NoSpeechDetected("Speechmatics received no audio")
         started = time.perf_counter()
-        wav_bytes = pcm_to_wav(pcm)
-        path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                prefix="iltp-speechmatics-live-",
-                suffix=".wav",
-                delete=False,
-            ) as handle:
-                handle.write(wav_bytes)
-                path = Path(handle.name)
-            result = await asyncio.to_thread(
-                self.service.transcribe,
-                path,
-                locale.split("-", 1)[0],
-            )
-        finally:
-            wav_bytes = b""
-            if path is not None:
-                path.unlink(missing_ok=True)
+        result = await asyncio.to_thread(
+            self.service.transcribe,
+            pcm_to_wav(pcm),
+            locale.split("-", 1)[0],
+        )
         text = str(result.get("text") or "").strip()
         if not text:
             raise NoSpeechDetected("Speechmatics returned no speech")
