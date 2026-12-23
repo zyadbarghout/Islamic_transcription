@@ -524,7 +524,6 @@ class LivePipeline:
         self.translations = translations
         self.relay = relay
         self.adaptive_finalizer = adaptive_finalizer
-        self.outputs = CaptionOutputs(store, broker)
         self._reference_cache: OrderedDict[tuple, list] = OrderedDict()
         self._reference_cache_lock = RLock()
         self._pending_final_audio_start: dict[tuple[UUID, str], float] = {}
@@ -618,6 +617,7 @@ class LivePipeline:
         # when it began, total paused seconds, the paused auto-publish time,
         # and the lease watcher.
         self._attention: dict[UUID, float] = {}
+        self.outputs = CaptionOutputs(store, broker, self._attention.__contains__)
         self._attention_started: dict[UUID, datetime] = {}
         self._attention_paused_seconds: dict[UUID, float] = {}
         self._paused_countdowns: dict[UUID, float] = {}
@@ -2637,6 +2637,8 @@ class LivePipeline:
                     revision=segment.revision,
                 )
                 self._schedule_auto_publish(segment.id, deadline)
+            if started is not None:
+                self.outputs.resume_countdown(segment, started)
             await self._flush_publication_queue_locked(segment.session_id)
             return self.store.segment(segment.id)
 
@@ -10860,6 +10862,7 @@ class LiveRuntime:
             if session.status == "ending":
                 raise RuntimeError("This session is already ending")
             self._ending_sessions.add(session_id)
+            self.pipeline.outputs.close_session(session_id)
             for segment in self.store.segments(session_id):
                 self.pipeline._cancel_auto_publish(segment.id)
             return self.store.set_session_status(session_id, "ending")

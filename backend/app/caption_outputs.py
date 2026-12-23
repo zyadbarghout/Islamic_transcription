@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
@@ -123,9 +123,13 @@ def create_output_schema(db) -> None:
 
 
 class CaptionOutputs:
-    def __init__(self, store: LiveStore, broker: LiveEventBroker) -> None:
+    def __init__(
+        self, store: LiveStore, broker: LiveEventBroker,
+        countdown_paused: Callable[[UUID], bool] | None = None,
+    ) -> None:
         self.store = store
         self.broker = broker
+        self.countdown_paused = countdown_paused
         self._timers: dict[UUID, asyncio.Task] = {}
 
     def published(self, session_id: UUID) -> list[CaptionOutput]:
@@ -237,6 +241,9 @@ class CaptionOutputs:
         except KeyError:
             self.close_session(session_id)
             return
+        if session.status in {"ending", "ended"}:
+            self.close_session(session_id)
+            return
         if session.output_paused:
             return
         now = datetime.now(timezone.utc)
@@ -291,7 +298,9 @@ class CaptionOutputs:
                     ready = (
                         candidate.processing_generation == segment.processing_generation
                         and (bool(row["manual"]) or (
-                            session.review_policy == "fast_safe_auto" and not self._blocked(segment, locale)
+                            session.review_policy == "fast_safe_auto"
+                            and not (self.countdown_paused and self.countdown_paused(segment.id))
+                            and not self._blocked(segment, locale)
                         ))
                     )
                     if not ready or (blocked and previous is None):
@@ -332,6 +341,22 @@ class CaptionOutputs:
                 if self._timers.get(session_id) is asyncio.current_task():
                     self._timers.pop(session_id, None)
         self._timers[session_id] = asyncio.create_task(release())
+
+    def resume_countdown(self, segment: LiveSegment, started: datetime) -> None:
+        now = datetime.now(timezone.utc)
+        with self.store._lock, self.store._write() as db:
+            rows = db.execute(
+                "SELECT locale, not_before FROM caption_outputs WHERE segment_id=? AND manual=0 AND published_json IS NULL",
+                (str(segment.id),),
+            ).fetchall()
+            for row in rows:
+                remaining = datetime.fromisoformat(row["not_before"]) - started
+                due = segment.auto_publish_at or now + max(timedelta(seconds=1), remaining)
+                db.execute(
+                    "UPDATE caption_outputs SET not_before=? WHERE segment_id=? AND locale=?",
+                    (due.isoformat(), str(segment.id), row["locale"]),
+                )
+        self.flush(segment.session_id)
 
     def reschedule(self, session_id: UUID, seconds: float) -> None:
         due = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()

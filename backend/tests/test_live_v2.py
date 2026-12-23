@@ -9600,14 +9600,19 @@ def test_pointing_at_a_caption_pauses_its_countdown_and_leaving_resumes_it(tmp_p
 
     async def exercise():
         pipeline._schedule_auto_publish(segment.id, segment.auto_publish_at)
+        pipeline.outputs.offer(segment, "en", segment.translations["en"], status="provisional")
+        pipeline.outputs.reschedule(session.id, 0.4)
         await pipeline.pause_countdown(segment.id)
         await asyncio.sleep(0.8)  # well past the original deadline
         assert store.segment(segment.id).published is False
+        assert not pipeline.outputs.published(session.id)
         resumed = await pipeline.resume_countdown(segment.id)
+        assert not pipeline.outputs.published(session.id)
         # It continues from the time left (at least 1 s), not a fresh window.
         left = (resumed.auto_publish_at - datetime.now(timezone.utc)).total_seconds()
         assert 0.5 < left <= 1.05
         await asyncio.sleep(1.3)
+        assert pipeline.outputs.published(session.id)[0].text == segment.translations["en"]
         pipeline.clear_session_transient(session.id)
 
     asyncio.run(exercise())

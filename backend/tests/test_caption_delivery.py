@@ -106,6 +106,20 @@ def test_review_delay_immediate_reschedule(tmp_path):
     asyncio.run(run())
 
 
+def test_ending_blocks_delayed_and_late_outputs(tmp_path):
+    async def run():
+        store, session, _, outputs = setup_store(tmp_path, auto_publish_delay_seconds=30)
+        item = caption(store, session)
+        outputs.offer(item, "en", "Waiting", status="provisional")
+        store.set_session_status(session.id, "ending")
+        outputs.reschedule(session.id, 0)
+        assert session.id not in outputs._timers
+        store.set_session_status(session.id, "ended")
+        outputs.offer(item, "de", "Late", status="verified", manual=True)
+        assert not outputs.published(session.id)
+    asyncio.run(run())
+
+
 def test_subtitles_use_speech_time_offset_and_drift(tmp_path):
     store, session, _, _ = setup_store(tmp_path)
     item = caption(store, session, translations={"en": "Good morning", "de": "Guten Morgen"})
