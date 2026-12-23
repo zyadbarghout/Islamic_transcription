@@ -2,6 +2,7 @@ export type LiveMode = "local_only" | "cloud_allowed";
 export type AsrEngine =
   | "adaptive"
   | "nemotron"
+  | "whisper_cpu"
   | "whisperkit"
   | "cohere_arabic"
   | "speechmatics";

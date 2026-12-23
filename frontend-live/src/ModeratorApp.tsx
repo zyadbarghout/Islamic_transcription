@@ -543,6 +543,22 @@ export function ModeratorApp() {
   }, [readiness?.relay.lan_url, session]);
   const phoneStudioUrl = readiness?.relay.secure_lan_url ?? "";
   const certificateUrl = readiness?.relay.ca_profile_url ?? "";
+  const cpuSpeech = readiness?.asr_engines?.whisper_cpu;
+  const cpuSelected = setup.asr_engine === "whisper_cpu";
+  const deepLReady = readiness?.translation_engines?.deepl?.available;
+  const usesDeepL = setup.mode === "cloud_allowed" && deepLReady &&
+    (setup.translation_engine === "auto" || setup.translation_engine === "deepl");
+  useEffect(() => {
+    if (cpuSpeech?.available && !readiness?.nemotron_asr?.available && !cpuSelected) {
+      setSetup((current) => ({
+        ...current,
+        asr_engine: "whisper_cpu",
+        translation_engine: current.mode === "cloud_allowed" && deepLReady && current.translation_engine === "auto"
+          ? "deepl" : current.translation_engine,
+        review_policy: "review_all",
+      }));
+    }
+  }, [cpuSpeech?.available, readiness?.nemotron_asr?.available, cpuSelected, deepLReady]);
   const selectedAsrLabel =
     session?.selected_asr === "unavailable"
       ? t("Not configured")
@@ -554,7 +570,7 @@ export function ModeratorApp() {
             ? t("Cohere-assisted")
             : session?.asr_engine === "speechmatics"
               ? t("Speechmatics cloud")
-              : t("WhisperKit recovery");
+              : session?.asr_engine === "whisper_cpu" ? "Whisper Small (CPU)" : t("WhisperKit recovery");
 
   useEffect(() => {
     const resolved = resolveReviewSelection(
@@ -1962,7 +1978,7 @@ export function ModeratorApp() {
           <div className="brand-mark" lang="ar">ب</div>
           <p className="eyebrow">{t("Bayān operator")}</p>
           <h1>{t("Moderator sign in")}</h1>
-          <p>{t("Use the venue administrator password configured on this Mac.")}</p>
+          <p>{t("Enter the studio password you set on this computer.")}</p>
           <label>
             {t("Password")}
             <input
@@ -2021,13 +2037,17 @@ export function ModeratorApp() {
                       : t("Starting services")}
                 </strong>
                 <span>
-                  {readiness?.ready
+                  {readiness?.ready && cpuSelected && usesDeepL
+                    ? t("Whisper Small runs locally after pauses. DeepL translates the text. No second speech check.")
+                    : readiness?.ready
                     ? t("Speech, translation, and references are available.")
                     : readiness?.warnings[0]
                       ? translateRuntimeText(readiness.warnings[0], t)
                       : t("Checking local services…")}
                 </span>
               </div>
+              {cpuSelected && <small>{t("Publication policy")} · {setup.review_policy === "review_all"
+                ? t("Review every caption") : t("Auto ordinary speech")}</small>}
             </div>
 
             <form className="production-setup-card" onSubmit={prepareSession}>
@@ -2206,6 +2226,7 @@ export function ModeratorApp() {
                           });
                         }}
                       >
+                        {cpuSpeech?.available && <option value="whisper_cpu">Whisper Small (CPU)</option>}
                         <option
                           value="adaptive"
                           disabled={
@@ -2442,8 +2463,8 @@ export function ModeratorApp() {
                   <div className="readiness-list">
                     <EngineRow
                       label={t("Live transcription")}
-                      detail={readiness?.nemotron_asr?.model ?? readiness?.local_asr.model ?? "Nemotron"}
-                      available={Boolean(readiness?.nemotron_asr?.available || readiness?.local_asr.available)}
+                      detail={cpuSelected ? "Whisper Small (CPU)" : readiness?.nemotron_asr?.model ?? readiness?.local_asr.model ?? "Nemotron"}
+                      available={Boolean(cpuSelected ? cpuSpeech?.available : readiness?.nemotron_asr?.available || readiness?.local_asr.available)}
                     />
                     <EngineRow
                       label={t("Verification")}
@@ -2456,8 +2477,9 @@ export function ModeratorApp() {
                     />
                     <EngineRow
                       label={t("Translation")}
-                      detail={readiness?.local_translation.model ?? "Hy-MT2 1.8B"}
-                      available={Boolean(readiness?.local_translation.available)}
+                      detail={usesDeepL
+                        ? "DeepL" : readiness?.translation_engines?.[setup.translation_engine]?.model ?? "Hy-MT2 1.8B"}
+                      available={Boolean(readiness?.translation_engines?.[setup.translation_engine]?.available)}
                     />
                     <EngineRow
                       label={t("Reference library")}
