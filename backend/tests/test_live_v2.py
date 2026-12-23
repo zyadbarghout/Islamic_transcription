@@ -7515,6 +7515,26 @@ def test_hadith_variants_resolve_to_one_reviewed_numbered_cluster():
     assert "4645" not in " ".join(primary.alternate_references)
 
 
+def test_close_accounts_only_submitted_trailing_digital_silence(tmp_path):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store)
+    broker = LiveEventBroker(store)
+    pipeline = LivePipeline(store, broker, FakeTranslations(), FakeRelay())
+    stream = LiveAudioStream(session, pipeline, broker, object())
+
+    async def exercise():
+        await stream.push(0, b"\1\0")
+        await stream.push(1, b"\0\0")
+        stream.coverage.submit(0, 2)
+        stream._record_committed(1, 4)
+        await stream.close()
+
+    asyncio.run(exercise())
+    gaps = [e for e in store.events_after(session.id, 0) if e.type == "audio.gap"]
+    assert len(gaps) == 1 and gaps[0].payload["missing_samples"] == 1
+    assert stream.coverage.summary().finalized_samples == 1
+
+
 def test_audio_reconnect_deduplicates_and_reorders_without_gap(tmp_path):
     store = LiveStore(tmp_path / "live.sqlite3")
     session = create_session(store)

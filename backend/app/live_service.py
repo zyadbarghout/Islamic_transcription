@@ -9719,6 +9719,13 @@ class LiveAudioStream:
         if self.engine is not None:
             await self.engine.close()
             self.engine = None
+        # A VAD endpoint leaves idle packets in the replay ring. Only
+        # submitted digital silence is safe to account without a decode.
+        for packet in reversed(self.ring):
+            if (self._committed_seq is None or packet.seq > self._committed_seq
+                    or packet.dropped or not packet.pcm or any(packet.pcm)):
+                break
+            self.coverage.finalize(packet.start_sample, packet.start_sample + len(packet.pcm) // 2)
         for start_sample, end_sample in self.coverage.unresolved_ranges():
             await self._record_audio_gap_interval(
                 "session_close_unowned_interval",

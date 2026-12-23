@@ -3485,6 +3485,9 @@ class SileroVad:
     """Small ONNX Silero VAD with an energy fallback when weights are absent."""
 
     chunk_samples = 512
+    # Silero's 16 kHz ONNX wrapper prepends the preceding 64 samples to
+    # each new 512-sample frame. Recurrent state alone is insufficient.
+    context_samples = 64
     _shared_path: Path | None = None
     _shared_session = None
     _shared_np = None
@@ -3500,6 +3503,7 @@ class SileroVad:
         self.threshold = float(os.getenv("SILERO_VAD_THRESHOLD", "0.28"))
         self.available = False
         self._pending = bytearray()
+        self._context = bytes(self.context_samples * 2)
         self._state = None
         self._np = None
         self._session = None
@@ -3539,7 +3543,8 @@ class SileroVad:
         highest = 0.0
         chunk_bytes = self.chunk_samples * 2
         while len(self._pending) >= chunk_bytes:
-            raw = bytes(self._pending[:chunk_bytes])
+            raw = self._context + bytes(self._pending[:chunk_bytes])
+            self._context = raw[-self.context_samples * 2:]
             del self._pending[:chunk_bytes]
             audio = (
                 self._np.frombuffer(raw, dtype=self._np.int16).astype(self._np.float32)
@@ -3563,6 +3568,7 @@ class SileroVad:
 
     def reset(self) -> None:
         self._pending.clear()
+        self._context = bytes(self.context_samples * 2)
         if self.available and self._np is not None:
             self._state = self._np.zeros((2, 1, 128), dtype=self._np.float32)
 
