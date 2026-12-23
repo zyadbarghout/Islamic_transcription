@@ -8,6 +8,8 @@ Mac, with transient audio and no paid infrastructure requirement.
 Live sessions use `/api/v2`, SQLite, the React studio, 100 ms PCM streaming, and
 non-blocking event delivery.
 
+What changed last: [December 2026](docs/changes-2026-12.md).
+
 ## Realtime delivery and review
 
 New sessions use one tested default (see `docs/evaluation.md`, "The default,
