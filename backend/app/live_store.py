@@ -777,21 +777,52 @@ class LiveStore:
                     )
         return current
 
-    def segments(self, session_id: UUID, *, published_only: bool = False) -> list[LiveSegment]:
+    # Draft commits have permanent order. Legacy rows fall back to timestamps.
+    SEGMENT_ORDER = (
+        " ORDER BY CASE WHEN semantic_sequence IS NULL THEN 1 ELSE 0 END, "
+        "semantic_sequence, start_seconds, created_at, rowid"
+    )
+
+    def segments(self, session_id: UUID, *, published: bool | None = None) -> list[LiveSegment]:
         query = "SELECT * FROM live_segments WHERE session_id = ?"
         params: list[Any] = [str(session_id)]
-        if published_only:
-            query += " AND published = 1"
-        # New captions receive a permanent order in the draft-commit
-        # transaction. The timestamp fallback keeps pre-migration fixtures and
-        # explicitly constructed offline rows deterministic.
-        query += (
-            " ORDER BY CASE WHEN semantic_sequence IS NULL THEN 1 ELSE 0 END, "
-            "semantic_sequence, start_seconds, created_at, rowid"
-        )
+        if published is not None:
+            query += " AND published = ?"
+            params.append(int(published))
+        query += self.SEGMENT_ORDER
         with self._connect() as db:
             rows = db.execute(query, params).fetchall()
         return [self._segment_from_row(row) for row in rows]
+
+    def previous_segments(self, segment: LiveSegment, limit: int) -> list[LiveSegment]:
+        """The captions just before this one in speech order, oldest first.
+
+        Decoding a whole sermon for every new caption blocked the event loop
+        for ~0.2 s per read at 800 captions.
+        """
+        with self._connect() as db:
+            if segment.semantic_sequence is not None:
+                # Live commits have a unique, indexed position. No timestamp-
+                # only row can precede them in SEGMENT_ORDER.
+                query = """
+                SELECT * FROM live_segments
+                WHERE session_id = ? AND semantic_sequence < (
+                    SELECT semantic_sequence FROM live_segments WHERE id = ?
+                )
+                ORDER BY semantic_sequence DESC LIMIT ?
+                """
+            else:
+                query = f"""
+                WITH ordered AS (
+                    SELECT id, ROW_NUMBER() OVER ({self.SEGMENT_ORDER}) AS position
+                    FROM live_segments WHERE session_id = ?
+                )
+                SELECT live_segments.* FROM live_segments JOIN ordered USING (id)
+                WHERE position < (SELECT position FROM ordered WHERE id = ?)
+                ORDER BY position DESC LIMIT ?
+                """
+            rows = db.execute(query, (str(segment.session_id), str(segment.id), limit)).fetchall()
+        return [self._segment_from_row(row) for row in reversed(rows)]
 
     def update_segment(
         self,

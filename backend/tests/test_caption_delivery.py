@@ -45,6 +45,25 @@ def test_independent_languages_order_corrections_and_reopen(tmp_path):
     assert CaptionOutputs(LiveStore(store.path), broker).published(session.id) == public
 
 
+def test_settled_outputs_are_skipped_when_correcting_an_older_caption(tmp_path, monkeypatch):
+    store, session, _, outputs = setup_store(tmp_path)
+    items = [caption(store, session, published=True, stage="published") for _ in range(5)]
+    for item in items:
+        outputs.offer(item, "en", "Original", status="verified")
+    decoded = []
+    decode = store._segment_from_row
+
+    def track(row):
+        decoded.append(row["id"])
+        return decode(row)
+
+    monkeypatch.setattr(store, "_segment_from_row", track)
+    outputs.offer(items[1], "en", "Revised", status="reviewed")
+    outputs.flush(session.id)
+    assert decoded == [str(items[1].id)]
+    assert any(o.segment_id == items[1].id and o.text == "Revised" for o in outputs.published(session.id))
+
+
 def test_stale_generation_and_hold_do_not_publish(tmp_path):
     store, session, _, outputs = setup_store(tmp_path)
     old = caption(store, session)

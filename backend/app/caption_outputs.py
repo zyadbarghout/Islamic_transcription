@@ -83,8 +83,12 @@ class MediaClockAnchor(BaseModel):
     kind: Literal["manual", "video"] = "manual"
 
 
+_PENDING = """published_json IS NULL OR
+    json_extract(candidate_json, '$.revision') > json_extract(published_json, '$.revision')"""
+
+
 def create_output_schema(db) -> None:
-    db.executescript("""
+    db.executescript(f"""
         CREATE TABLE IF NOT EXISTS caption_sources (
             segment_id TEXT NOT NULL REFERENCES live_segments(id) ON DELETE CASCADE,
             version TEXT NOT NULL,
@@ -104,6 +108,7 @@ def create_output_schema(db) -> None:
             PRIMARY KEY(segment_id, locale)
         );
         CREATE INDEX IF NOT EXISTS idx_caption_outputs_session ON caption_outputs(session_id);
+        CREATE INDEX IF NOT EXISTS idx_caption_pending ON caption_outputs(session_id) WHERE {_PENDING};
         CREATE TABLE IF NOT EXISTS media_clock_anchors (
             id TEXT PRIMARY KEY,
             session_id TEXT NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
@@ -238,28 +243,50 @@ class CaptionOutputs:
         events: list[tuple[str, CaptionOutput]] = []
         next_due: datetime | None = None
         with self.store._lock, self.store._write() as db:
-            segments = self.store.segments(session_id)
+            # Only decode new candidates and corrections. Settled outputs can
+            # still matter for ordering when one translation arrived early.
+            params = (str(session_id),)
+            pending = {
+                (row["id"], row["locale"]): row for row in db.execute(
+                    f"""SELECT s.*, o.locale, o.candidate_json, o.published_json, o.not_before, o.manual
+                        FROM caption_outputs o JOIN live_segments s ON s.id=o.segment_id
+                        WHERE o.session_id=? AND ({_PENDING})""", params,
+                )
+            }
+            if not pending:
+                self._schedule(session_id, None)
+                return
+            segments = db.execute(
+                "SELECT id, published FROM live_segments WHERE session_id=?" + self.store.SEGMENT_ORDER, params,
+            ).fetchall()
+            early = {
+                (row["segment_id"], row["locale"]) for row in db.execute(
+                    """SELECT o.segment_id, o.locale FROM live_segments s
+                       JOIN caption_outputs o ON s.id=o.segment_id
+                       WHERE s.session_id=? AND s.published=0 AND o.published_json IS NOT NULL""", params,
+                )
+            }
             # The segment queue skips a caption held for review after a few
             # seconds and publishes the ones behind it. Once a later caption
             # is published, an earlier unpublished one must not hold this
             # language's outputs either: it froze spoken translation (and the
             # overlay) for the rest of a session after one held caption.
             last_published = max(
-                (index for index, segment in enumerate(segments) if segment.published), default=-1
+                (index for index, segment in enumerate(segments) if segment["published"]), default=-1
             )
             for locale in session.target_locales:
                 blocked = False
-                for index, segment in enumerate(segments):
+                for index, meta in enumerate(segments):
                     passed = index < last_published
-                    row = db.execute("SELECT * FROM caption_outputs WHERE segment_id=? AND locale=?", (str(segment.id), locale)).fetchone()
+                    key = (meta["id"], locale)
+                    row = pending.get(key)
                     if row is None:
-                        if not segment.published and not passed:
+                        if not meta["published"] and not passed and key not in early:
                             blocked = True
                         continue
+                    segment = self.store._segment_from_row(row)
                     candidate = CaptionOutput.model_validate_json(row["candidate_json"])
                     previous = CaptionOutput.model_validate_json(row["published_json"]) if row["published_json"] else None
-                    if previous and previous.revision >= candidate.revision:
-                        continue
                     due = datetime.fromisoformat(row["not_before"])
                     ready = (
                         candidate.processing_generation == segment.processing_generation

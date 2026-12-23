@@ -2643,10 +2643,9 @@ class LivePipeline:
     async def resume_auto_publish(self, session_id: UUID) -> None:
         """Restore persisted grace-period timers after an edge restart."""
         self.outputs.flush(session_id)
-        for segment in self.store.segments(session_id):
+        for segment in self.store.segments(session_id, published=False):
             if (
-                not segment.published
-                and segment.stage == "auto_pending"
+                segment.stage == "auto_pending"
                 and segment.auto_publish_at is not None
             ):
                 self._schedule_auto_publish(
@@ -2665,8 +2664,8 @@ class LivePipeline:
         async with self._publication_locks[session_id]:
             session = self.store.set_auto_publish_delay(session_id, delay_seconds)
             changed_at = datetime.now(timezone.utc)
-            for segment in self.store.segments(session_id):
-                if segment.published or segment.stage != "auto_pending":
+            for segment in self.store.segments(session_id, published=False):
+                if segment.stage != "auto_pending":
                     continue
                 self._cancel_auto_publish(segment.id)
                 deadline = (
@@ -3632,8 +3631,8 @@ class LivePipeline:
         await self.flush_semantic_unit(session_id)
         assembling = [
             segment
-            for segment in self.store.segments(session_id)
-            if not segment.published and segment.stage == "assembling"
+            for segment in self.store.segments(session_id, published=False)
+            if segment.stage == "assembling"
         ]
         for current in assembling:
             decision = score_boundary(current.arabic_text, boundary_reason="close")
@@ -4021,13 +4020,8 @@ class LivePipeline:
         if self.store.session(session_id).output_paused:
             return published
         while True:
-            pending = [
-                segment
-                for segment in self.store.segments(session_id)
-                if not segment.published
-            ]
             target: LiveSegment | None = None
-            for segment in pending:
+            for segment in self.store.segments(session_id, published=False):
                 if segment.stage == "queued":
                     target = segment
                     break
@@ -6086,18 +6080,10 @@ class LivePipeline:
 
             nemo_tokens = normalize_arabic(segment.arabic_text).split()
             cohere_text = sanitize_asr_transcript(cohere.text)
-            ordered_segments = self.store.segments(segment.session_id)
-            current_index = next(
-                (
-                    index
-                    for index, item in enumerate(ordered_segments)
-                    if item.id == segment.id
-                ),
-                0,
-            )
-            if current_index > 0:
+            previous_segments = self.store.previous_segments(segment, 1)
+            if previous_segments:
                 cohere_text = trim_previous_verification_overlap(
-                    ordered_segments[current_index - 1].arabic_text,
+                    previous_segments[0].arabic_text,
                     cohere_text,
                     segment.arabic_text,
                 )
@@ -6118,7 +6104,7 @@ class LivePipeline:
             cohere_text = trim_unowned_edges(
                 segment.arabic_text,
                 cohere_text,
-                previous_text=ordered_segments[current_index - 1].arabic_text if current_index > 0 else "",
+                previous_text=previous_segments[0].arabic_text if previous_segments else "",
             )
             cohere_tokens = normalize_arabic(cohere_text).split()
             if (
@@ -6732,18 +6718,11 @@ class LivePipeline:
                     bundle_status="preparing",
                     review_deadline_at=None,
                 )
-            ordered_segments = self.store.segments(session.id)
-            current_index = next(
-                (
-                    index
-                    for index, item in enumerate(ordered_segments)
-                    if item.id == segment.id
-                ),
-                len(ordered_segments),
-            )
             # Context follows the actual speech order. A reviewer countdown on
             # the previous unit must not deprive the next translation of it.
-            previous_segments = ordered_segments[:current_index]
+            # shortcut: looks back 20 captions (~3 minutes), raise it if a
+            # translation outage longer than that should keep its context.
+            previous_segments = self.store.previous_segments(segment, 20)
             # Two captions of Arabic context: with ~9 s captions, one was often
             # too little for DeepL ("باب التضرع" became "the chapter on
             # supplication" instead of "the door to supplication").
@@ -7803,9 +7782,7 @@ class LivePipeline:
                     f"Expected revision {expected_revision}, found {segment.revision}"
                 )
             session = self.store.session(segment.session_id)
-            pending = [
-                item for item in self.store.segments(session.id) if not item.published
-            ]
+            pending = self.store.segments(session.id, published=False)
             if not pending or pending[0].id != segment.id:
                 raise RuntimeError(
                     "An earlier caption must be reviewed and published first"

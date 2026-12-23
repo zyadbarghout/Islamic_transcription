@@ -577,7 +577,7 @@ def list_segments(
     if token:
         if not live_auth.audience_allowed(token, session_id):
             raise HTTPException(401, "Invalid or expired audience token")
-        return live_runtime.store.segments(session_id, published_only=True)
+        return live_runtime.store.segments(session_id, published=True)
     live_auth.require_admin(
         request,
         admin_cookie=request.cookies.get(live_auth.cookie_name),
@@ -1101,7 +1101,7 @@ async def event_socket(
         session = live_runtime.store.session(session_id)
         segments = live_runtime.store.segments(
             session_id,
-            published_only=role != "moderator",
+            published=None if role == "moderator" else True,
         )
         await websocket.send_json(
             {

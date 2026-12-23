@@ -9873,3 +9873,38 @@ def test_a_misheard_negation_in_a_quoted_verse_is_corrected_from_its_source():
     assert verse and verse[0].accepted
     corrected, _ = LivePipeline._apply_automatic_arabic(text, resolved)
     assert "لا يأمر" not in corrected
+def test_previous_captions_come_in_speech_order_and_stop_at_the_caption(tmp_path):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store)
+    captions = [
+        store.create_segment(
+            LiveSegment(
+                session_id=session.id, arabic_text=str(i), asr_provider="test", start_seconds=i, end_seconds=i + 1
+            )
+        )
+        for i in (3, 0, 2, 1, 4)  # stored out of order: slow checks finish late
+    ]
+    assert [s.arabic_text for s in store.previous_segments(captions[0], 2)] == ["1", "2"]
+    assert [s.arabic_text for s in store.previous_segments(captions[0], 20)] == ["0", "1", "2"]
+    assert store.previous_segments(captions[1], 20) == []
+
+
+def test_previous_live_captions_use_commit_order_and_isolate_sessions(tmp_path):
+    store = LiveStore(tmp_path / "live.sqlite3")
+    session = create_session(store)
+    other = create_session(store)
+    def add(s, seq, seconds):
+        return store.create_segment(LiveSegment(
+            session_id=s.id, asr_provider="test", semantic_sequence=seq,
+            arabic_text="caption", start_seconds=seconds, end_seconds=seconds + 1,
+        ))
+    add(session, None, 0)
+    add(session, 1, 30)
+    add(other, 3, 5)
+    add(session, 4, 20)
+    add(session, 2, 10)
+    current = add(session, 5, 1)
+    assert [s.semantic_sequence for s in store.previous_segments(current, 2)] == [2, 4]
+    assert [s.semantic_sequence for s in store.previous_segments(current, 20)] == [1, 2, 4]
+
+
