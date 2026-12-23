@@ -76,7 +76,14 @@ uv sync --project "$ROOT" --group data
 
 step "Islamic reference database"
 REFERENCE_DB="$ROOT/data/references.sqlite"
-if [ -s "$REFERENCE_DB" ]; then
+# Each import writes its entry last. If one is missing the build was interrupted
+# (or only the bundled Quran is there), so import again; that is repeatable.
+if [ -s "$REFERENCE_DB" ] && python3 -c '
+import sqlite3, sys
+row = sqlite3.connect(sys.argv[1]).execute(
+    "SELECT count(*) FROM reference_meta WHERE key IN (?, ?)",
+    ("open_hadith_data_revision", "quranlab_hadith_license")).fetchone()
+sys.exit(row[0] != 2)' "$REFERENCE_DB" 2>/dev/null; then
   echo "Found $REFERENCE_DB."
 else
   echo "Building it from the public corpora (or copy data/references.sqlite from the Mac and re-run)."

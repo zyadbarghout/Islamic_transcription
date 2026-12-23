@@ -112,8 +112,9 @@ scripts/windows/start_stack.sh
 Keep that window open: it runs everything, and Ctrl+C stops it. From Windows,
 the **Start Bayān** desktop shortcut (`scripts\windows\Start-Bayan.ps1`, made by
 the setup script) does the same and opens the studio; **Stop Bayān**
-(`Stop-Bayan.ps1`) ends every service and model and shuts the Linux VM down
-so its memory is freed. Nothing starts with Windows.
+(`Stop-Bayan.ps1`) ends every service and model. Linux may keep some memory
+cached; `Stop-Bayan.ps1 -ShutdownLinux` frees it, but also closes anything else
+running in that Ubuntu. Nothing starts with Windows.
 
 The API only uses Cohere after a one-time speed check on this machine.
 Leave the stack running and, in a second Ubuntu window, start Cohere and time
