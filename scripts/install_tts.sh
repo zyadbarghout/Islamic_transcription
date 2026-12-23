@@ -4,7 +4,8 @@ set -eu
 # Spoken translation: Qwen3-TTS in its own runtime (models/tts-runtime), so the
 # speech recognisers' runtimes are never changed by it.
 #   Mac (Apple silicon): MLX through mlx-audio, same pinned source as Cohere.
-#   Linux/WSL2 (NVIDIA): PyTorch + Qwen's qwen-tts package on CUDA.
+#   Linux/WSL2 (NVIDIA): PyTorch + Qwen's qwen-tts package on CUDA, or with
+#   TTS_STREAMING=1 faster-qwen3-tts, whose first sound comes much sooner.
 # Downloads the model once into the standard Hugging Face cache and checks it
 # loads. See docs/spoken-translation.md.
 
@@ -46,8 +47,16 @@ else
   uv pip install --python "$RUNTIME/bin/python" \
     --index-url "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}" \
     "torch>=2.7" "torchaudio>=2.7"
+  # Both provide the module qwen_tts, so only one of them may be installed.
+  if [ "${TTS_STREAMING:-0}" = 1 ]; then
+    uv pip uninstall --python "$RUNTIME/bin/python" qwen-tts
+    PACKAGE="faster-qwen3-tts==0.5.4"
+  else
+    uv pip uninstall --python "$RUNTIME/bin/python" faster-qwen3-tts qwen-tts-hf
+    PACKAGE="qwen-tts"
+  fi
   # shellcheck disable=SC2086
-  uv pip install --python "$RUNTIME/bin/python" "qwen-tts" $COMMON
+  uv pip install --python "$RUNTIME/bin/python" "$PACKAGE" $COMMON
 fi
 
 export HF_HUB_DISABLE_XET=${HF_HUB_DISABLE_XET:-1}

@@ -31,6 +31,11 @@ scripts/install_tts.sh
   or run `scripts/install_tts.sh` directly. Qwen's `qwen-tts` package on CUDA,
   bf16. It isn't streamed within a sentence, so captions are spoken sentence
   by sentence.
+- **Windows PC, faster voice (not yet tried on a card):**
+  `TTS_STREAMING=1 scripts/install_tts.sh` installs `faster-qwen3-tts`
+  instead. It streams within a sentence; its authors measured 0.4 s to the
+  first sound instead of 2.7 s on an RTX 4060. It needs about 0.6 GB more GPU
+  memory here. Run the installer without the setting to go back.
 
 The API starts the sidecar (`scripts/start_tts_server.sh`, port 50063) when a
 session with spoken translation begins.

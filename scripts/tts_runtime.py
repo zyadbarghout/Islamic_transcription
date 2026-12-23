@@ -7,8 +7,9 @@ Both expose the same small surface to scripts/tts_server.py:
   ("x-vector") mode, which needs no transcript. That suits an Arabic reference
   with English/German output.
 - ``stream(text, language, voice_id)`` yields float32 mono chunks at
-  ``sample_rate`` (24 kHz). MLX streams within a sentence; the CUDA package
-  returns whole clips, so it is fed one sentence at a time.
+  ``sample_rate`` (24 kHz). MLX streams within a sentence, and so does CUDA
+  with the optional faster-qwen3-tts package. Qwen's own CUDA package returns
+  whole clips, so it is fed one sentence at a time.
 
 ``voice_id=None`` is the neutral voice. The Base model has no built-in
 speaker: unconditioned, it picks a new timbre per caption (median pitch
@@ -186,14 +187,13 @@ class CudaEngine:
 
     def __init__(self, model_id: str) -> None:
         import torch
-        from qwen_tts import Qwen3TTSModel
 
         self.torch = torch
         self.model_id = model_id
         dtype = getattr(torch, os.getenv("TTS_DTYPE", "bfloat16"))
-        self.model = Qwen3TTSModel.from_pretrained(model_id, device_map="cuda:0", dtype=dtype)
+        self.model = self._load(dtype)
         if not self._embedding_in_ram():
-            self.model = Qwen3TTSModel.from_pretrained(model_id, device_map="cuda:0", dtype=dtype)
+            self.model = self._load(dtype)
         self.sample_rate = SAMPLE_RATE
         supported = [name.lower() for name in getattr(self.model, "get_supported_languages", lambda: [])()]
         self.languages = [code for code, name in LANGUAGES.items() if not supported or name in supported]
@@ -202,6 +202,11 @@ class CudaEngine:
         reference = neutral_reference()
         if reference is not None:
             self.register_voice("__neutral__", reference)
+
+    def _load(self, dtype):
+        from qwen_tts import Qwen3TTSModel
+
+        return Qwen3TTSModel.from_pretrained(self.model_id, device_map="cuda:0", dtype=dtype)
 
     def _embedding_in_ram(self) -> bool:
         """Keep the 152k-word text embedding (594 MB in bf16) in system RAM.
@@ -291,9 +296,43 @@ class CudaEngine:
             yield audio
 
 
+class StreamingCudaEngine(CudaEngine):
+    """faster-qwen3-tts: the first sound comes while the sentence is still being
+    made. Its authors measured 0.4 s instead of 2.7 s on an RTX 4060."""
+
+    def _load(self, dtype):
+        from faster_qwen3_tts import FasterQwen3TTS
+
+        self.faster = FasterQwen3TTS.from_pretrained(self.model_id, device="cuda", dtype=dtype)
+        return self.faster.model  # the plain model: registers voices
+
+    def _embedding_in_ram(self) -> bool:
+        # shortcut: the text embedding stays on the GPU (0.6 GB more), move it
+        # once its compiled graphs are known to work with it in RAM.
+        return True
+
+    def stream(self, text: str, language: str, voice_id: str | None) -> Iterator[np.ndarray]:
+        prompt = self.voices.get(voice_id or "") or self.voices.get("__neutral__")
+        if prompt is None:
+            raise RuntimeError("No voice: assets/tts/neutral-voice.flac is missing and no voice is registered")
+        for sentence in sentences(text):
+            limit = max(25, int(max_speech_seconds(sentence, language) * CODEC_FRAMES_PER_SECOND))
+            with self.lock:
+                for audio, _rate, _timing in self.faster.generate_voice_clone_streaming(
+                    text=sentence, language=LANGUAGES.get(language, "auto").title(),
+                    voice_clone_prompt={"ref_spk_embedding": [prompt[0].ref_spk_embedding]},
+                    max_new_tokens=limit, chunk_size=4,  # 0.32 s of sound at a time
+                ):
+                    yield np.asarray(audio, dtype=np.float32)
+        self._release_gpu_cache()
+
+
 def load_tts(model_id: str | None = None, backend: str | None = None):
     import sys
+    from importlib.util import find_spec
 
     model_id = model_id or default_model()
     backend = backend or os.getenv("TTS_BACKEND") or ("mlx" if sys.platform == "darwin" else "cuda")
-    return MlxEngine(model_id) if backend == "mlx" else CudaEngine(model_id)
+    if backend == "mlx":
+        return MlxEngine(model_id)
+    return StreamingCudaEngine(model_id) if find_spec("faster_qwen3_tts") else CudaEngine(model_id)
