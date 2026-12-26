@@ -1,0 +1,25 @@
+{
+  "version": "islamic-de.v1",
+  "target_locale": "de",
+  "terms": [
+    {"arabic": "الله", "de": "Allah"},
+    {"arabic": "رسول الله", "de": "der Gesandte Allahs"},
+    {"arabic": "لا نبي بعده", "de": "nach dem es keinen Propheten gibt"},
+    {"arabic": "صلى الله عليه وسلم", "de": "Allahs Segen und Frieden seien auf ihm"},
+    {"arabic": "سبحانه وتعالى", "de": "gepriesen und erhaben ist Er"},
+    {"arabic": "القرآن", "de": "der Koran"},
+    {"arabic": "الحديث", "de": "Hadith"},
+    {"arabic": "السنة", "de": "die Sunnah"},
+    {"arabic": "التوحيد", "de": "Tauhid"},
+    {"arabic": "الشرك", "de": "Schirk"},
+    {"arabic": "التقوى", "de": "Gottesbewusstsein"},
+    {"arabic": "الزكاة", "de": "Zakat"},
+    {"arabic": "الصدقة", "de": "Sadaqa"},
+    {"arabic": "دعاء", "de": "Du'a"},
+    {"arabic": "الوضوء", "de": "Gebetswaschung"},
+    {"arabic": "الفقه", "de": "islamische Rechtslehre"},
+    {"arabic": "العقيدة", "de": "Glaubenslehre"},
+    {"arabic": "الآخرة", "de": "das Jenseits"},
+    {"arabic": "يوم القيامة", "de": "der Tag der Auferstehung"}
+  ]
+}

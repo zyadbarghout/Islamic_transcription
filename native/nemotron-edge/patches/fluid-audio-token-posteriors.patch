@@ -1,0 +1,190 @@
+diff --git a/Sources/FluidAudio/ASR/Parakeet/Streaming/Nemotron/StreamingNemotronMultilingualAsrManager+Decode.swift b/Sources/FluidAudio/ASR/Parakeet/Streaming/Nemotron/StreamingNemotronMultilingualAsrManager+Decode.swift
+index a2d64330..ec849a39 100644
+--- a/Sources/FluidAudio/ASR/Parakeet/Streaming/Nemotron/StreamingNemotronMultilingualAsrManager+Decode.swift
++++ b/Sources/FluidAudio/ASR/Parakeet/Streaming/Nemotron/StreamingNemotronMultilingualAsrManager+Decode.swift
+@@ -192,6 +192,7 @@ extension StreamingNemotronMultilingualAsrManager {
+             let vocabContiguous = (logitsStride3 == 1)
+             var firstNonBlankAt = -1
+             var emittedToken = blankIdx
++            var emittedConfidence: Float? = nil
+             for kk in 0..<kActual {
+                 var bestIdx = blankIdx
+                 let frameBase = 0 * logitsStride0 + kk * logitsStride1 + 0 * logitsStride2
+@@ -223,6 +224,8 @@ extension StreamingNemotronMultilingualAsrManager {
+                 if bestIdx != blankIdx {
+                     firstNonBlankAt = kk
+                     emittedToken = bestIdx
++                    emittedConfidence = selectedTokenProbability(
++                        logits, frame: kk, token: bestIdx)
+                     break
+                 }
+             }
+@@ -240,7 +243,8 @@ extension StreamingNemotronMultilingualAsrManager {
+                 accumulatedTokenIds.append(emittedToken)
+                 // This token was found at encoder frame t + firstNonBlankAt.
+                 appendTokenTiming(
+-                    emittedToken, frameInChunk: t + firstNonBlankAt, tokenizer: tokenizer)
++                    emittedToken, frameInChunk: t + firstNonBlankAt,
++                    tokenizer: tokenizer, confidence: emittedConfidence)
+                 currentToken = Int32(emittedToken)
+                 currentH = candidateH
+                 currentC = candidateC
+@@ -311,6 +315,7 @@ extension StreamingNemotronMultilingualAsrManager {
+                     // decoder is 85% of wall time, so per-token drain savings
+                     // visibly move the headline.
+                     var dBestIdx = blankIdx
++                    var dConfidence: Float? = nil
+                     var newH: MLMultiArray = currentH
+                     var newC: MLMultiArray = currentC
+
+@@ -335,6 +340,8 @@ extension StreamingNemotronMultilingualAsrManager {
+                             let djneC = djneOutput.featureValue(for: "c_out")?.multiArrayValue
+                         else { throw ASRError.processingFailed("Drain B3+B1 failed") }
+                         dBestIdx = findMaxIndex(djneLogits)
++                        dConfidence = selectedTokenProbability(
++                            djneLogits, frame: 0, token: dBestIdx)
+                         newH = djneH
+                         newC = djneC
+                     } else if let dja = self.decoderJointArgmax {
+@@ -377,6 +384,8 @@ extension StreamingNemotronMultilingualAsrManager {
+                             let djC = djOutput.featureValue(for: "c_out")?.multiArrayValue
+                         else { throw ASRError.processingFailed("Drain B1 failed") }
+                         dBestIdx = findMaxIndex(djLogits)
++                        dConfidence = selectedTokenProbability(
++                            djLogits, frame: 0, token: dBestIdx)
+                         newH = djH
+                         newC = djC
+                     } else {
+@@ -401,6 +410,8 @@ extension StreamingNemotronMultilingualAsrManager {
+                         guard let jLogits = jOut.featureValue(for: "logits")?.multiArrayValue
+                         else { throw ASRError.processingFailed("Drain joint failed") }
+                         dBestIdx = findMaxIndex(jLogits)
++                        dConfidence = selectedTokenProbability(
++                            jLogits, frame: 0, token: dBestIdx)
+                         newH = h2
+                         newC = c2
+                     }
+@@ -410,7 +421,9 @@ extension StreamingNemotronMultilingualAsrManager {
+                     newTokens.append(dBestIdx)
+                     accumulatedTokenIds.append(dBestIdx)
+                     // Multi-emission drain stays on the same frame: drainFrameT.
+-                    appendTokenTiming(dBestIdx, frameInChunk: drainFrameT, tokenizer: tokenizer)
++                    appendTokenTiming(
++                        dBestIdx, frameInChunk: drainFrameT,
++                        tokenizer: tokenizer, confidence: dConfidence)
+                     currentToken = Int32(dBestIdx)
+                     currentH = newH
+                     currentC = newC
+@@ -499,7 +512,8 @@ extension StreamingNemotronMultilingualAsrManager {
+     /// tokens. Uses `rawToken(for:)` (NOT `tokenizerPiece`, which strips the `▁`
+     /// word-boundary marker) so callers can reconstruct word boundaries.
+     internal func appendTokenTiming(
+-        _ tokenId: Int, frameInChunk: Int, tokenizer: NemotronMultilingualTokenizer
++        _ tokenId: Int, frameInChunk: Int,
++        tokenizer: NemotronMultilingualTokenizer, confidence: Float? = nil
+     ) {
+         guard !config.langTagTokenIds.contains(tokenId) else { return }
+         let startTime =
+@@ -510,8 +524,51 @@ extension StreamingNemotronMultilingualAsrManager {
+                 tokenId: tokenId,
+                 startTime: startTime,
+                 endTime: startTime + ASRConstants.secondsPerEncoderFrame,
+-                confidence: 1.0
++                // NaN explicitly marks a fused argmax-only path which did not
++                // expose logits. Callers ignore it instead of treating a
++                // fabricated 1.0 as calibrated confidence.
++                confidence: confidence ?? .nan
+             )
+         )
+     }
++
++    /// Genuine softmax probability for one emitted RNNT token. It reuses the
++    /// logits already produced by inference and runs only on non-blank output.
++    internal func selectedTokenProbability(
++        _ logits: MLMultiArray, frame: Int, token: Int
++    ) -> Float? {
++        guard token >= 0, logits.count > 0 else { return nil }
++        let vocabAxis = logits.shape.count - 1
++        let vocab = logits.shape[vocabAxis].intValue
++        guard token < vocab else { return nil }
++        let frameAxis = max(0, logits.shape.count - 3)
++        let frameCount = logits.shape[frameAxis].intValue
++        guard frameCount > 0 else { return nil }
++        let clampedFrame = min(max(0, frame), frameCount - 1)
++        let frameStride = logits.strides[frameAxis].intValue
++        let vocabStride = logits.strides[vocabAxis].intValue
++        let base = clampedFrame * frameStride
++
++        func value(_ index: Int) -> Float {
++            let offset = base + index * vocabStride
++            if logits.dataType == .float16 {
++                let pointer = logits.dataPointer.bindMemory(
++                    to: UInt16.self, capacity: logits.count)
++                return nemotronHalfBitsToFloat(pointer[offset])
++            }
++            let pointer = logits.dataPointer.bindMemory(
++                to: Float.self, capacity: logits.count)
++            return pointer[offset]
++        }
++
++        var maximum = -Float.greatestFiniteMagnitude
++        for index in 0..<vocab { maximum = max(maximum, value(index)) }
++        guard maximum.isFinite else { return nil }
++        var denominator: Double = 0
++        for index in 0..<vocab {
++            denominator += exp(Double(value(index) - maximum))
++        }
++        guard denominator.isFinite, denominator > 0 else { return nil }
++        return Float(exp(Double(value(token) - maximum)) / denominator)
++    }
+ }
+diff --git a/Sources/FluidAudio/ASR/Parakeet/Streaming/Nemotron/StreamingNemotronMultilingualAsrManager+Pipeline.swift b/Sources/FluidAudio/ASR/Parakeet/Streaming/Nemotron/StreamingNemotronMultilingualAsrManager+Pipeline.swift
+index 132a9887..ea9eecf8 100644
+--- a/Sources/FluidAudio/ASR/Parakeet/Streaming/Nemotron/StreamingNemotronMultilingualAsrManager+Pipeline.swift
++++ b/Sources/FluidAudio/ASR/Parakeet/Streaming/Nemotron/StreamingNemotronMultilingualAsrManager+Pipeline.swift
+@@ -398,6 +398,7 @@ extension StreamingNemotronMultilingualAsrManager {
+                 // token_id directly, (2) dec+joint fusion (B1) → returns logits +
+                 // states in one call, (3) separate decoder + joint calls (fallback).
+                 let predToken: Int
++                var predConfidence: Float? = nil
+                 let hOut: MLMultiArray
+                 let cOut: MLMultiArray
+                 if let djne = decoderJointNoEncProj, let encProjStep = encStepProj {
+@@ -424,6 +425,8 @@ extension StreamingNemotronMultilingualAsrManager {
+                         throw ASRError.processingFailed("B3+B1 fused decoder_joint_noencproj failed")
+                     }
+                     predToken = findMaxIndex(fl)
++                    predConfidence = selectedTokenProbability(
++                        fl, frame: 0, token: predToken)
+                     hOut = fh
+                     cOut = fc
+                 } else if let dja = decoderJointArgmax {
+@@ -471,6 +474,8 @@ extension StreamingNemotronMultilingualAsrManager {
+                         throw ASRError.processingFailed("Fused decoder_joint failed")
+                     }
+                     predToken = findMaxIndex(fl)
++                    predConfidence = selectedTokenProbability(
++                        fl, frame: 0, token: predToken)
+                     hOut = fh
+                     cOut = fc
+                 } else if let decoder = self.decoder, let joint = self.joint {
+@@ -507,6 +512,8 @@ extension StreamingNemotronMultilingualAsrManager {
+                         throw ASRError.processingFailed("Joint failed")
+                     }
+                     predToken = findMaxIndex(jl)
++                    predConfidence = selectedTokenProbability(
++                        jl, frame: 0, token: predToken)
+                     hOut = dh
+                     cOut = dc
+                 } else {
+@@ -522,7 +529,9 @@ extension StreamingNemotronMultilingualAsrManager {
+                     newTokens.append(predToken)
+                     accumulatedTokenIds.append(predToken)
+                     // Legacy per-frame loop: this token was emitted at frame t.
+-                    appendTokenTiming(predToken, frameInChunk: t, tokenizer: tokenizer)
++                    appendTokenTiming(
++                        predToken, frameInChunk: t, tokenizer: tokenizer,
++                        confidence: predConfidence)
+                     currentToken = Int32(predToken)
+                     currentH = hOut
+                     currentC = cOut

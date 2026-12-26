@@ -1,612 +1,538 @@
-# Islamic Live Translation Platform
+# Bayān — venue-edge Islamic live captions
 
-ILTP is a local-first moderation studio for live Islamic lectures. It records or
-accepts audio, transcribes Arabic speech, translates each segment, identifies
-possible Quran and Hadith quotations against local corpora, and publishes
-reviewed text to an audience display over WebSockets.
+Bayān transcribes Arabic Islamic speech, translates it directly into English
+and German, protects Quran quotations, and publishes stable captions to projector and mobile
+audiences. Version 2 is designed for one venue running on a 16 GB Apple-silicon
+Mac, with transient audio and no paid infrastructure requirement.
 
-This repository is a working research MVP. It is suitable for local evaluation
-and supervised pilot sessions, but it is **not yet suitable for an untrusted
-public deployment**. Lecture state is held in memory, and authentication,
-authorization, durable session storage, rate limiting, and production
-observability have not been implemented.
+Live sessions use `/api/v2`, SQLite, the React studio, 100 ms PCM streaming, and
+non-blocking event delivery.
 
-## Features
+What changed last: [December 2026](docs/changes-2026-12.md).
 
-- Hosted Hugging Face Whisper transcription with timestamped segments and explicit provenance
-- Arabic-specialized Cohere Transcribe 2B and Speechmatics cloud transcription
-- Selection-time model warmup plus per-stage latency telemetry and provider routing
-- Local `faster-whisper` fallback with Arabic hotwords and recent context
-- Optional Gemma transcript-correction suggestions using the previous two segments
-- Offline and hosted translation adapters: Argos, Hunyuan-MT, NLLB, Gemma,
-  LibreTranslate, DeepL, Microsoft, Google, and Smartcat
-- Local Quran and Hadith search with canonical text, provenance, confidence, and
-  reviewer acceptance
-- Reviewer queue with publish, reject, modified, and completed views
-- Configurable automatic citation threshold, defaulting to 80%
-- Live audience display with language selection, RTL Arabic, and accessibility controls
-- Complete newest-first audience history with live-follow and return-to-latest controls
-- Per-language retranslation with an explicit engine and visible provider provenance
-- ZIP export with reviewable HTML, TXT, JSON, Arabic/translation SRT tracks, and
-  original uploaded audio fragments
-- Reproducible transcription, translation, end-to-end, and reference benchmarks
+## Realtime delivery and review
 
-## Requirements
+New sessions use one tested default (see `docs/evaluation.md`, "The default,
+and why"): **Verified** transcription, where Nemotron hears the words live and
+Cohere checks each complete caption before it is translated and shown, plus
+**Automatic** translation (DeepL with the previous caption as context when
+`DEEPL_API_KEY` is set, otherwise local Hy-MT2). Captions are whole sentences of
+about 7-10 s and reach the audience about 5 s after their last word. Other
+engines are available per session under Advanced.
 
-- Python 3.12 or 3.13
-- Git, `curl`, and FFmpeg (browser audio is normalized before cloud ASR upload)
-- At least 8 GB free for the Python environment and one large local ASR model.
-  Cohere Arabic is about 4.1 GB by itself; local Whisper, Hunyuan-MT, and NLLB
-  require additional space.
-- A modern Chromium, Firefox, or Safari browser with microphone permission for
-  live capture
-- Apple Silicon is recommended for the optional MLX Hunyuan server
+English and German publish independently in chronological order. Cohere checks
+each complete unit in Verified transcription mode while initial translations
+run. A meaning-bearing correction updates the same caption, rather than adding
+another caption. Identical or cosmetic confirmations reuse translation work.
+Failed verification is not labelled verified. Missing audio is never repaired
+by inventing an unspoken canonical continuation.
 
-## Installation
+Click a marked phrase to apply the best existing correction. **More alternatives**
+reveals additional candidates, reference search, and typing. Additional model
+suggestions run only on request, behind initial translations and corrections.
+Arabic edits keep previous translations visible while replacements are prepared.
+**Hold for review** stops future publication/updates; it cannot retract text
+already broadcast. **Pause output** pauses all audience and overlay updates.
+The small marker button records the current caption and timings for rehearsal
+feedback, without recording audio.
 
-No API key is required for the fully local Arabic-to-English path. Run all
-commands below from the repository root.
+## OBS, structured feeds, and subtitles
 
-### 1. Clone and create the Python environment
+1. Prepare a session and open **Outputs** in the studio header.
+2. Choose an overlay language, optional Arabic/citation, size, background, and
+   safe margins; copy the overlay URL.
+3. In OBS add a [Browser Source](https://obsproject.com/kb/browser-source), paste
+   the URL, and set its viewport to the recording canvas (for example 1920×1080).
+   The page has a transparent background and no studio controls. A bilingual
+   overlay waits for both translations of the same source version.
+
+Output links are read-only, scoped to one session, and expire after 24 hours.
+**Replace output links** revokes previous output credentials without changing
+moderator or audience access. The structured JSON snapshot and WebSocket URLs
+are under **Structured text feed**. Consumers should upsert `caption.published`
+and `caption.updated` by `(segment_id, locale)` and increasing `revision`, ignore
+old event sequences, and replace their state from `stream.snapshot`. Source
+versions are immutable; output status is `provisional`, `verified`, `reviewed`,
+or `unverified`. Corrections do not replay a passed caption.
+
+Under **Recording alignment**, enter the recording time corresponding to the
+current captured-audio position. A second marker supports linear drift correction.
+Internal video playback records source positions and discontinuity epochs
+automatically. Subtitle export offers Arabic, English, and German SRT/WebVTT,
+session or recording timing, and an adjustable offset. ZIP exports include
+session-clock subtitles and the sync-marker metadata.
+
+Timestamps describe speech, not when translation completed. They are coarse
+semantic-unit intervals, not invented word timestamps. A caption spanning a
+video seek/pause cannot be reliably mapped as one interval: recording-clock
+export reports this explicitly; use session-clock export or edit the interval
+in a subtitle editor. Already burned-in live captions cannot be synchronized
+retroactively.
+
+Manual live/video rehearsals remain the acceptance test for speed and accuracy.
+The optional sermon research suite is documented in
+[`docs/evaluation.md`](docs/evaluation.md); it never runs during live capture.
+
+## What changed in v2
+
+- An `AudioWorklet` resamples the selected input to 16 kHz mono PCM16 and sends
+  sequenced 100 ms packets over one persistent WebSocket.
+- The browser retains at most 30 seconds of unacknowledged audio in RAM and
+  replays it after reconnect. Buffer overflow produces a visible `audio.gap`.
+- The edge acknowledges packets when they enter its bounded RAM queue. VAD and
+  inference run in a separate worker, so a slow final decode cannot block
+  capture. The current utterance remains available for local engine recovery.
+- A native FluidAudio/Nemotron edge incrementally consumes 560 ms Core ML
+  chunks and keeps its decoder cache between chunks. It emits append-only live
+  Arabic and flushes cached frames at an acoustic final; it never retranscribes
+  the growing utterance. WhisperKit is an on-demand local alternative and
+  recovery adapter, so it does not add to normal startup time.
+- Verified mode invokes Cohere once per completed semantic unit, through a
+  bounded serial scheduler. Fast mode uses Nemotron alone. Major disagreements
+  preserve changed-word alternatives; the initial usable translation need not
+  wait for verification in early-delivery sessions.
+- Silero ONNX VAD keeps 600 ms of speech pre-roll and finalizes after roughly
+  the configured early-silence threshold. Near the eight-second acoustic target
+  a shorter stable pause permits handoff, with a twelve-second safeguard.
+  Acoustic checkpoints do not own semantic-caption boundaries. If VAD weights are absent,
+  readiness explicitly reports the adaptive energy fallback.
+- Hy-MT2 1.8B Q4 via `llama.cpp`/Metal is the live translation default.
+  English and German are generated directly from Arabic at the same time on
+  two dedicated llama.cpp slots. One complete semantic bundle owns both slots,
+  with initial work prioritized and verified corrections protected against starvation.
+- Exact pinned Quran and strictly verified Hadith spans are corrected and
+  protected before machine translation. Eligible aligned excerpts use pinned
+  QuranEnc or reviewed HadeethEnc English/German verbatim. Ambiguous matches
+  remain ordinary speech and never create a public citation automatically.
+- Session text, revisions, decisions, and audit events are durable in SQLite
+  WAL mode. Audio is never part of the database or filesystem.
+- Audience clients replay deterministically from `after_seq`; bounded per-client
+  queues prevent a slow projector or phone from blocking transcription.
+
+## Quick development start
+
+Requirements are Python 3.12, `uv`, Node 22+, and a modern browser.
 
 ```bash
-git clone https://github.com/zyadbarghout/Islamic_transcription.git
-cd Islamic_transcription
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-pip install -r backend/requirements-dev.txt
 cp .env.example .env
-```
-
-On Windows PowerShell, activate the environment with
-`.venv\Scripts\Activate.ps1`. The helper shell scripts are written for macOS or
-Linux; their underlying Python commands can be run manually on Windows.
-
-### 2. Install the basic offline translation model
-
-Argos is the smallest fallback and is enough to exercise the complete local
-workflow:
-
-```bash
-python scripts/install_argos_models.py ar en
-```
-
-Additional target languages can be listed after `en`, although model
-availability varies by language pair.
-
-### 3. Prepare the reference data
-
-The Uthmani Quran text and verified QuranEnc English translation are bundled.
-For the optional Hadith retrieval corpora, run:
-
-```bash
-./scripts/fetch_reference_data.sh
-```
-
-This downloads external repositories into ignored dataset directories. Review
-their licenses before redistributing them.
-
-### 4. Start the application
-
-```bash
-source .venv/bin/activate
+make install
 make dev
-```
-
-The server listens on `http://127.0.0.1:8000`. On the first run, refresh the
-local reference index in a second terminal:
-
-```bash
-curl -X POST http://127.0.0.1:8000/api/references/import
 ```
 
 Open:
 
-- [Moderator studio](http://127.0.0.1:8000/) for capture, review, citation, and publication
-- [Audience display](http://127.0.0.1:8000/audience) for the live translated feed
-- [OpenAPI documentation](http://127.0.0.1:8000/docs) for backend integration
-- [Health and provider status](http://127.0.0.1:8000/health) to see which engines are available
+- Moderator: <http://127.0.0.1:8000/>
+- Audience: use the QR generated for a prepared session
+- Readiness: <http://127.0.0.1:8000/api/v2/health/ready>
+- API: <http://127.0.0.1:8000/docs>
 
-## Recommended providers
+The studio opens without the speech and translation engines, but it will not
+enable live capture until the selected speech engine is available.
 
-For Arabic transcription, start with **Speechmatics** when network access and
-cloud processing are acceptable, or **Cohere Arabic** when audio must stay on
-the machine. These were the two strongest Arabic engines in the matched local
-benchmark:
+### Test with an online video
 
-| Provider | Runs where? | Mean latency | WER | Best use |
-| --- | --- | ---: | ---: | --- |
-| Speechmatics enhanced | Speechmatics cloud | **1.67 s** | **6.35%** | Lowest latency, word timestamps, production scaling |
-| Cohere Arabic 2B | This server | 4.60 s (1.99 s median) | 8.38% | Privacy, offline inference after download, predictable per-event cost |
-| Local Whisper large-v3 | This server | 8.43 s | 13.17% | Ungated fully local fallback |
-| Hosted Hugging Face Whisper | Hugging Face Inference Providers | 2.80 s | 31.35% | Convenient hosted fallback; weaker on this Arabic sample |
+In **Prepare captions**, change **Capture source** to **Online video URL** and
+paste one public video URL, including a YouTube URL. Preparing the session
+resolves a browser-playable stream with `yt-dlp`. The video then appears inside
+the studio: choose a starting point and press **Go live**. Playback runs at its
+normal speed and its audio passes through the same AudioWorklet, audio
+WebSocket, VAD, transcription, semantic chunking, verification, reference,
+translation, review, and publication path as a microphone.
 
-These results are from five clips, not a universal ranking. Re-run the included
-benchmarks on the speakers, microphones, dialects, and room acoustics expected
-in production. The full measurements are in the
-[latency, citation, and Arabic model report](docs/performance-report-2026-07-27.md).
+Pause from the live toolbar before seeking. The resolved remote stream is
+proxied only while it plays; Bayān does not download or persist the video or
+its audio. Private-network URLs and playlists are rejected.
 
-The important Cohere/Speechmatics difference is operational:
+## Native M1 Pro setup
 
-- **Cohere Arabic is local inference.** Hugging Face is used only to authorize
-  and download the gated model. After the approximately 4.1 GB model is cached,
-  lecture audio is processed locally and Privacy mode permits it. It does not
-  return native word timestamps or diarization. The model is loaded when chosen
-  and then reused. Browser WebM/Ogg is converted with FFmpeg before inference.
-- **Speechmatics is a cloud API.** Each captured audio fragment is uploaded to
-  Speechmatics. It was faster in the benchmark and returns word-derived timing
-  and confidence, but needs an API key, network access, quota/billing, and an
-  acceptable data-processing policy. Privacy mode blocks it.
+A Windows PC with an NVIDIA GPU runs the same system under WSL2 (NeMo and
+transformers on CUDA instead of Core ML and MLX): see
+[docs/windows.md](docs/windows.md).
 
-`Auto` ASR tries `ASR_AUTO_PROVIDER_ORDER`, which defaults to Speechmatics,
-hosted Hugging Face, Cohere, then local Whisper. Change it to prefer privacy:
+Do not run inference in Docker on the venue Mac. Install the Core ML/Metal
+runtime natively:
 
 ```bash
-ASR_AUTO_PROVIDER_ORDER=cohere,whisper,speechmatics,huggingface
+./scripts/install_edge_runtime.sh
+./scripts/install_mac_app.sh
 ```
 
-For ordinary Arabic translation, **Auto · best available** is quality-first and
-uses DeepL first, then Microsoft, Google, reachable LibreTranslate, and local
-fallbacks. The current benchmark favored Auto/DeepL overall. A warm local Argos
-request can sometimes be faster, but its measured translation quality was much
-lower. Verified Quran and Hadith passages never use this general routing: the
-application publishes the matching verified local corpus translation or an
-aligned excerpt from it.
+**Starting and stopping.** Nothing runs, listens or holds a model in memory
+until you start it, and nothing starts at login. Open **Bayān** in
+Applications (built by `install_mac_app.sh`): it starts everything and opens
+the studio; while it runs, the same app offers *Stop Bayān*. From a terminal:
+`scripts/bayan.sh start`, `stop` or `status`. Stop ends every service and the
+models the API started on demand (Cohere, the voice), so no port stays open.
+While Bayān runs, a part that crashes is restarted automatically.
 
-## API and model setup
+The installer builds Bayān's native FluidAudio/Nemotron edge and its
+WhisperKit recovery edge, installs the React bundle and Python environment,
+fetches the small Silero ONNX model, and uses an existing or Homebrew
+`llama.cpp`.
 
-Copy `.env.example` to `.env` and place credentials only in `.env`. It is ignored
-by Git. Never put provider keys in frontend JavaScript, documentation, shell
-history, screenshots, benchmark reports, or commits. Restart the API after
-changing credentials and inspect [provider health](http://127.0.0.1:8000/health).
-
-You only need credentials for the providers you intend to use.
-
-### Hugging Face: Cohere model download and hosted Whisper
-
-One `HF_TOKEN` can support both local Cohere downloads and hosted Whisper when
-its permissions cover both uses:
-
-1. Create/sign in to a [Hugging Face account](https://huggingface.co/join).
-2. Open the [Cohere Arabic model page](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026)
-   and accept its gated-model terms.
-3. Open [token settings](https://huggingface.co/settings/tokens) and create a
-   fine-grained token. Grant read access to the Cohere model. Also grant
-   **Make calls to Inference Providers** if hosted Whisper will be used.
-4. Put the token in the backend `.env`. `hf auth login` is an alternative for a
-   developer machine, but an explicit server-side environment variable is
-   clearer for deployment.
+HY-MT weights are not bundled or downloaded until its license is accepted. Read
+the linked Tencent license and, only when appropriate for the venue territory,
+run:
 
 ```bash
-HF_TOKEN=hf_your_token_here
-COHERE_ASR_MODEL=CohereLabs/cohere-transcribe-arabic-07-2026
-COHERE_ASR_DEVICE=auto
-HF_ASR_PROVIDER=hf-inference
-HF_WHISPER_MODEL=openai/whisper-large-v3
+./scripts/install_edge_runtime.sh --accept-hy-mt-license
+./scripts/install_mac_app.sh
 ```
 
-Select Cohere once and wait for the ready message before starting a lecture.
-The first selection downloads/loads the model; later selections reuse the local
-cache. Hosted Whisper sends audio to Hugging Face and may consume Inference
-Providers credits. See the official [token guide](https://huggingface.co/docs/hub/main/security-tokens)
-and [Inference Providers setup](https://huggingface.co/docs/inference-providers/en/index).
+The first Nemotron/Hy-MT2 launch downloads model weights and can take several
+minutes. Both native servers load their models before their health endpoints
+report ready. The app uses:
 
-### Speechmatics
+- Nemotron 3.5 multilingual 0.6B: FluidAudio, 560 ms cache-aware Core ML
+  streaming with the `ar-AR` prompt, port 50062.
+- WhisperKit: `large-v3-v20240930_626MB`, started on demand when selected or
+  needed for recovery, using CPU+GPU by default on this Mac, port 50060.
+- Hy-MT2: `tencent/Hy-MT2-1.8B-GGUF:Q4_K_M`, `llama.cpp`/Metal, port 8081.
+- FastAPI: one loopback-only process, port 8780.
+- Venue LAN proxy: content-blind system-Python TCP forwarding from HTTP port
+  8000 and HTTPS port 8443 to FastAPI. HTTP(S) and WebSockets work through it.
 
-1. Create a Speechmatics account and open the
-   [Speechmatics portal](https://portal.speechmatics.com/).
-2. Create an API key, configure billing/quota as required, and keep the key
-   server-side.
-3. Add the configuration below and restart the API.
+### Phone and hotspot access
+
+While Bayān runs it exposes HTTP port 8000 and HTTPS port 8443 on the
+active Wi-Fi, Ethernet, or phone-hotspot address. Readiness detects the current
+address whenever the studio loads. The same full moderator studio works on the
+phone, including capture, review suggestions, edits, approvals, and publishing.
+
+Phone browsers require trusted HTTPS before they expose the microphone. In the
+preflight card, first scan the venue-certificate QR. On iPhone, install the
+downloaded profile and then enable full trust for `Bayan Venue Local CA` under
+Settings → General → About → Certificate Trust Settings. Then scan the secure
+studio QR and allow microphone access. This trust setup is required only once
+for the venue CA.
+
+Keep Personal Hotspot active while testing. If reconnecting assigns the Mac a
+different address, stop and start Bayān; starting regenerates the server
+certificate for the new address. The server
+grants one browser an exclusive capture lease while any number of signed-in
+moderator devices can review and publish. Starting capture elsewhere shows the
+current owner and offers an explicit handoff.
+
+Ports 8000 and 8443 expose the moderator API as well as signed read-only
+audience links. Use a trusted hotspot and configure `ADMIN_PASSWORD` before
+sharing a venue network with untrusted devices.
+
+### Optional Cohere Arabic transcription model
+
+Cohere Transcribe Arabic is the optional selective accuracy finalizer paired
+with Nemotron live text and timing. Its model is Apache-2.0 but gated on
+Hugging Face. Sign in, accept the model-access form, then install the pinned MLX
+runtime:
 
 ```bash
-SPEECHMATICS_API_KEY=your_speechmatics_key
-SPEECHMATICS_BATCH_URL=https://eu1.asr.api.speechmatics.com
-SPEECHMATICS_MODEL=enhanced
-SPEECHMATICS_LANGUAGE=ar
+hf auth login
+./scripts/install_cohere_asr.sh
 ```
 
-Use `ar_en` instead of `ar` for Arabic-English code switching. `enhanced` is the
-recommended quality setting; benchmark `standard` if lower latency matters
-more. The Islamic vocabulary can be changed with
-`SPEECHMATICS_ADDITIONAL_VOCAB`. See the official
-[Speechmatics documentation](https://docs.speechmatics.com/).
+The installer uses the official 2B Cohere checkpoint and a pinned open-source
+MLX-Audio runtime on Apple silicon. The sidecar binds only to
+`127.0.0.1:50061`, keeps audio in memory, and serializes Metal inference. It
+warms during Balanced-session preflight, runs only for risky semantic units,
+and stops at session end or after five idle minutes. It is not installed as an
+always-on launch agent.
 
-### DeepL — recommended general translation API
-
-1. Register for a [DeepL API plan](https://www.deepl.com/pro-api), not only the
-   consumer translator product.
-2. Copy a key from the account's **API Keys** tab.
-3. Use the Free endpoint for an API Free key (keys ending in `:fx`) or the Pro
-   endpoint for a Pro key.
+Cohere remains disabled in the studio until a transient 55–65 second device
+check passes both live-hardware gates:
 
 ```bash
-# DeepL API Free
-DEEPL_API_KEY=your_deepl_key
-DEEPL_API_URL=https://api-free.deepl.com
-
-# DeepL API Pro uses:
-# DEEPL_API_URL=https://api.deepl.com
+uv run python scripts/check_cohere_asr.py /path/to/one-minute-arabic.wav
 ```
 
-The backend authenticates through the `Authorization: DeepL-Auth-Key ...`
-header and reuses its HTTP connection. See DeepL's official
-[authentication guide](https://developers.deepl.com/docs/getting-started/auth).
+Only the timing/memory result is retained. The sample is read in place and is
+not copied. Cohere becomes eligible for Balanced mode after the check reports
+real-time factor at most 0.7 and total live-stack memory at most 12 GB. It uses
+Bayān's single Silero VAD layer because Cohere does not provide word timestamps
+and is eager to transcribe silence.
 
-### Google Cloud Translation
+Launch-agent templates and log paths are documented in
+[`infra/README.md`](infra/README.md).
 
-The current adapter calls Cloud Translation Basic v2 with an API key:
+## Model selection and privacy
 
-1. Create or select a Google Cloud project and attach billing.
-2. Enable the **Cloud Translation API** in that project.
-3. Create an API key under **APIs & Services → Credentials**.
-4. Restrict the key to Cloud Translation and, when possible, to the backend's
-   server IP. Do not use a browser-restricted key for this backend call.
+Advanced session settings choose transcription and translation independently.
+Nemotron or WhisperKit plus Hy-MT2 keep inference local. Speechmatics can be
+selected for cloud transcription; DeepL, Microsoft Translator, Google
+Translate, LibreTranslate, and Smartcat can be selected for cloud translation.
+Cloud choices stay disabled until their documented environment variables are
+configured and the session explicitly allows cloud APIs. Automatic translation
+uses DeepL when configured and falls back to Hy-MT2 for a minute whenever DeepL
+fails, so a quota or network problem never leaves a caption untranslated.
+Transcription always stays local unless Speechmatics is chosen. Choices can be
+saved as this browser's defaults; **Use recommended defaults** restores the
+tested combination.
+
+## Running a Friday khutbah
+
+Before the khutbah (5 minutes):
+
+1. Use the Mac for captioning only: quit other apps (browsers, chat and video
+   apps). The speech models need about 7 GB; when macOS starts swapping,
+   recognition stalls and captions arrive late. The readiness list warns about
+   low memory or heavy swap; restart the Mac if it does.
+2. Open the studio and check the readiness list: Nemotron, Cohere Arabic and a
+   translator must be ready. A DeepL quota warning appears when fewer than two
+   sermons' worth of characters remain this month.
+3. Start a session with the defaults and speak or play 20 seconds of Arabic.
+   A caption should appear on an audience phone about 5 s after you stop.
+
+During the khutbah nobody has to do anything; it runs until someone presses
+Stop:
+
+- **Every caption is published automatically.** Phones mark one "May contain
+  errors" only on evidence of an error: the two speech engines disagree, the
+  check found words missing, audio was lost, or a translation failed its
+  checks (a name, number or negation lost; another engine is tried first). A
+  quoted verse that was misheard only in its negation shows the verse's own
+  wording. Marked captions stay in the review queue, where a moderator *may*
+  correct one; the audience sees the fix in place.
+- Only a moderator's **Hold** (or the "Review every caption" policy under
+  Advanced) holds captions back.
+- If audio stops arriving, or speech recognition or the voice engine stops,
+  the system restarts it by itself and the studio shows a notice.
+- **"Cohere check is offline: showing Fast captions"** means the verifier
+  stopped; captions keep flowing at Fast-mode accuracy while it restarts, and
+  the warning clears by itself.
+- **Pause output** stops all audience updates; text already shown stays
+  visible.
+
+
+
+Local engines bind only to loopback and audience delivery goes through the
+venue-LAN proxy. A local-only session makes no cloud inference request. Model
+and corpus installation can still require internet access.
+
+## Security
+
+For a venue deployment, set an Argon2 password hash and a stable random signing
+secret:
 
 ```bash
-GOOGLE_TRANSLATE_API_KEY=your_google_cloud_api_key
+uv run python -c 'from argon2 import PasswordHasher; print(PasswordHasher().hash(input("Password: ")))'
+openssl rand -hex 32
 ```
 
-Follow Google's official [Cloud Translation setup](https://cloud.google.com/translate/docs/setup)
-and review its [authentication options](https://cloud.google.com/translate/docs/authentication).
+Place the results in `.env`:
 
-### Microsoft Translator
-
-Create a Translator resource in the Azure portal, then copy its key, region,
-and endpoint from **Keys and Endpoint**:
-
-```bash
-MICROSOFT_TRANSLATOR_KEY=your_azure_translator_key
-MICROSOFT_TRANSLATOR_REGION=westeurope
-MICROSOFT_TRANSLATOR_ENDPOINT=https://api.cognitive.microsofttranslator.com
+```dotenv
+ADMIN_PASSWORD_HASH='$argon2id$...'
+SESSION_SECRET=64-hex-characters
+SECURE_COOKIES=true
 ```
 
-The region must match the deployed resource. See Microsoft's
-[Translator quickstart](https://learn.microsoft.com/azure/ai-services/translator/text-translation/quickstart/client-library-sdk).
+Use `SECURE_COOKIES=true` for phone moderation over venue HTTPS. If no
+administrator password is set, authentication is disabled for local
+development. A missing `SESSION_SECRET` uses an ephemeral development secret,
+so QR and moderator sessions will not survive a restart.
 
-### Quran Foundation API (optional reference fallback)
+Moderator mutations use an HttpOnly signed session plus a double-submit CSRF
+token. Audience QR tokens are signed, read-only, session-scoped, and expire
+after 24 hours.
 
-The bundled local Quran corpus works without this API. To enable the optional
-remote fallback, [request Quran Foundation access](https://api-docs.quran.com/request-access/),
-then configure the issued backend client credentials:
+## API/event contract
+
+Primary endpoints:
+
+- `POST /api/v2/sessions`
+- `POST /api/v2/sessions/{id}/start`
+- `WS /api/v2/sessions/{id}/audio`
+- `WS /api/v2/sessions/{id}/events?role=...&after_seq=...`
+- `POST /api/v2/segments/{id}/suggestions` for contextual word replacements
+- `POST /api/v2/segments/{id}/translations/retry` for failed languages
+- `POST /api/v2/segments/{id}/translations/cancel` for a pending language
+- `GET /api/v2/segments/{id}/revisions` and the matching restore endpoint
+- `PATCH /api/v2/segments/{id}` with `expected_revision`
+- explicit publish/reference-accept/end/readiness/liveness/metrics endpoints
+
+New sessions accept `target_locales: ["en", "de"]`. The older
+`target_locale: "en"` field remains as a compatibility primary target. Segments
+expose `translations`, `translation_providers`, and
+`translation_latencies_ms`, keyed by locale; the original `translation` field
+continues to mirror English for older clients and exports.
+
+Persisted events include `session_id`, monotonic `seq`, optional `segment_id`,
+`revision`, and `occurred_at`. The main types are `asr.partial`, `asr.final`,
+`translation.started`, `translation.ready`, `translation.failed`,
+`translation.retrying`, `translation.cancelled`, `reference.candidates`,
+`reference.resolved`, `segment.bundle_ready`, `segment.review_held`, `segment.review_required`,
+`segment.queued`, `segment.published`, `segment.revised`,
+`pipeline.degraded`, `pipeline.recovered`, `capture.acquired`,
+`capture.handed_off`, and `audio.gap`.
+
+Captions publish in speech order. A ready caption has the `queued` stage until
+every earlier caption is published. A held caption keeps later ones waiting for
+at most five seconds; then they continue without it, and it can still be
+corrected and published late. The wait is longer only while a reviewer is
+editing it or pointing at it.
+
+Local translation has a 12-second total deadline by default. A transient local
+failure is retried once, with a seven-second maximum per attempt. These bounds
+are configurable through `HY_MT_TOTAL_TIMEOUT_SECONDS`,
+`HY_MT_ATTEMPT_TIMEOUT_SECONDS`, and `HY_MT_MAX_ATTEMPTS`. After the final
+attempt the caption publishes in the languages that succeeded; it is held only
+when none did. Invalid output—prompt echo, copied Arabic, missing protected spans, empty output, or
+truncation—is retried once. German then uses the approved English result as an
+exceptional pivot only if direct Arabic-to-German still fails. Recovery
+controls remain available in Advanced. Local requests reuse stable
+locale-specific llama.cpp slots and Hy-MT2's official source/background
+delimiters.
+
+A caption publishes by itself once its translations and the reference decision
+are ready. A **Review window** (0 by default) adds a short delay first; during it
+the main action is **Hold for review**. Holding reveals correction, source
+selection, publish, and discard tools.
+
+The local reference index supports the complete nine-collection ODbL
+Open-Hadith-Data snapshot and pinned HadeethEnc reviewed English/German. Import
+or refresh them with:
 
 ```bash
-QF_ENV=prelive
-QF_CLIENT_ID=your_client_id
-QF_CLIENT_SECRET=your_client_secret
-QF_AUTH_URL=https://prelive-oauth2.quran.foundation
-QF_API_URL=https://apis-prelive.quran.foundation
+uv run --group data python scripts/import_open_hadith_data.py
+uv run --group data python scripts/import_quranlab_hadith.py
+uv run python scripts/import_hadith_npm_english.py
+uv run python scripts/sync_hadeethenc_translation.py --locale de --edition v1.52.0
 ```
 
-Production credentials use the production URLs supplied by Quran Foundation.
-The integration uses the OAuth2 client-credentials flow; keep the client secret
-on the backend. See the official [Content API quickstart](https://api-docs.quran.com/docs/quickstart/).
+These are explicit synchronization jobs; live matching performs no network
+requests. Future reviewed bilingual corpora must pass the detached Ed25519
+manifest verifier in `scripts/import_signed_hadith_corpus.py`.
 
-### LibreTranslate and Smartcat
+The binary audio envelope is little-endian:
 
-- **LibreTranslate** can be self-hosted with
-  `./scripts/start_libretranslate.sh`. Set `LIBRETRANSLATE_URL`; add
-  `LIBRETRANSLATE_API_KEY` only when the selected server requires one. A local
-  instance can be used in Privacy mode.
-- **Smartcat** requires a company account. An administrator obtains the Account
-  ID and creates an API key under **Settings → API**; the Smart Translation
-  profile ID is also required by this adapter. Set `SMARTCAT_ACCOUNT_ID`,
-  `SMARTCAT_API_KEY`, and `SMARTCAT_PROFILE_ID`. See the official
-  [Smartcat API guide](https://developers.smartcat.com/api-guides/).
+| Bytes | Value |
+| --- | --- |
+| 0–3 | packet sequence (`uint32`) |
+| 4–11 | browser monotonic timestamp in ms (`float64`) |
+| 12 | flags (`bit 1` means client buffer overflow) |
+| 13– | 16 kHz mono PCM16, normally 3,200 bytes |
 
-### Full local model setup
+## Fast reviewer workflow
 
-The application works with Argos alone. For stronger local translation and
-correction options, start any of these before selecting them in the studio:
+Every Arabic, English, and German word in a review card is selectable. Click a
+word to open a short list of contextual replacements, then click an option or
+press its number key to apply it. **Type a replacement** turns only the selected
+word or expanded phrase into an in-place input using the caption's existing
+font size and line height; Enter saves it. The card keeps one-step undo, and the
+full-caption editor remains available for unusual cases.
+
+Arabic candidates come from venue phrase hints, the versioned Islamic
+terminology list, accepted local reference candidates, and neighboring words in
+the pinned Quran corpus. After selecting a word, the reviewer can expand left
+or right to review a phrase of up to eight words. English and German phrase
+alternatives use the complete Arabic source plus the target-language text before
+and after the selection. Every choice previews the resulting full sentence
+before it is applied. Each choice shows its source and reason; the application
+does not invent confidence scores.
+
+Keyboard review uses `J`/`K` to move through the ordered queue, `N` to return to
+the next publishable caption, `Alt+Enter` to publish it, `Alt+L` to pause or
+resume capture, number keys for suggestions, brackets to expand a selection,
+and Command/Ctrl+Z for the last inline replacement. Each card exposes meaningful
+text revisions for restoration. If another moderator saves first, the editor
+shows both versions and offers keep-mine, use-latest, or continue-merging
+choices.
+
+Applying an Arabic replacement re-runs translation and reference detection.
+Applying an English or German replacement returns the segment to review so the
+moderator can verify and publish it. Both suggestions and edits carry
+`expected_revision`, so a stale browser cannot overwrite a newer moderator
+change. Word suggestions are convenience candidates only: they never establish
+a Quran or Hadith citation, and uncertain sacred text still requires reference
+review.
+
+Quran and Hadith candidates show the transcribed words beside the aligned
+canonical Arabic passage. **Use canonical wording** replaces only that detected
+span and re-runs both translations. For Hadith, the replacement is enabled only
+when the selected HadeethEnc record contains reviewed renderings for every live
+audience language. The output uses a verbatim clause-sized excerpt aligned to
+what the speaker actually quoted; it never substitutes the full translation of
+a long Hadith for a short quotation. **Keep wording · accept citation** records
+the citation without changing the transcript.
+
+The pinned corpus import is repeatable:
 
 ```bash
-# Self-hosted LibreTranslate on port 5000
-./scripts/start_libretranslate.sh
-
-# Hunyuan-MT MLX server on port 8081 (Apple Silicon)
-./scripts/start_hunyuan_translation.sh
-
-# Gemma through Ollama on port 11434
-ollama pull gemma3:4b
-ollama serve
+uv sync --group data
+uv run --group data python scripts/import_quranlab_hadith.py
 ```
 
-NLLB downloads automatically on first use. Model weights, virtual environments,
-runtime databases, audio, and benchmark media are excluded from Git.
+It imports the public-domain Arabic text and numbering of the nine standard
+collections for detection, then aligns the open-with-attribution HadeethEnc
+Arabic/English/German layer for reviewed excerpts. During this explicit import
+job only, it caches HadeethEnc's structured bibliographic field so citations
+use the original collection and number (for example, `Sahih Muslim 671`);
+HadeethEnc remains the wording/translation provenance, not the displayed
+reference. Missing or ambiguous numbers remain visibly unresolved. No external
+Hadith request occurs during a live session. Full-collection copyrighted
+translations are deliberately excluded. See
+`datasets/hadith/quranlab/NOTICE.md`.
 
-## Reviewer Workflow
+The explicit `import_hadith_npm_english.py` synchronization job additionally
+imports the pinned offline `hadith` npm corpus. The upstream package contains
+50,495 human English renderings across 16 collections; 47,206 have a compatible
+Arabic source row and are imported into this index, including eight of the nine
+local reference collections. Its Musnad Ahmad snapshot is partial and it does
+not contain Sunan al-Darimi or German text. The separate HadeethEnc API sync
+keeps all 590 currently published reviewed German records current without
+putting any network request on the live path. See
+`datasets/hadith/faressoft/NOTICE.md`.
 
-1. Open the moderator studio and create a lecture. Choose Speechmatics, Cohere,
-   hosted Hugging Face Whisper, or local Whisper; then select the source and
-   target languages, translation provider, and whether review is required.
-2. Start microphone capture or upload a test audio file. The browser must grant
-   microphone permission for live capture.
-3. Review the current segment at the top of the studio. Edit source or translation
-   text before publishing when necessary. Saving a transcript edit reruns citation
-   detection and translation.
-4. To cite a quotation, select its words and choose **Mark as Quran** or
-   **Mark as Hadith**. The backend searches the configured corpora and returns
-   ranked suggestions. **Approve with best citations & publish** selects the
-   highest-confidence non-overlapping references, while **Approve & publish**
-   publishes without accepting suggestions.
-5. Turn off moderator mode for automatic publication. Set the automatic citation
-   threshold with the percentage slider; only matches at or above it are applied.
-6. Every translation shows the engine that actually produced it. With **Auto**,
-   the studio also reports the engine used for the latest result. Open any draft
-   or published segment, choose another engine beside its translation, and press
-   **Retranslate** to replace that language without changing the session default.
-7. Open the audience display in a second browser or display. New translations
-   appear at the top. Scrolling into older content pauses live-follow and exposes
-   a **Latest** button with the number of unseen segments; no published history is
-   removed from the page.
-8. Choose **Download package** to export the full transcript, translations,
-   accepted references, subtitles, metadata, and uploaded audio.
+## Data and privacy
 
-Lecture data is currently lost when the backend restarts. Download an export
-before stopping a session that must be retained.
+- Production audio exists only in bounded browser/server RAM.
+- No v2 table, request log, or metric contains audio.
+- Final transcript text and audit history remain local until explicitly deleted
+  or exported.
+- The bundled Tanzil Quran and pinned QuranEnc English are indexed locally.
+- External Quran/Hadith services are never called from the v2 publication path.
+- Hadith detection uses the local Arabic index. Strict unique matches may attach
+  a citation automatically; ambiguous matches remain ordinary speech. German
+  canonical text comes from HadeethEnc where available, while the expanded
+  human English layer supplies collection coverage beyond HadeethEnc.
 
-## Troubleshooting
+An automated privacy test verifies that the live path creates no audio artifact.
 
-- **A provider cannot be selected:** inspect `/health`. The studio prevents
-  selection when credentials, a local service, or model dependencies are missing.
-- **Auto used an unexpected engine:** read the provider badge beside the result.
-  Auto tries available configured engines and falls back when one fails.
-- **Microphone capture is unavailable:** use `http://127.0.0.1:8000`, grant browser
-  permission, and press **Refresh inputs**. Browsers generally require a secure
-  context or localhost for microphone access.
-- **No Quran or Hadith suggestions appear:** run the reference import command and
-  verify `REFERENCE_DB_PATH`, `QURAN_SQL_PATH`, and corpus paths in `.env`.
-- **The first local transcription is slow:** the Whisper model may still be
-  downloading or loading. The studio now starts this work when the model is
-  selected; wait for the ready message before a live event.
-- **Cohere Arabic cannot be selected:** install the updated requirements,
-  accept access to the gated model, and configure `HF_TOKEN` or `hf auth login`.
-- **Cohere reports that Librosa cannot decode WebM:** install FFmpeg and restart
-  the API. Browser containers are converted to mono 16 kHz WAV before Cohere
-  loads them; TorchCodec is not required for this path.
-- **Speechmatics cannot be selected:** configure `SPEECHMATICS_API_KEY` on the
-  backend. Use `SPEECHMATICS_LANGUAGE=ar_en` for Arabic-English code switching.
-- **Hosted Whisper cannot be selected:** create an `HF_TOKEN` with Inference
-  Providers permission, restart the API, and inspect `huggingface_whisper` in
-  `/health`.
-- **Hosted transcription stops during a session:** the API reports permission,
-  credit, rate-limit, payload-size, and timeout failures separately. Switch the
-  session to Local Whisper to continue without the remote service.
-- **Port 8000 is occupied:** start Uvicorn manually with another port, for example
-  `PYTHONPATH=backend uvicorn app.main:app --reload --port 8010`.
-- **A session disappeared after restart:** current lecture state is in memory.
-  Export important sessions before stopping the backend.
-
-## Translation Options
-
-### Argos Translate
-
-Argos is the smallest fully offline fallback. Install additional targets as
-needed, for example:
+## Validation
 
 ```bash
-source .venv/bin/activate
-python scripts/install_argos_models.py ar en de fr tr
-```
-
-### LibreTranslate
-
-LibreTranslate is self-hosted and does not need an API key. Start it separately:
-
-```bash
-./scripts/start_libretranslate.sh
-```
-
-Keep `LIBRETRANSLATE_URL=http://127.0.0.1:5000` in `.env`. The helper creates an
-isolated environment and loads only Arabic and English by default. See the
-[official installation guide](https://docs.libretranslate.com/guides/installation/).
-
-### Hunyuan-MT on Apple Silicon
-
-The best local translation result in the current benchmark came from the
-4-bit MLX Hunyuan-MT service:
-
-```bash
-./scripts/start_hunyuan_translation.sh
-```
-
-The first run downloads `mlx-community/Hunyuan-MT-7B-4bit`. Keep the service on
-port 8081 and choose **Hunyuan-MT** in the studio.
-
-### Gemma with Ollama
-
-Install [Ollama](https://ollama.com/download), then run:
-
-```bash
-ollama pull gemma3:4b
-ollama serve
-```
-
-Set `GEMMA_MODEL` and `OLLAMA_BASE_URL` in `.env`. Gemma correction is shown as
-an untrusted reviewer suggestion; raw Whisper text remains unchanged until a
-reviewer explicitly uses and saves it.
-
-### NLLB
-
-Choose NLLB to download `facebook/nllb-200-distilled-600M` on first use. Public
-models normally need no token. For gated/private Hub resources, create a suitable
-token in [Hugging Face token settings](https://huggingface.co/settings/tokens)
-and set `HF_TOKEN` in `.env`. Hosted ASR additionally requires Inference
-Providers permission as described above.
-
-## Optional API Credentials
-
-All secrets belong in the server-side `.env` file. Never put them in frontend
-JavaScript or commit `.env`.
-
-| Provider | Environment variables | Where to obtain access |
-| --- | --- | --- |
-| Cohere Arabic local model | `HF_TOKEN`, optional `COHERE_ASR_MODEL`, device and dtype | Accept the [gated model](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026), then create a token with model-read permission |
-| Speechmatics cloud ASR | `SPEECHMATICS_API_KEY`, optional model, language, URL, vocabulary | Create a key in the [Speechmatics portal](https://portal.speechmatics.com/) |
-| Hugging Face Whisper API | `HF_TOKEN`, optional `HF_WHISPER_MODEL`, `HF_ASR_PROVIDER` | [Create a token](https://huggingface.co/settings/tokens) with Inference Providers permission; see the [ASR API guide](https://huggingface.co/docs/inference-providers/tasks/automatic-speech-recognition) |
-| Quran Foundation search fallback | `QF_CLIENT_ID`, `QF_CLIENT_SECRET`, `QF_ENV`, `QF_AUTH_URL`, `QF_API_URL` | [Request API access](https://api-docs.quran.com/request-access/) and follow the [Content API quickstart](https://api-docs.quran.com/docs/quickstart/) |
-| DeepL API Free/Pro | `DEEPL_API_KEY`, optional `DEEPL_API_URL` | [DeepL API signup](https://www.deepl.com/pro-api) and [authentication guide](https://developers.deepl.com/docs/getting-started/auth) |
-| Microsoft Translator | `MICROSOFT_TRANSLATOR_KEY`, `MICROSOFT_TRANSLATOR_REGION`, optional endpoint | [Create a Translator resource](https://learn.microsoft.com/azure/ai-services/translator/how-to/create-translator-resource) |
-| Google Cloud Translation | `GOOGLE_TRANSLATE_API_KEY` | [Cloud Translation setup](https://cloud.google.com/translate/docs/setup) |
-| Smartcat | `SMARTCAT_ACCOUNT_ID`, `SMARTCAT_API_KEY`, `SMARTCAT_PROFILE_ID` | [Smartcat API documentation](https://developers.smartcat.com/) |
-| Hosted LibreTranslate | `LIBRETRANSLATE_URL`, optional `LIBRETRANSLATE_API_KEY` | [LibreTranslate documentation](https://docs.libretranslate.com/) |
-| External Hadith search | `HADITH_SEARCH_API_URL` | Supply a backend endpoint matching the adapter contract; no stable public provider is bundled |
-
-Cloud translation providers receive lecture text, and hosted ASR receives audio.
-Enable **Privacy mode** to block hosted ASR, keep automatic translation routing
-on local providers, and reject Smartcat. Other explicitly selected cloud
-translation providers remain explicit and are labelled in the UI, so Privacy
-mode is not a general network firewall.
-Provider quotas, pricing, data processing terms, and credential restrictions are
-the deployer's responsibility.
-
-## Reference Data
-
-The repository includes Tanzil Uthmani Quran text, the versioned QuranEnc Saheeh
-English translation, and Pickthall English data as a fallback. Refresh the
-verified English edition with:
-
-```bash
-python scripts/fetch_quranenc_translation.py
-```
-
-`scripts/fetch_reference_data.sh` downloads:
-
-- [ceefour/sanad-hadith](https://github.com/ceefour/sanad-hadith), used only as a
-  probable development retrieval source
-- [ShathaTm/LK-Hadith-Corpus](https://github.com/ShathaTm/LK-Hadith-Corpus),
-  whose Bukhari subset is manually checked while other collections are
-  automatically segmented
-
-Canonical reference translations take precedence over machine translation.
-The reviewer has separate **Approve & publish** and **Approve with best
-citations & publish** actions. The citation-aware action accepts the
-highest-confidence non-overlapping matches, so alternative candidates for the
-same words compete while distinct verses or Hadith spans are all preserved.
-Only translations from verified corpus entries replace machine-translated
-text. Quran matches prefer the bundled QuranEnc Saheeh English verse data and
-expose its source and version to the reviewer. Locally, only the manually
-checked Bukhari subset is considered a verified Hadith translation; other
-Hadith collections remain review suggestions that require reviewer approval.
-
-For broader manually checked Hadith coverage, request a free Sunnah.com API key
-through the [official developer page](https://sunnah.com/developers). Until that
-adapter is configured, do not treat automatically segmented Hadith translations
-as authoritative.
-
-Downloaded corpora, generated SQLite indexes, uploaded audio, model weights, and
-benchmark media are intentionally excluded from Git. Review each corpus license
-and attribution requirement before redistribution or commercial use. Reference
-matching is assistive metadata, not a scholarly authentication ruling; a
-qualified reviewer should verify citations and Hadith grading.
-
-## Docker
-
-```bash
-cp .env.example .env
-docker compose up --build
-```
-
-The compose file runs the application only, because the current code does not
-use PostgreSQL, Redis, or Qdrant. Local `data/` is mounted into the container and
-the Hugging Face cache is persisted. Services running on the host, such as
-Ollama, LibreTranslate, and Hunyuan, are reached through
-`host.docker.internal`.
-
-## Tests and Benchmarks
-
-```bash
+make typecheck
 make test
 ```
 
-The API tests cover lecture lifecycle, translation routing, transcript context,
-reference detection and approval, threshold configuration, audio retention, and
-export contents.
-
-For quality evaluation:
-
-```bash
-python scripts/fetch_benchmark_data.py
-PYTHONPATH=backend python scripts/run_benchmarks.py \
-  --model large-v3 \
-  --providers local,nllb,gemma,auto
-```
-
-Use `--asr-provider local`, `huggingface`, `cohere`, or `speechmatics`. Reports
-record the ASR provider and model so quality and latency can be compared without
-mixing runs.
-
-Run the recall-first citation gate independently:
+The test suite covers ordering/replay, optimistic revisions, slow-client queue
+isolation, local-engine failure behavior, reference policy, restart persistence,
+and the no-audio-artifact invariant. The Playwright suite under `frontend-live/`
+checks moderator and audience desktop/mobile layouts:
 
 ```bash
-PYTHONPATH=backend python scripts/benchmark_citation_recall.py \
-  --asr-report benchmarks/results/asr-local.json \
-  --asr-report benchmarks/results/asr-speechmatics.json
+npm run test:e2e --prefix frontend-live
 ```
 
-The command exits non-zero if positive citation recall is below 100%. Negative
-false positives are reported separately so precision work cannot hide misses.
+For a rehearsal, verify the app's visible timings against the actual venue
+constraints: Arabic partials near 1 second, final Arabic within 2.5 seconds of
+the endpoint, and audience English within 5 seconds. Formal benchmark output is
+optional research material and is not a release gate.
 
-See [evaluation methodology](docs/evaluation.md),
-[translation model evaluation](docs/translation-model-evaluation.md), and
-[resource and readiness notes](docs/resources-and-readiness.md). The latest
-[codebase audit](docs/codebase-audit.md) records corrected issues, verification,
-and remaining release blockers.
+After models are installed, run the real-time two-hour memory/queue soak. An
+optional WAV is read and looped in memory; it is never copied:
 
-## Configuration
-
-`.env.example` documents every supported setting. The most operationally
-important values are:
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `WHISPER_MODEL` | `large-v3` | Default ASR model |
-| `WHISPER_DEVICE` | `cpu` | `cpu`, `cuda`, or another supported CTranslate2 device |
-| `WHISPER_COMPUTE_TYPE` | `int8` | CTranslate2 precision |
-| `HF_TOKEN` | empty | Server-side token with Inference Providers permission |
-| `HF_WHISPER_MODEL` | empty | Optional compatible hosted model override |
-| `HF_ASR_PROVIDER` | `hf-inference` | Hosted ASR provider routed through Hugging Face |
-| `HF_ASR_TIMEOUT_SECONDS` | `120` | Hosted transcription timeout |
-| `COHERE_ASR_MODEL` | `CohereLabs/cohere-transcribe-arabic-07-2026` | Local Arabic-specialized ASR |
-| `COHERE_ASR_DEVICE` | `auto` | Cohere device selection |
-| `SPEECHMATICS_API_KEY` | empty | Speechmatics server-side credential |
-| `SPEECHMATICS_MODEL` | `enhanced` | `enhanced` quality or `standard` speed |
-| `SPEECHMATICS_LANGUAGE` | `ar` | Use `ar_en` for bilingual speech |
-| `ASR_AUTO_PROVIDER_ORDER` | `speechmatics,huggingface,cohere,whisper` | Auto ASR preference |
-| `DEEPL_API_KEY` | empty | DeepL server-side credential; first general Auto translation route |
-| `DEEPL_TIMEOUT_SECONDS` | `20` | DeepL request timeout |
-| `REFERENCE_DB_PATH` | `./data/references.sqlite` | Generated local corpus index |
-| `AUDIO_STORAGE_DIR` | `./data/audio` | Original lecture audio fragments |
-| `MAX_AUDIO_UPLOAD_BYTES` | `524288000` | Per-upload size limit (500 MB) |
-| `CORS_ORIGINS` | localhost origins | Comma-separated allowed browser origins |
-
-Automatic citation confidence is stored per lecture, configured in the studio,
-and defaults to 0.80 rather than an environment variable.
-
-## Repository Layout
-
-```text
-backend/             FastAPI app, local corpus matcher, providers, and tests
-frontend-admin/      Reviewer and live-capture studio
-frontend-audience/   Published audience display
-datasets/            Small bundled sources and downloaded corpus locations
-docs/                Architecture, evaluation, and readiness notes
-scripts/             Model, corpus, and benchmark helpers
-data/                Runtime index, audio, and exports (ignored)
-models/              Local model weights (ignored)
+```bash
+uv run python scripts/soak_live_stack.py --sample /path/to/rehearsal-16k-mono.wav
 ```
 
-## Production Checklist
+The harness fails above 12 GB live-stack RSS or when client event queues grow
+continuously.
 
-Before an internet-facing release, add authenticated roles, durable database
-storage, object storage and retention controls for audio, CSRF/rate-limit
-protections, encrypted secret management, structured logs and monitoring,
-background job workers, backup/restore procedures, and a deployment-specific
-privacy policy. Run a supervised live benchmark on representative microphones,
-accents, room acoustics, and network conditions, with domain experts reviewing
-Quran/Hadith references.
+## Offline experiments
 
-No open-source license has been selected for this repository. Choose and add a
-license, and confirm all dataset/model licenses, before publishing it as an
-open-source project.
+`scripts/run_benchmarks.py` compares other engines (`faster-whisper`, Hugging
+Face ASR, Gemma correction, more translators) on recorded audio. They are not
+part of the live path. Install their packages with `uv sync --group legacy`.
+
+Public release is still contingent on repository licensing, model-license
+review, required Quran attribution, and permission for any Hadith corpus used at
+the venue.

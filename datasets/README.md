@@ -21,11 +21,7 @@ Expected Hadith fields: `book`, `chapter`, `hadith_number`, `arabic_text`,
 - `hadith/sanad-hadith`: development retrieval corpus. Treat matches as
   `probable` because the repository is unfinished and includes full isnad text.
 
-Import or refresh available sources:
-
-```bash
-curl -X POST http://localhost:8000/api/references/import
-```
+The API imports the sources it finds, once, when it starts.
 
 The generated SQLite index records source names, URLs, grades where available,
 canonical English text, and FTS5 retrieval data.

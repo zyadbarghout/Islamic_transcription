@@ -10,6 +10,10 @@ from urllib.request import Request, urlopen
 
 from .base import TranslationProvider, TranslationRequest
 
+# A live caption waits for this before the next engine takes over, so a hung
+# connection must fail fast. Normal answers arrive in well under a second.
+CLOUD_TIMEOUT_SECONDS = 5.0
+
 
 class MicrosoftTranslatorProvider(TranslationProvider):
     name = "microsoft"
@@ -35,7 +39,7 @@ class MicrosoftTranslatorProvider(TranslationProvider):
             },
             method="POST",
         )
-        with urlopen(api_request, timeout=10) as response:
+        with urlopen(api_request, timeout=CLOUD_TIMEOUT_SECONDS) as response:
             payload = json.load(response)
         return html.unescape(payload[0]["translations"][0]["text"])
 
@@ -60,7 +64,7 @@ class GoogleTranslateProvider(TranslationProvider):
             method="POST",
         )
         try:
-            with urlopen(api_request, timeout=20) as response:
+            with urlopen(api_request, timeout=CLOUD_TIMEOUT_SECONDS) as response:
                 payload = json.load(response)
         except HTTPError as exc:
             detail = exc.read().decode(errors="replace")
@@ -88,9 +92,30 @@ class DeepLTranslatorProvider(TranslationProvider):
             if self._cached_client is None:
                 factory = self._client_factory or httpx.Client
                 self._cached_client = factory(
-                    timeout=float(os.getenv("DEEPL_TIMEOUT_SECONDS", "20")),
+                    timeout=float(os.getenv("DEEPL_TIMEOUT_SECONDS", CLOUD_TIMEOUT_SECONDS)),
+                    # Captions come every 7-9 s and httpx drops an idle
+                    # connection after 5: each one paid ~0.13 s to reconnect.
+                    limits=httpx.Limits(keepalive_expiry=60),
                 )
             return self._cached_client
+
+    def usage(self) -> dict:
+        """Characters used and allowed in the current billing period."""
+
+        api_key = os.getenv("DEEPL_API_KEY")
+        if not api_key:
+            raise RuntimeError("DEEPL_API_KEY is not configured")
+        endpoint = os.getenv("DEEPL_API_URL", "https://api-free.deepl.com").rstrip("/")
+        response = self._client().get(
+            f"{endpoint}/v2/usage",
+            headers={"Authorization": f"DeepL-Auth-Key {api_key}"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        return {
+            "character_count": int(payload.get("character_count", 0)),
+            "character_limit": int(payload.get("character_limit", 0)),
+        }
 
     def translate(self, request: TranslationRequest) -> str:
         api_key = os.getenv("DEEPL_API_KEY")
@@ -104,6 +129,16 @@ class DeepLTranslatorProvider(TranslationProvider):
             "source_lang": request.source_lang.upper(),
             "target_lang": target,
         }
+        # DeepL uses `context` to disambiguate the text without translating
+        # it (for example the previous spoken sentence).
+        context = (request.metadata or {}).get("context")
+        if context:
+            body["context"] = context
+        ignore_tag = (request.metadata or {}).get("ignore_tag")
+        if ignore_tag:
+            # The text is XML: words inside this tag are kept untranslated.
+            body["tag_handling"] = "xml"
+            body["ignore_tags"] = [ignore_tag]
         response = self._client().post(
             f"{endpoint}/v2/translate",
             json=body,
